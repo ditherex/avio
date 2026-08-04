@@ -1,0 +1,23 @@
+# Rust build artifacts
+target/
+
+# Machine-specific build env bakes (LIBCLANG_PATH, FFMPEG_DIR, PKG_CONFIG).
+# Paths point at a specific workstation, so this must not be published.
+.cargo/config.toml
+
+# cbindgen temp files
+ffi/include/engine.h.tmp
+
+# Profiling / flamegraph outputs
+perf.data
+perf.data.old
+flamegraph.svg
+
+# Test media files (add your own locally, don't commit large binaries)
+*.mp4
+*.mkv
+*.webm
+*.mov
+*.avi
+*.flac
+*.wav

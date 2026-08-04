@@ -1,0 +1,603 @@
+//! Video decoder: ties the demuxer, HW device context, and AVCodecContext
+//! together into a single "give me the next frame" interface.
+//!
+//! # Phase 0 scope
+//!
+//! * Opens a file via [`Demuxer`].
+//! * Creates a VAAPI (or software) hardware device context via [`HwDeviceCtx`].
+//! * Opens the video codec with `avcodec_open2`, setting `hw_device_ctx`.
+//! * Runs the send-packet / receive-frame loop.
+//! * Returns [`HwFrame`]s with `VASurfaceID` handles (or software pixel data).
+//!
+//! The `get_format` callback (see [`get_format_vaapi`]) selects
+//! `AV_PIX_FMT_VAAPI` when the decoder offers it, and sets up
+//! `hw_frames_ctx` via `avcodec_get_hw_frames_parameters` exactly the way
+//! mpv's `vd_lavc.c:init_generic_hwaccel` does.
+//!
+//! # References (mpv source)
+//!
+//! * `video/decode/vd_lavc.c` — `init_avctx`, `init_generic_hwaccel`,
+//!   `get_format_hwdec`, `filter_output_func`
+//! * `video/vaapi.c` — `va_initialize`, `va_get_colorspace_flag`
+
+use crate::{
+    demux::Demuxer,
+    hw_accel::HwDeviceCtx,
+    hw_frame::{HwFrame, HwSurfaceHandle},
+    DecodeError, HwAccelKind,
+};
+#[cfg(feature = "ffmpeg")]
+use crate::hw_frame::color_metadata_from_av_frame;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+// ── AVERROR helpers ──────────────────────────────────────────────────────────
+
+/// `AVERROR(EAGAIN)` — the decoder needs more input before it can produce
+/// a frame. Not an error; the caller should send another packet.
+// On Linux/macOS, EAGAIN = 11, so AVERROR(EAGAIN) = -11.
+const AVERROR_EAGAIN: i32 = -11;
+
+// ── GetFormatCtx ─────────────────────────────────────────────────────────────
+
+/// Context passed through `AVCodecContext::opaque` to the `get_format`
+/// callback so it can access the hw device context and set up `hw_frames_ctx`.
+///
+/// This struct is `Box`-allocated (pinned) before `avcodec_open2` is called.
+/// Its address is stored in `avctx->opaque` and must remain stable for the
+/// codec's lifetime.
+#[cfg(feature = "ffmpeg")]
+struct GetFormatCtx {
+    /// Non-owning pointer into the `HwDeviceCtx`'s `AVBufferRef *`.
+    /// Valid for the entire lifetime of `VideoDecoder` (which owns `HwDeviceCtx`).
+    hw_device_ctx: *mut ffmpeg_sys_next::AVBufferRef,
+}
+
+// SAFETY: The pointer is only ever read (not written) from the callback, which
+// runs on the decode thread. `VideoDecoder` owns both `GetFormatCtx` and
+// `HwDeviceCtx`, ensuring the pointer remains valid.
+#[cfg(feature = "ffmpeg")]
+unsafe impl Send for GetFormatCtx {}
+
+// ── AvFrameGuard ─────────────────────────────────────────────────────────────
+
+/// Keeps a decoded `AVFrame` clone alive until the `HwFrame` is dropped.
+///
+/// The clone holds a reference on the underlying `AVBufferRef`s (including the
+/// VAAPI surface, if any), so the decoder's surface-pool slot stays busy while
+/// the interop + render pipeline processes the frame. Dropping the guard unrefs
+/// and frees the clone, returning the surface to the pool.
+#[cfg(feature = "ffmpeg")]
+struct AvFrameGuard {
+    frame: *mut ffmpeg_sys_next::AVFrame,
+}
+
+#[cfg(feature = "ffmpeg")]
+impl Drop for AvFrameGuard {
+    fn drop(&mut self) {
+        // SAFETY: `frame` is a heap-allocated AVFrame created by `av_frame_clone`
+        // in `extract_frame` and owned exclusively by this guard.
+        unsafe {
+            ffmpeg_sys_next::av_frame_unref(self.frame);
+            ffmpeg_sys_next::av_frame_free(&mut self.frame);
+        }
+    }
+}
+
+// SAFETY: the pointer is owned exclusively by this guard; drop is the only
+// mutation, and it runs at most once when the Arc refcount reaches zero.
+#[cfg(feature = "ffmpeg")]
+unsafe impl Send for AvFrameGuard {}
+#[cfg(feature = "ffmpeg")]
+unsafe impl Sync for AvFrameGuard {}
+
+// ── get_format callback ───────────────────────────────────────────────────────
+
+/// Called by FFmpeg when the decoder needs to choose a pixel format for its
+/// output frames.
+///
+/// Modelled on `vd_lavc.c:get_format_hwdec` + `init_generic_hwaccel`:
+///   1. Walk `pix_fmts` looking for `AV_PIX_FMT_VAAPI`.
+///   2. If found, call `avcodec_get_hw_frames_parameters` to ask FFmpeg for
+///      the required pool size, then `av_hwframe_ctx_init` to allocate surfaces.
+///   3. Set `avctx->hw_frames_ctx` and return `AV_PIX_FMT_VAAPI`.
+///   4. If VAAPI is not offered, fall back to `avcodec_default_get_format`.
+#[cfg(feature = "ffmpeg")]
+unsafe extern "C" fn get_format_vaapi(
+    avctx: *mut ffmpeg_sys_next::AVCodecContext,
+    pix_fmts: *const ffmpeg_sys_next::AVPixelFormat,
+) -> ffmpeg_sys_next::AVPixelFormat {
+    use ffmpeg_sys_next::*;
+
+    // Walk the offered format list.
+    let mut p = pix_fmts;
+    while unsafe { *p } != AVPixelFormat::AV_PIX_FMT_NONE {
+        if unsafe { *p } == AVPixelFormat::AV_PIX_FMT_VAAPI {
+            let avctx_r = unsafe { &mut *avctx };
+
+            // Recover the hw_device_ctx pointer stored in opaque.
+            if !avctx_r.opaque.is_null() {
+                let gfc = unsafe { &*(avctx_r.opaque as *const GetFormatCtx) };
+
+                if !gfc.hw_device_ctx.is_null() {
+                    let mut frames_ctx: *mut AVBufferRef = std::ptr::null_mut();
+
+                    // Ask libavcodec how many surfaces the codec needs.
+                    let ret = unsafe {
+                        avcodec_get_hw_frames_parameters(
+                            avctx,
+                            gfc.hw_device_ctx,
+                            AVPixelFormat::AV_PIX_FMT_VAAPI,
+                            &mut frames_ctx,
+                        )
+                    };
+
+                    if ret >= 0 && !frames_ctx.is_null() {
+                        // Add extra surfaces for the pipeline (render + present).
+                        // Mirrors mpv's hwdec_get_extra_frames() logic.
+                        let fctx = unsafe { &mut *((*frames_ctx).data as *mut AVHWFramesContext) };
+                        if fctx.initial_pool_size > 0 {
+                            fctx.initial_pool_size += 5; // HWDEC_EXTRA_FRAMES equivalent
+                        }
+
+                        let init_ret = unsafe { av_hwframe_ctx_init(frames_ctx) };
+                        if init_ret >= 0 {
+                            // Transfer ownership to avctx (avctx->hw_frames_ctx starts null).
+                            avctx_r.hw_frames_ctx = frames_ctx;
+                            tracing::debug!(
+                                pool_size = fctx.initial_pool_size,
+                                "VAAPI hw_frames_ctx initialised"
+                            );
+                            return AVPixelFormat::AV_PIX_FMT_VAAPI;
+                        } else {
+                            tracing::warn!(ret = init_ret, "av_hwframe_ctx_init failed");
+                            unsafe { av_buffer_unref(&mut frames_ctx) };
+                        }
+                    } else {
+                        tracing::warn!(
+                            ret,
+                            "avcodec_get_hw_frames_parameters failed, returning VAAPI anyway"
+                        );
+                        // Still return VAAPI; some drivers handle pool allocation
+                        // internally without needing hw_frames_ctx.
+                        return AVPixelFormat::AV_PIX_FMT_VAAPI;
+                    }
+                }
+            }
+            return AVPixelFormat::AV_PIX_FMT_VAAPI;
+        }
+        p = unsafe { p.add(1) };
+    }
+
+    // VAAPI not offered; fall back to FFmpeg's default software selection.
+    tracing::debug!("VAAPI not offered by decoder; falling back to software");
+    unsafe { avcodec_default_get_format(avctx, pix_fmts) }
+}
+
+// ── VideoDecoder ─────────────────────────────────────────────────────────────
+
+/// Video decoder: demuxer + hw device context + AVCodecContext.
+///
+/// Call [`decode_one_frame`][VideoDecoder::decode_one_frame] in a loop until
+/// it returns `Ok(None)` (EOF).
+pub struct VideoDecoder {
+    demuxer: Demuxer,
+    _hw_device: HwDeviceCtx,
+    video_stream_idx: i32,
+    frame_number: u64,
+    flushing: bool, // true once EOF packet has been sent
+
+    #[cfg(feature = "ffmpeg")]
+    codec_ctx: *mut ffmpeg_sys_next::AVCodecContext,
+    #[cfg(feature = "ffmpeg")]
+    av_frame: *mut ffmpeg_sys_next::AVFrame,
+    /// Timebase of the selected video stream (`AVStream::time_base`).
+    #[cfg(feature = "ffmpeg")]
+    time_base: ffmpeg_sys_next::AVRational,
+
+    /// Pinned context for the get_format callback.
+    #[cfg(feature = "ffmpeg")]
+    _get_format_ctx: Box<GetFormatCtx>,
+}
+
+// SAFETY: all raw pointers are owned exclusively by this struct and not shared
+// across threads. Moving `VideoDecoder` to a decode thread is safe.
+#[cfg(feature = "ffmpeg")]
+unsafe impl Send for VideoDecoder {}
+
+impl Drop for VideoDecoder {
+    fn drop(&mut self) {
+        #[cfg(feature = "ffmpeg")]
+        // SAFETY: Both allocations are owned by this struct; Drop runs exactly once.
+        unsafe {
+            if !self.av_frame.is_null() {
+                ffmpeg_sys_next::av_frame_free(&mut self.av_frame);
+            }
+            if !self.codec_ctx.is_null() {
+                ffmpeg_sys_next::avcodec_free_context(&mut self.codec_ctx);
+            }
+        }
+    }
+}
+
+impl VideoDecoder {
+    /// Open a video file and prepare the decoder for `hw_kind`.
+    ///
+    /// `device_path` — DRM render node for VAAPI (e.g. `"/dev/dri/renderD128"`).
+    /// Pass `None` to use the default (`/dev/dri/renderD128` on Linux).
+    ///
+    /// `interrupt` is a shared cancellation flag installed on the demuxer's
+    /// `AVIOInterruptCB`; set it to abort a decode thread blocked in I/O.
+    pub fn open(
+        path: &str,
+        hw_kind: HwAccelKind,
+        device_path: Option<&str>,
+        interrupt: Arc<AtomicBool>,
+    ) -> Result<Self, DecodeError> {
+        #[cfg(not(feature = "ffmpeg"))]
+        {
+            let _ = (path, hw_kind, device_path, interrupt);
+            return Err(DecodeError::NotBuilt);
+        }
+
+        #[cfg(feature = "ffmpeg")]
+        {
+            use ffmpeg_sys_next::*;
+
+            // ── 1. Open the container ────────────────────────────────────────
+            let demuxer = Demuxer::open(path, hw_kind, interrupt)?;
+
+            // Find the first video stream.
+            let (video_stream_idx, codec_id, time_base) = demuxer
+                .streams()
+                .iter()
+                .find(|s| s.is_video)
+                .map(|s| {
+                    // Re-read stream to get time_base directly.
+                    let fmt_ctx = demuxer.as_ptr();
+                    let st = unsafe { *(*fmt_ctx).streams.add(s.index as usize) };
+                    let tb = unsafe { (*st).time_base };
+                    (s.index as i32, s.codec_id, tb)
+                })
+                .ok_or_else(|| DecodeError::NoVideoStream {
+                    path: path.to_owned(),
+                })?;
+
+            // ── 2. Create the hardware device context ─────────────────────────
+            let hw_device = HwDeviceCtx::create(hw_kind, device_path, None)?;
+
+            // ── 3. Open the codec ─────────────────────────────────────────────
+            let codec =
+                unsafe { avcodec_find_decoder(std::mem::transmute::<u32, AVCodecID>(codec_id)) };
+            if codec.is_null() {
+                return Err(DecodeError::HwAccelInit {
+                    accel: hw_kind,
+                    msg: format!("no decoder for codec_id={codec_id}"),
+                });
+            }
+
+            let codec_ctx = unsafe { avcodec_alloc_context3(codec) };
+            if codec_ctx.is_null() {
+                return Err(DecodeError::HwAccelInit {
+                    accel: hw_kind,
+                    msg: "avcodec_alloc_context3 failed (OOM)".into(),
+                });
+            }
+
+            // Copy codec parameters from the stream.
+            let fmt_ctx = demuxer.as_ptr();
+            let codecpar =
+                unsafe { (*(*(*fmt_ctx).streams.add(video_stream_idx as usize))).codecpar };
+            let ret = unsafe { avcodec_parameters_to_context(codec_ctx, codecpar) };
+            if ret < 0 {
+                unsafe { avcodec_free_context(&mut (codec_ctx as *mut _)) };
+                return Err(DecodeError::HwAccelInit {
+                    accel: hw_kind,
+                    msg: format!("avcodec_parameters_to_context failed (ret={ret})"),
+                });
+            }
+
+            // Attach the hw device context — FFmpeg will allocate hw_frames_ctx
+            // automatically if the decoder supports it, or the get_format
+            // callback will do it explicitly.
+            unsafe {
+                (*codec_ctx).hw_device_ctx = hw_device.av_ref();
+            }
+
+            // Pin the GetFormatCtx on the heap so its address is stable.
+            let get_format_ctx = Box::new(GetFormatCtx {
+                hw_device_ctx: hw_device.as_ptr(),
+            });
+
+            // Store a raw pointer to it in avctx->opaque for the callback.
+            unsafe {
+                (*codec_ctx).opaque =
+                    &*get_format_ctx as *const GetFormatCtx as *mut std::ffi::c_void;
+                (*codec_ctx).get_format = Some(get_format_vaapi);
+            }
+
+            // Use multiple threads for software decode; hw decode handles
+            // threading internally.
+            if hw_kind == HwAccelKind::Software {
+                unsafe {
+                    (*codec_ctx).thread_count = 0; // FFmpeg picks optimal count
+                }
+            }
+
+            let ret = unsafe { avcodec_open2(codec_ctx, codec, std::ptr::null_mut()) };
+            if ret < 0 {
+                unsafe { avcodec_free_context(&mut (codec_ctx as *mut _)) };
+                return Err(DecodeError::HwAccelInit {
+                    accel: hw_kind,
+                    msg: format!("avcodec_open2 failed (ret={ret})"),
+                });
+            }
+
+            // ── 4. Allocate a reusable AVFrame ────────────────────────────────
+            let av_frame = unsafe { av_frame_alloc() };
+            if av_frame.is_null() {
+                unsafe { avcodec_free_context(&mut (codec_ctx as *mut _)) };
+                return Err(DecodeError::HwAccelInit {
+                    accel: hw_kind,
+                    msg: "av_frame_alloc failed (OOM)".into(),
+                });
+            }
+
+            tracing::info!(
+                path,
+                codec_id,
+                hw     = %hw_kind,
+                stream = video_stream_idx,
+                "decoder opened"
+            );
+
+            Ok(VideoDecoder {
+                demuxer,
+                _hw_device: hw_device,
+                video_stream_idx,
+                frame_number: 0,
+                flushing: false,
+                codec_ctx,
+                av_frame,
+                time_base,
+                _get_format_ctx: get_format_ctx,
+            })
+        }
+    }
+
+    /// Decode and return the next available video frame.
+    ///
+    /// Returns `Ok(None)` when the stream is fully drained (EOF + decoder
+    /// flushed). Returns `Err` on a hard decode error.
+    ///
+    /// The `HwFrame::handle` will be:
+    /// * `HwSurfaceHandle::Vaapi` when hw_kind is `Vaapi` and the codec
+    ///   offered `AV_PIX_FMT_VAAPI`.
+    /// * `HwSurfaceHandle::Software` for software-decoded frames.
+    pub fn decode_one_frame(&mut self) -> Result<Option<HwFrame>, DecodeError> {
+        #[cfg(not(feature = "ffmpeg"))]
+        return Err(DecodeError::NotBuilt);
+
+        #[cfg(feature = "ffmpeg")]
+        {
+            use ffmpeg_sys_next::*;
+
+            loop {
+                // ── Try to pull a frame from the decoder first ─────────────
+                let ret = unsafe { avcodec_receive_frame(self.codec_ctx, self.av_frame) };
+
+                if ret == 0 {
+                    // Got a decoded frame.
+                    let frame = self.extract_frame()?;
+                    return Ok(Some(frame));
+                }
+
+                if ret == AVERROR_EOF {
+                    // Decoder fully drained.
+                    return Ok(None);
+                }
+
+                if ret != AVERROR_EAGAIN {
+                    return Err(DecodeError::ReceiveFrame(ret));
+                }
+
+                // AVERROR(EAGAIN) — decoder needs more input.
+
+                if self.flushing {
+                    // We already sent the EOF packet; keep draining until the
+                    // decoder says AVERROR_EOF.
+                    continue;
+                }
+
+                // ── Read the next packet from the demuxer ──────────────────
+                match self.demuxer.read_packet()? {
+                    None => {
+                        // Container EOF — flush the decoder.
+                        let ret = unsafe { avcodec_send_packet(self.codec_ctx, std::ptr::null()) };
+                        if ret < 0 && ret != AVERROR_EAGAIN {
+                            return Err(DecodeError::ReceiveFrame(ret));
+                        }
+                        self.flushing = true;
+                    }
+                    Some(pkt) => {
+                        // Skip packets that belong to other streams (audio, subtitles…).
+                        if pkt.stream_index as i32 != self.video_stream_idx {
+                            continue;
+                        }
+
+                        let av_pkt = pkt.av_packet_ptr as *const AVPacket;
+                        let ret = unsafe { avcodec_send_packet(self.codec_ctx, av_pkt) };
+                        // AVERROR(EAGAIN) here means the internal queue is full;
+                        // the caller should retry after receiving a frame.
+                        if ret < 0 && ret != AVERROR_EAGAIN {
+                            return Err(DecodeError::ReceiveFrame(ret));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reference to the stream list from the underlying demuxer.
+    pub fn streams(&self) -> &[crate::demux::StreamInfo] {
+        self.demuxer.streams()
+    }
+
+    /// Seek to `target_us` microseconds from the start of the file.
+    ///
+    /// Snaps to the nearest preceding keyframe (via the demuxer), flushes the
+    /// codec so the next [`decode_one_frame`](VideoDecoder::decode_one_frame)
+    /// calls decode from the seek target, and resets the flushing state.
+    pub fn seek(&mut self, target_us: i64) -> Result<(), DecodeError> {
+        #[cfg(not(feature = "ffmpeg"))]
+        return Err(DecodeError::NotBuilt);
+
+        #[cfg(feature = "ffmpeg")]
+        {
+            self.demuxer.seek(target_us)?;
+            // SAFETY: codec_ctx is owned by this struct and is valid for its
+            // lifetime; flush_buffers only resets internal decoder state.
+            unsafe { ffmpeg_sys_next::avcodec_flush_buffers(self.codec_ctx) };
+            self.flushing = false;
+            Ok(())
+        }
+    }
+
+    // ── Private helpers ──────────────────────────────────────────────────────
+
+    /// Extract an [`HwFrame`] from the current `av_frame` contents and unref it.
+    #[cfg(feature = "ffmpeg")]
+    fn extract_frame(&mut self) -> Result<HwFrame, DecodeError> {
+        use ffmpeg_sys_next::*;
+
+        // SAFETY: self.av_frame was successfully filled by avcodec_receive_frame.
+        let frame = unsafe { &*self.av_frame };
+        let fmt = frame.format;
+
+        let handle = self.extract_surface_handle(frame, fmt)?;
+
+        let pts_us = if frame.pts != AV_NOPTS_VALUE {
+            unsafe {
+                av_rescale_q(
+                    frame.pts,
+                    self.time_base,
+                    AVRational {
+                        num: 1,
+                        den: 1_000_000,
+                    },
+                )
+            }
+        } else {
+            -1
+        };
+
+        let duration_us = if frame.duration > 0 {
+            unsafe {
+                av_rescale_q(
+                    frame.duration,
+                    self.time_base,
+                    AVRational {
+                        num: 1,
+                        den: 1_000_000,
+                    },
+                )
+            }
+        } else {
+            0
+        };
+
+        let color = color_metadata_from_av_frame(frame);
+        let width = frame.width as u32;
+        let height = frame.height as u32;
+        let frame_number = self.frame_number;
+
+        // Keep the backing surface (or software buffer) alive for the interop
+        // layer by attaching a refcounted AVFrame clone to the HwFrame; then
+        // unref the reusable AVFrame so the next avcodec_receive_frame can fill
+        // it again. (The HwFrame's drop guard returns the surface to the pool.)
+        let clone = unsafe { av_frame_clone(self.av_frame) };
+        if clone.is_null() {
+            return Err(DecodeError::SurfaceExtract(
+                "av_frame_clone failed (OOM)".into(),
+            ));
+        }
+        unsafe { av_frame_unref(self.av_frame) };
+        self.frame_number += 1;
+
+        Ok(HwFrame::new(
+            handle,
+            pts_us,
+            duration_us,
+            width,
+            height,
+            frame_number,
+            color,
+        )
+        .with_drop_guard(Arc::new(AvFrameGuard { frame: clone })))
+    }
+
+    /// Extract the platform-specific surface handle from a decoded `AVFrame`.
+    #[cfg(feature = "ffmpeg")]
+    fn extract_surface_handle(
+        &self,
+        frame: &ffmpeg_sys_next::AVFrame,
+        fmt: i32,
+    ) -> Result<HwSurfaceHandle, DecodeError> {
+        use ffmpeg_sys_next::AVPixelFormat;
+
+        #[cfg(target_os = "linux")]
+        if fmt == AVPixelFormat::AV_PIX_FMT_VAAPI as i32 {
+            // The VAAPI surface ID is stored in data[3] as a uintptr_t.
+            // See FFmpeg's `hwcontext_vaapi.c:vaapi_transfer_data_from`.
+            // mpv reference: `video/mp_image.c:mp_image_hw_upload` and
+            //               `video/decode/vd_lavc.c:receive_frame`.
+            let surface_id = frame.data[3] as usize as u32;
+            // The DRM fd is owned by `_hw_device` and valid for the decoder's
+            // lifetime.  The interop layer uses it (read-only) for
+            // `vaGetDisplayDRM` + `vaExportSurfaceHandle`.
+            return Ok(HwSurfaceHandle::Vaapi {
+                surface_id,
+                drm_device_fd: self._hw_device.drm_fd(),
+            });
+        }
+
+        // Software / CPU frame — data[0] points to the luma plane.
+        if fmt >= 0 {
+            return Ok(HwSurfaceHandle::Software {
+                width: frame.width as u32,
+                height: frame.height as u32,
+                pix_fmt: fmt,
+            });
+        }
+
+        Err(DecodeError::SurfaceExtract(format!(
+            "unknown pixel format {fmt} in decoded frame"
+        )))
+    }
+}
+
+// ── AVCodecID transmute helper ───────────────────────────────────────────────
+
+// We store codec_id as u32 in StreamInfo; transmuting back to AVCodecID is
+// safe because avcodec stores exactly those u32 values.
+#[cfg(feature = "ffmpeg")]
+impl VideoDecoder {
+    fn time_base_for_stream(demuxer: &Demuxer, stream_idx: i32) -> ffmpeg_sys_next::AVRational {
+        use ffmpeg_sys_next::AVRational;
+        let fmt_ctx = demuxer.as_ptr();
+        unsafe {
+            let st = *(*fmt_ctx).streams.add(stream_idx as usize);
+            (*st).time_base
+        }
+    }
+}
+
+// Re-export constructor helper
+#[cfg(feature = "ffmpeg")]
+impl VideoDecoder {
+    // (time_base was inlined into open(); this stub silences dead_code)
+    #[allow(dead_code)]
+    fn _time_base(&self) -> ffmpeg_sys_next::AVRational {
+        self.time_base
+    }
+}

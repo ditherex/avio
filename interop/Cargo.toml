@@ -1,0 +1,64 @@
+[package]
+name        = "engine-interop"
+description = "Per-(decode-surface × GPU-backend) zero-copy import shims — the core original work"
+version.workspace     = true
+edition.workspace     = true
+authors.workspace     = true
+license.workspace     = true
+
+# ── Feature flags ──────────────────────────────────────────────────────────
+# Each interop pair is its own feature so a build only pulls in what is needed.
+# Platform cfg gates are applied inside each module independently.
+[features]
+default = []
+
+# Linux: VA-API decode surface → Vulkan (DMA-BUF / VK_EXT_external_memory_dma_buf)
+linux-vaapi-vulkan = [
+    "engine-gpu-vulkan/vulkan",
+    "engine-decode/ffmpeg",
+    "ash",
+]
+
+# Linux: NVDEC decode surface → Vulkan (CUDA↔Vulkan external memory, fast path)
+linux-nvdec-vulkan = [
+    "engine-gpu-vulkan/vulkan",
+    "engine-decode/ffmpeg",
+    "ash",
+]
+
+# Windows: D3D11VA decode surface → D3D11 / D3D12 (native, no cross-API hop)
+windows-d3d11va-d3d = [
+    "engine-gpu-d3d/d3d11",
+    "engine-decode/ffmpeg",
+]
+
+# Windows: D3D11VA decode surface → Vulkan (NT shared handle → VK_KHR_external_memory_win32)
+windows-d3d11va-vulkan = [
+    "engine-gpu-vulkan/vulkan",
+    "engine-gpu-d3d/d3d11",
+    "engine-decode/ffmpeg",
+    "ash",
+]
+
+# macOS: VideoToolbox CVPixelBuffer → IOSurface → MTLTexture
+macos-videotoolbox-metal = [
+    "engine-gpu-metal/metal",
+    "engine-decode/ffmpeg",
+]
+
+[dependencies]
+engine-core      = { path = "../core" }
+engine-decode    = { path = "../decode" }
+engine-gpu-vulkan = { path = "../gpu-vulkan" }
+engine-gpu-d3d   = { path = "../gpu-d3d" }
+engine-gpu-metal = { path = "../gpu-metal" }
+thiserror        = { workspace = true }
+anyhow           = { workspace = true }
+tracing          = { workspace = true }
+
+# ash is used directly in vulkan interop modules; declared optional so it is
+# only pulled in for features that involve a Vulkan backend.
+ash              = { workspace = true, optional = true }
+
+[build-dependencies]
+pkg-config = "0.3"

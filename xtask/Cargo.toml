@@ -1,0 +1,16 @@
+[package]
+name = "xtask"
+description = "Build tooling: header generation, CI matrix helpers"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+# xtask is never published and never linked into the engine binary.
+[[bin]]
+name = "xtask"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+cbindgen = "0.29.4"

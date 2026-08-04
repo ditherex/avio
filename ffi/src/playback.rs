@@ -1,0 +1,1894 @@
+//! Playback session — the Phase 2 decode→render→output pipeline.
+//!
+//! # Thread model (2 threads per session)
+//!
+//! ```text
+//!                bounded frame channel             bounded output queue
+//!  decode thread ────────────────► render thread ────────────────► caller
+//!     (FFmpeg)                    (interop + libplacebo)          (engine_acquire_frame)
+//!        ▲                              │
+//!        └──── ctrl channel ◄────────────┴──── recycle channel ────► EngineFrame drop
+//!             (seek / shutdown)              (frame returned for    │
+//!                                             render-thread drop)   └ engine_release_frame
+//! ```
+//!
+//! * **Decode thread** — runs [`DecodeSource`] (FFmpeg demux/decode by
+//!   default), pushes decoded [`HwFrame`]s into a bounded channel. Stays alive
+//!   at EOF so a later seek can restart it.
+//! * **Render thread** — pops frames, imports the native surface into Vulkan
+//!   and runs the libplacebo pipeline, pushes [`OutputFrame`]s into the bounded
+//!   output queue. Owns the libplacebo pipeline, so all `pl_*` teardown happens
+//!   on this thread.
+//! * Both loops gate on a `playing` flag so a paused session burns no GPU/CPU.
+//!
+//! # Design notes (see docs/04-decisions.md)
+//!
+//! * The output queue **evicts the oldest frame** when full (mpv semantics) so
+//!   the caller always gets the freshest frame.
+//! * Dropping an [`OutputFrame`] runs its `recycle_drop` closure — always on
+//!   the render thread — returning GPU textures to their owning thread.
+//! * A seek is issued over the ctrl channel; the decode thread seeks the
+//!   decoder and then pushes a `SeekFlush` marker **on the same FIFO channel**
+//!   (a blocking send, so it cannot be dropped when the channel is momentarily
+//!   full) ahead of any post-seek frame. The render thread then drains the
+//!   channel, clears the output queue of pre-seek frames, and fires exactly one
+//!   `SeekComplete` on the first post-seek frame — mirroring mpv's
+//!   `mp_seek` → `reset_playback_state` + `handle_playback_restart`.
+//!
+//! # Testability
+//!
+//! Both worker loops are parameterised: [`PlaybackSession::new`] takes a
+//! [`DecodeSource`] (FFmpeg by default) and the render loop operates on
+//! [`HwFrame`]s, so the unit tests drive the real queue/acquire/release logic
+//! with synthetic software frames and no GPU.
+
+use std::collections::VecDeque;
+use std::os::raw::c_void;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use crossbeam_channel::{bounded, Receiver, Sender};
+use engine_core::{
+    EngineError, EngineEvent, EventBus, MediaClock, PlaybackState, PropertyRegistry,
+};
+use engine_decode::{DecodeError, HwFrame, VideoDecoder};
+use parking_lot::Mutex;
+
+// ── Command / message types ────────────────────────────────────────────────
+
+/// Commands sent from the caller thread to the decode thread.
+pub(crate) enum PlaybackCommand {
+    /// Seek to a target position (microseconds). The decode thread seeks the
+    /// underlying source, then pushes a `SeekFlush` marker.
+    Seek { target_us: i64 },
+    /// Stop the session. Both threads exit after draining pending work.
+    Shutdown,
+}
+
+/// Clamp an absolute seek target (seconds) to the playable range, in
+/// microseconds. Mirrors mpv: the reported playback position is clamped to
+/// `[0, length]` (`get_playback_time`, `playloop.c:555-569`) and negative
+/// targets clamp to 0 (`cmd_seek`, `command.c:5953-5960`). When the duration is
+/// unknown the target is only clamped below 0; the demuxer clamps within its
+/// own range either way.
+pub(crate) fn clamp_seek_us(seconds: f64, duration_us: Option<i64>) -> i64 {
+    let target_us = (seconds.max(0.0) * 1_000_000.0) as i64;
+    match duration_us {
+        Some(dur) if dur > 0 => target_us.min(dur),
+        _ => target_us,
+    }
+}
+
+/// Messages on the decode→render FIFO channel. `SeekFlush` must arrive before
+/// any post-seek frame so the render thread can discard pre-seek frames in
+/// order. `EndOfStream` is FIFO after the last frame so the render thread can
+/// emit `Ended`/`EndOfFile` only once every frame has been presented (mpv
+/// `STATUS_DRAINING` → `STATUS_EOF`, `player/video.c:1092-1121`).
+enum FrameMsg {
+    Frame(HwFrame),
+    SeekFlush,
+    EndOfStream,
+}
+
+/// A processed frame ready for the caller, plus the hook that releases its GPU
+/// resources. The closure runs **on the render thread** when the frame is
+/// recycled (via the C `EngineFrame`'s drop) or at shutdown.
+pub(crate) struct OutputFrame {
+    /// Raw native texture handle handed to the C consumer.
+    pub(crate) native_handle: *mut c_void,
+    /// Frame width in pixels.
+    pub(crate) width: u32,
+    /// Frame height in pixels.
+    pub(crate) height: u32,
+    /// Presentation timestamp in seconds.
+    pub(crate) pts_seconds: f64,
+    /// Runs exactly once, on the render thread, to free the backing texture
+    /// (e.g. return the pl_tex to libplacebo's pool).
+    pub(crate) recycle_drop: Option<Box<dyn FnOnce() + Send>>,
+}
+
+// SAFETY: `native_handle` is only read by the consumer as an opaque value; the
+// resources it refers to are freed inside `recycle_drop`, which always runs on
+// the render thread. Moving the struct between threads is safe.
+unsafe impl Send for OutputFrame {}
+
+// ── Output queue (bounded, evict-oldest) ────────────────────────────────────
+
+/// Bounded queue of [`OutputFrame`]s with mpv-style semantics: when full, the
+/// **oldest** frame is evicted (dropped) so the caller always receives the
+/// freshest frame.
+///
+/// Pushes happen on the render thread (where eviction drops also run); pops
+/// happen on the caller thread via `engine_acquire_frame`.
+pub(crate) struct OutputQueue {
+    inner: Mutex<VecDeque<OutputFrame>>,
+    capacity: usize,
+}
+
+impl OutputQueue {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            inner: Mutex::new(VecDeque::new()),
+            capacity: capacity.max(1),
+        }
+    }
+
+    /// Push a frame, evicting the oldest when full. Evicted frames are dropped
+    /// here, which runs their `recycle_drop` closure on the calling (render)
+    /// thread.
+    pub(crate) fn push(&self, frame: OutputFrame) {
+        let mut q = self.inner.lock();
+        if q.len() >= self.capacity {
+            if let Some(evicted) = q.pop_front() {
+                if let Some(drop_fn) = evicted.recycle_drop {
+                    drop_fn();
+                }
+            }
+        }
+        q.push_back(frame);
+    }
+
+    /// Pop the oldest frame, or `None` when empty. The returned frame's
+    /// resources are NOT freed here — the caller owns them until release.
+    pub(crate) fn pop(&self) -> Option<OutputFrame> {
+        self.inner.lock().pop_front()
+    }
+
+    /// Number of frames currently buffered.
+    pub(crate) fn len(&self) -> usize {
+        self.inner.lock().len()
+    }
+
+    /// Drain every buffered frame, running its `recycle_drop` closure. Must be
+    /// called on the render thread during shutdown.
+    pub(crate) fn clear_and_drop(&self) {
+        let mut q = self.inner.lock();
+        while let Some(frame) = q.pop_front() {
+            if let Some(drop_fn) = frame.recycle_drop {
+                drop_fn();
+            }
+        }
+    }
+}
+
+// ── Shared state ────────────────────────────────────────────────────────────
+
+/// State read and written by the caller thread and both worker threads.
+struct Shared {
+    /// Master gate: both worker loops block while `false` (paused / not yet
+    /// started). Set by `engine_play` / `engine_pause`.
+    playing: AtomicBool,
+    /// Shutdown signal; threads check this every iteration and on wake.
+    shutdown: AtomicBool,
+    /// Playback state machine (single source of truth for the C API).
+    state: Arc<Mutex<PlaybackState>>,
+    /// Where worker threads publish engine events.
+    event_bus: Arc<EventBus>,
+    /// Most recent seek target (µs), read by the render thread to report
+    /// `SeekComplete` with the requested position.
+    seek_target_us: AtomicI64,
+    /// A seek has been issued but its flush marker has not yet been processed
+    /// (`engine_seek` sets it; `handle_seek_flush` clears it). While set, the
+    /// render thread must not pace pre-seek frames against the frozen clock —
+    /// the decode thread races up to `CAP` frames ahead, so a pre-seek frame
+    /// can carry a PTS beyond the seek target and would otherwise be paced
+    /// forever (the clock never advances to it), stalling the render thread
+    /// and deadlocking the blocking `SeekFlush` send in `do_seek`.
+    seek_in_flight: AtomicBool,
+    /// Master playback clock, driven by the C layer (`engine_play`/`pause`/
+    /// `seek`). The render thread paces frame presentation against it, the
+    /// same way mpv's VO thread paces against `mp_time`/the master clock.
+    clock: Arc<MediaClock>,
+    /// Property observation registry (mpv `mpv_observe_property` analog). The
+    /// render thread flushes changed properties on every tick; the C layer
+    /// flushes on state transitions. `duration_us` is duplicated here so the
+    /// render thread can compute values without owning the session.
+    properties: Arc<Mutex<PropertyRegistry>>,
+    duration_us: Option<i64>,
+}
+
+// ── Decode source ───────────────────────────────────────────────────────────
+
+/// Anything that can produce decoded frames and seek. The default
+/// implementation wraps [`VideoDecoder`]; tests substitute a channel-backed
+/// source.
+pub(crate) trait DecodeSource {
+    /// Decode and return the next frame. `Ok(None)` means end-of-stream
+    /// (drained); the source must remain seekable afterwards.
+    fn next_frame(&mut self) -> Result<Option<HwFrame>, DecodeError>;
+
+    /// Seek to `target_us` microseconds from the start. The next
+    /// [`next_frame`](DecodeSource::next_frame) call decodes from the target.
+    fn seek(&mut self, target_us: i64) -> Result<(), DecodeError>;
+}
+
+/// Production [`DecodeSource`]: FFmpeg demux/decode via [`VideoDecoder`].
+pub(crate) struct DecoderSource(pub(crate) VideoDecoder);
+
+impl DecodeSource for DecoderSource {
+    fn next_frame(&mut self) -> Result<Option<HwFrame>, DecodeError> {
+        self.0.decode_one_frame()
+    }
+
+    fn seek(&mut self, target_us: i64) -> Result<(), DecodeError> {
+        self.0.seek(target_us)
+    }
+}
+
+// ── Renderer ────────────────────────────────────────────────────────────────
+
+/// Turns a decoded [`HwFrame`] into an [`OutputFrame`]. Owned by the render
+/// thread; in a libplacebo build it holds the pipeline, so the pipeline is
+/// dropped on the render thread at shutdown.
+pub(crate) struct Renderer {
+    /// libplacebo render pipeline + owning Vulkan device. Moved into the
+    /// render thread by `engine_play`; dropped there on shutdown.
+    #[cfg(feature = "libplacebo")]
+    pipeline: Option<Box<crate::RenderPipelineHandle>>,
+    /// Warn about the software passthrough at most once.
+    warned_software: bool,
+}
+
+impl Renderer {
+    pub(crate) fn new() -> Self {
+        Self {
+            #[cfg(feature = "libplacebo")]
+            pipeline: None,
+            warned_software: false,
+        }
+    }
+
+    /// Attach the render pipeline created by `engine_init_renderer`. Called
+    /// once when the threads spawn.
+    #[cfg(feature = "libplacebo")]
+    pub(crate) fn attach_pipeline(&mut self, pipeline: Option<Box<crate::RenderPipelineHandle>>) {
+        self.pipeline = pipeline;
+    }
+
+    fn render_frame(&mut self, frame: HwFrame) -> Result<OutputFrame, EngineError> {
+        // Dispatch by `matches!` (which does not borrow) so `frame` can move
+        // into the per-surface renderer.
+        if matches!(
+            frame.handle,
+            engine_decode::HwSurfaceHandle::Software { .. }
+        ) {
+            return self.render_software(frame);
+        }
+        #[cfg(all(
+            feature = "linux-vaapi-vulkan",
+            feature = "libplacebo",
+            target_os = "linux"
+        ))]
+        {
+            if matches!(frame.handle, engine_decode::HwSurfaceHandle::Vaapi { .. }) {
+                return self.render_vaapi(frame);
+            }
+        }
+        Err(EngineError::InvalidState(format!(
+            "unsupported surface type {:?}",
+            frame.handle
+        )))
+    }
+
+    /// VA-API → Vulkan → libplacebo path (Linux, both features on). The DMA-BUF
+    /// import is zero-copy; the libplacebo `RenderOutput` is returned and freed
+    /// on the render thread.
+    #[cfg(all(
+        feature = "linux-vaapi-vulkan",
+        feature = "libplacebo",
+        target_os = "linux"
+    ))]
+    fn render_vaapi(&mut self, frame: HwFrame) -> Result<OutputFrame, EngineError> {
+        let pipeline = self.pipeline.as_mut().ok_or_else(|| {
+            EngineError::InvalidState(
+                "VAAPI frame but no render pipeline — call engine_init_renderer first".into(),
+            )
+        })?;
+
+        let vk_frame = engine_interop::linux_vaapi_vulkan::import_vaapi_to_vulkan(
+            &frame,
+            &pipeline.device,
+        )
+        .map_err(EngineError::from)?;
+
+        let params = engine_render::RenderParams {
+            output_width: frame.width,
+            output_height: frame.height,
+            color: frame.color_metadata.clone(),
+            hdr_tonemapping: false,
+            deband: true,
+            scale_filter: String::new(),
+        };
+
+        // `vk_frame` drops here, before `frame` returns its surface to the
+        // decoder pool — the DMA-BUF fd chain must outlive the import.
+        let out = pipeline.pipeline.render(&vk_frame, &params).map_err(|e| {
+            EngineError::GpuError {
+                backend: "render".into(),
+                msg: e.to_string(),
+            }
+        })?;
+
+        Ok(OutputFrame {
+            native_handle: out.vk_image as *mut c_void,
+            width: out.width,
+            height: out.height,
+            pts_seconds: frame.pts_seconds(),
+            recycle_drop: Some(Box::new(move || drop(out))),
+        })
+    }
+
+    /// VA-API frames on builds without the full render stack (interop +
+    /// libplacebo) cannot be presented yet.
+    #[cfg(not(all(
+        feature = "linux-vaapi-vulkan",
+        feature = "libplacebo",
+        target_os = "linux"
+    )))]
+    fn render_vaapi(&mut self, _frame: HwFrame) -> Result<OutputFrame, EngineError> {
+        Err(EngineError::InteropError(
+            "VAAPI→Vulkan rendering requires the 'linux-vaapi-vulkan' + 'libplacebo' features"
+                .into(),
+        ))
+    }
+
+    /// Software frames pass through without GPU upload. The `native_handle`
+    /// points at a CPU-side payload describing the frame — not a GPU texture —
+    /// until the CPU→GPU upload lands with the software-Vulkan step (Step 3 of
+    /// docs/05-next-steps.md). This keeps the queue/acquire/release plumbing
+    /// testable headlessly.
+    fn render_software(&mut self, frame: HwFrame) -> Result<OutputFrame, EngineError> {
+        if !self.warned_software {
+            self.warned_software = true;
+            tracing::warn!(
+                w = frame.width,
+                h = frame.height,
+                "software frame passthrough: CPU→GPU upload not yet implemented"
+            );
+        }
+
+        let payload = Arc::new(SoftFramePayload {
+            width: frame.width,
+            height: frame.height,
+            pts_seconds: frame.pts_seconds(),
+        });
+        let keep_alive = Arc::clone(&payload);
+
+        Ok(OutputFrame {
+            native_handle: Arc::as_ptr(&payload) as *mut c_void,
+            width: frame.width,
+            height: frame.height,
+            pts_seconds: frame.pts_seconds(),
+            recycle_drop: Some(Box::new(move || {
+                drop(keep_alive);
+            })),
+        })
+    }
+}
+
+impl Default for Renderer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// CPU-side payload backing a software-passthrough `OutputFrame`.
+struct SoftFramePayload {
+    width: u32,
+    height: u32,
+    pts_seconds: f64,
+}
+
+// ── Decode thread ───────────────────────────────────────────────────────────
+
+/// The decode loop. Lives for the whole session: it survives EOF so a later
+/// seek can restart decoding from the new position.
+struct DecodeThread {
+    source: Box<dyn DecodeSource + Send>,
+    frame_tx: Sender<FrameMsg>,
+    ctrl_rx: Receiver<PlaybackCommand>,
+    state_rx: Receiver<()>,
+    shared: Arc<Shared>,
+    eof_reported: bool,
+}
+
+impl DecodeThread {
+    fn run(mut self) {
+        loop {
+            if self.shared.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+
+            // ── Gate: block while paused, waking on play/pause or commands ──
+            if !self.shared.playing.load(Ordering::Acquire) {
+                crossbeam_channel::select! {
+                    recv(&self.ctrl_rx) -> cmd => {
+                        if let Ok(cmd) = cmd {
+                            if self.on_command(cmd) {
+                                return;
+                            }
+                        } else {
+                            return; // caller dropped the channel
+                        }
+                    }
+                    recv(&self.state_rx) -> _ => {} // re-check `playing`
+                }
+                continue;
+            }
+
+            // ── EOF: stay alive, waiting for a seek or shutdown ─────────────
+            if self.eof_reported {
+                if self.wait_for_seek_or_shutdown() {
+                    return;
+                }
+                continue;
+            }
+
+            match self.source.next_frame() {
+                Ok(Some(frame)) => {
+                    // Send with back-pressure; a ctrl message can interrupt the
+                    // send (rare) — the decoded frame is then simply dropped.
+                    crossbeam_channel::select! {
+                        send(&self.frame_tx, FrameMsg::Frame(frame)) -> r => {
+                            if r.is_err() {
+                                return; // render thread gone
+                            }
+                        }
+                        recv(&self.ctrl_rx) -> cmd => {
+                            if let Ok(cmd) = cmd {
+                                if self.on_command(cmd) {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {
+                    self.eof_reported = true;
+                    // Don't end playback from here: EOF must be reported only
+                    // after the *render* thread has presented the last frame
+                    // (mpv `STATUS_DRAINING` → `STATUS_EOF`, `video.c:1092-1121`).
+                    // Push a FIFO marker behind the final frame; the blocking
+                    // send orders it after every decoded frame and is unblocked
+                    // by the render thread draining on shutdown.
+                    if self.send_eof_marker() {
+                        return;
+                    }
+                    tracing::info!("decode reached end of stream (EOF marker queued)");
+                    if self.wait_for_seek_or_shutdown() {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    // A shutdown-issued interrupt is a clean stop, not a decode
+                    // error (mpv treats AVERROR_EXIT the same way).
+                    if matches!(e, DecodeError::Interrupted) {
+                        tracing::debug!("decode interrupted by shutdown");
+                        return;
+                    }
+                    self.shared.event_bus.push(EngineEvent::Error(e.to_string()));
+                    *self.shared.state.lock() = PlaybackState::Error;
+                    tracing::error!("decode error: {e}");
+                    self.wait_for_shutdown();
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Handle a command. Returns `true` when the thread should exit.
+    fn on_command(&mut self, cmd: PlaybackCommand) -> bool {
+        match cmd {
+            PlaybackCommand::Shutdown => true,
+            PlaybackCommand::Seek { target_us } => self.handle_seek_command(target_us),
+        }
+    }
+
+    /// Queue an `EndOfStream` marker behind the final decoded frame. Returns
+    /// `true` when the thread should exit (render thread gone). The blocking
+    /// send both enforces FIFO ordering (EOF cannot be reported before every
+    /// frame was presented) and is provably unblocked by shutdown: the render
+    /// thread drains its channel on exit (`RenderThread::run`).
+    fn send_eof_marker(&mut self) -> bool {
+        if self.frame_tx.send(FrameMsg::EndOfStream).is_err() {
+            return true;
+        }
+        false
+    }
+
+    /// Handle a `Seek` command. Multiple seeks queued while one is in flight
+    /// are coalesced into the last target: drain the ctrl channel, keep only
+    /// the newest `target_us`, and perform a single decoder seek. This mirrors
+    /// mpv's `queue_seek` (`playloop.c:454`), which overwrites `mpctx->seek`
+    /// rather than enqueueing, so a trailing seek always wins.
+    fn handle_seek_command(&mut self, first_target_us: i64) -> bool {
+        let mut target_us = first_target_us;
+        loop {
+            match self.ctrl_rx.try_recv() {
+                Ok(PlaybackCommand::Shutdown) => return true,
+                Ok(PlaybackCommand::Seek { target_us: t }) => target_us = t,
+                Err(crossbeam_channel::TryRecvError::Empty) => break,
+                Err(crossbeam_channel::TryRecvError::Disconnected) => return true,
+            }
+        }
+        self.do_seek(target_us);
+        false
+    }
+
+    /// Execute a decoder seek: reposition the source, flush its internals, and
+    /// mark the stream for the render thread (via a `SeekFlush` marker pushed
+    /// ahead of any post-seek frames) so it can discard pre-seek output.
+    fn do_seek(&mut self, target_us: i64) {
+        match self.source.seek(target_us) {
+            Ok(()) => {
+                self.eof_reported = false;
+                // FIFO: the flush marker must precede every post-seek frame, so
+                // the render thread discards pre-seek output in order. A blocking
+                // send cannot be dropped when the frame channel is momentarily
+                // full — exactly like mpv's `mp_seek`, which flushes the filter
+                // chain (`reset_playback_state` → `mp_filter_reset`) before any
+                // post-seek frame can flow.
+                if self.frame_tx.send(FrameMsg::SeekFlush).is_err() {
+                    return; // render thread gone
+                }
+                tracing::info!(target_us, "decoder seeked");
+            }
+            Err(e) => {
+                // No flush marker will follow: release the render thread's
+                // pacing gate so the next frame is paced normally again.
+                self.shared.seek_in_flight.store(false, Ordering::Release);
+                self.shared
+                    .event_bus
+                    .push(EngineEvent::Warning(format!("seek failed: {e}")));
+            }
+        }
+    }
+
+    /// Block until a seek or shutdown arrives (used after EOF).
+    ///
+    /// Returns `true` when the thread should exit (shutdown, or the caller
+    /// dropped the channel). Returns `false` after a successful seek, which
+    /// lets the main loop resume decoding from the new position.
+    fn wait_for_seek_or_shutdown(&mut self) -> bool {
+        loop {
+            match self.ctrl_rx.recv() {
+                Ok(PlaybackCommand::Shutdown) => return true,
+                Ok(PlaybackCommand::Seek { target_us }) => {
+                    self.do_seek(target_us);
+                    return false;
+                }
+                Err(_) => return true, // channel disconnected
+            }
+        }
+    }
+
+    /// Block until shutdown (used after a fatal decode error).
+    fn wait_for_shutdown(&mut self) {
+        loop {
+            match self.ctrl_rx.recv() {
+                Ok(PlaybackCommand::Shutdown) | Err(_) => return,
+                Ok(PlaybackCommand::Seek { .. }) => {} // ignore in Error state
+            }
+        }
+    }
+}
+
+// ── Render thread ───────────────────────────────────────────────────────────
+
+/// The render loop. Owns the [`Renderer`] (and thus the libplacebo pipeline),
+/// the output queue, and the recycle channel, so all GPU resource teardown runs
+/// on this thread.
+struct RenderThread {
+    frame_rx: Receiver<FrameMsg>,
+    recycle_rx: Receiver<OutputFrame>,
+    shutdown_rx: Receiver<()>,
+    state_rx: Receiver<()>,
+    output: Arc<OutputQueue>,
+    shared: Arc<Shared>,
+    renderer: Renderer,
+    /// Set after a `SeekFlush`; the first frame after it triggers `SeekComplete`.
+    awaiting_seek: bool,
+    /// Set after a `SeekFlush` (and on spawn): the first frame of a new segment
+    /// re-anchors the clock to its own PTS so playback starts immediately rather
+    /// than stalling on the segment's initial PTS (mirrors mpv starting the
+    /// video clock at the first frame's PTS).
+    anchor_pending: bool,
+    /// Warn about render failures at most once.
+    warned_error: bool,
+    /// Total frames recycled back to this thread (observable for tests/debug).
+    recycled: Arc<AtomicUsize>,
+    /// Master clock used to pace presentation (see [`Shared::clock`]).
+    clock: Arc<MediaClock>,
+}
+
+impl RenderThread {
+    fn run(mut self) {
+        loop {
+            if self.shared.shutdown.load(Ordering::Acquire) {
+                break;
+            }
+
+            // ── Paused: only recycle returned frames; drop stale ones ──────
+            if !self.shared.playing.load(Ordering::Acquire) {
+                crossbeam_channel::select! {
+                    recv(&self.state_rx) -> _ => {} // re-check `playing`
+                    recv(&self.shutdown_rx) -> _ => break,
+                    recv(&self.recycle_rx) -> frame => {
+                        if let Ok(frame) = frame {
+                            self.recycle(frame);
+                        }
+                    }
+                    recv(&self.frame_rx) -> msg => {
+                        // Seek is legal while paused (scrubbing). Don't render
+                        // frames while paused, but process the flush marker so
+                        // the seek is armed and completes when playback resumes,
+                        // and the EOF marker so an EOF reached while paused is
+                        // still surfaced (frames are dropped, so "presented"
+                        // degenerates to "drained" — see `handle_eof_marker`).
+                        if let Ok(msg) = msg {
+                            match msg {
+                                FrameMsg::SeekFlush => self.handle_seek_flush(),
+                                FrameMsg::EndOfStream => self.handle_eof_marker(),
+                                FrameMsg::Frame(_) => {}
+                            }
+                            // State transitions happen while paused too (EOF →
+                            // Ended, a seek that completes on resume is handled
+                            // in the playing branch): flush observers.
+                            self.flush_properties();
+                        }
+                    }
+                }
+                continue;
+            }
+
+            crossbeam_channel::select! {
+                recv(&self.frame_rx) -> msg => {
+                    match msg {
+                        Ok(msg) => self.on_frame_msg(msg),
+                        Err(_) => break, // decode thread gone
+                    }
+                }
+                recv(&self.recycle_rx) -> frame => {
+                    if let Ok(frame) = frame {
+                        self.recycle(frame);
+                    }
+                }
+                recv(&self.shutdown_rx) -> _ => break,
+                recv(&self.state_rx) -> _ => {} // re-check `playing` (pause)
+            }
+        }
+
+        // Drain everything so the decode thread's senders unblock and every
+        // outstanding GPU resource is freed on this thread.
+        while let Ok(_msg) = self.frame_rx.try_recv() {}
+        while let Ok(frame) = self.recycle_rx.try_recv() {
+            self.recycle(frame);
+        }
+        self.output.clear_and_drop();
+    }
+
+    fn on_frame_msg(&mut self, msg: FrameMsg) {
+        match msg {
+            FrameMsg::SeekFlush => self.handle_seek_flush(),
+            FrameMsg::EndOfStream => self.handle_eof_marker(),
+            FrameMsg::Frame(frame) => {
+                if self.awaiting_seek {
+                    self.awaiting_seek = false;
+                    let target_us = self.shared.seek_target_us.load(Ordering::Acquire);
+                    let position = Duration::from_micros(target_us.max(0) as u64);
+                    let resumed = self.shared.playing.load(Ordering::Acquire);
+                    *self.shared.state.lock() =
+                        if resumed { PlaybackState::Playing } else { PlaybackState::Paused };
+                    self.shared
+                        .event_bus
+                        .push(EngineEvent::SeekComplete { position });
+                    tracing::info!(?position, "seek complete");
+                }
+
+                // Pace presentation to the clock before doing any work, so a
+                // decode thread racing ahead can never flood the output queue
+                // with frames whose time has not come (mpv: the VO thread
+                // sleeps until frame->pts + duration — `vo.c` `vo_queue_frame`/
+                // `wait_until` — rather than rendering eagerly).
+                self.pace_frame(frame.pts_us);
+
+                match self.renderer.render_frame(frame) {
+                    Ok(out) => self.output.push(out),
+                    Err(e) => {
+                        if !self.warned_error {
+                            self.warned_error = true;
+                            self.shared
+                                .event_bus
+                                .push(EngineEvent::Warning(e.to_string()));
+                        }
+                        tracing::warn!("render skipped a frame: {e}");
+                    }
+                }
+            }
+        }
+        // Frame tick (or EOF/seek completion): flush changed observed properties
+        // so position/state observers track playback. mpv does the same on every
+        // playloop iteration (`mp_client_send_property_changes`).
+        self.flush_properties();
+    }
+
+    /// Flush changed observed properties onto the event bus (mpv
+    /// `mp_client_send_property_changes`, `client.c:1755`).
+    ///
+    /// No-op when nothing is observed. When it runs, it emits at most one
+    /// event per observer per value change (the registry tracks last values).
+    fn flush_properties(&self) {
+        if self.shared.properties.lock().is_empty() {
+            return;
+        }
+        let state = *self.shared.state.lock();
+        let changes = self
+            .shared
+            .properties
+            .lock()
+            .pump(&self.clock, &state, self.shared.duration_us);
+        for change in changes {
+            self.shared.event_bus.push(EngineEvent::PropertyChanged {
+                id: change.id,
+                kind: change.kind,
+                value: change.value,
+            });
+        }
+    }
+
+    /// Wait until the clock reaches `pts_us` before presenting the frame.
+    ///
+    /// No-ops when the clock has never been started (e.g. tests, which drive
+    /// the session without `engine_play`) and when playback is paused or shut
+    /// down. The first frame of a new segment (spawn or post-seek) re-anchors
+    /// the clock to its own PTS so the segment starts immediately instead of
+    /// waiting out its initial PTS.
+    fn pace_frame(&mut self, pts_us: i64) {
+        loop {
+            if !self.shared.playing.load(Ordering::Acquire)
+                || self.shared.shutdown.load(Ordering::Acquire)
+            {
+                return;
+            }
+            if self.shared.seek_in_flight.load(Ordering::Acquire) {
+                // A seek is in flight but its flush marker hasn't been reached
+                // yet. The clock is frozen at the seek target, so any pre-seek
+                // frame whose PTS lies beyond it would be paced forever (the
+                // clock never advances to it) — skip pacing entirely and let
+                // the loop drain toward the `SeekFlush` marker, which discards
+                // this frame and re-arms the clock to the first post-seek
+                // frame's PTS.
+                return;
+            }
+            let now = self.clock.now_us();
+            if now < 0 {
+                // Clock not started (no `engine_play` yet) → no pacing.
+                return;
+            }
+            if self.anchor_pending {
+                self.anchor_pending = false;
+                // A seek froze the clock at its target (`engine_seek`); re-anchor
+                // to the first post-seek frame's PTS and unpause so playback
+                // advances from here. mpv sets `playback_pts = video_pts` when
+                // the first frame of a segment is displayed (`playloop.c:1135`)
+                // and only then does `get_playback_time` start advancing past
+                // `last_seek_pts`. `resume` is a no-op when the clock is running.
+                self.clock.seek(Duration::from_micros(pts_us.max(0) as u64));
+                self.clock.resume();
+                continue;
+            }
+            if now >= pts_us {
+                return;
+            }
+            // Slice the sleep so pause/shutdown stays responsive.
+            std::thread::sleep(Duration::from_micros(
+                ((pts_us - now) as u64).min(10_000),
+            ));
+        }
+    }
+
+    /// A seek has been issued: discard every pre-seek frame still in flight (the
+    /// frame channel) and every pre-seek frame already rendered (the output
+    /// queue), then arm the `SeekComplete` latch.
+    ///
+    /// Mirrors mpv's `mp_seek` → `reset_playback_state`: `mp_filter_reset`
+    /// flushes the filter chain and `reset_video_state` (`video.c:107-110`)
+    /// unrefs `next_frames[]` / `saved_frame`, discarding pre-seek output before
+    /// the first post-seek frame can be displayed. All drops run here on the
+    /// render thread, so GPU teardown happens on the owning thread.
+    fn handle_seek_flush(&mut self) {
+        while let Ok(_msg) = self.frame_rx.try_recv() {}
+        self.output.clear_and_drop();
+        // The seek's flush marker has been processed: pre-seek frames can no
+        // longer be confused with post-seek ones, so pacing may resume (the
+        // first post-seek frame re-anchors the clock to its own PTS below).
+        self.shared.seek_in_flight.store(false, Ordering::Release);
+        self.awaiting_seek = true;
+        // The first post-seek frame re-anchors the clock to its own PTS so the
+        // new segment starts immediately (the clock was already re-based to the
+        // seek target by `engine_seek`; this covers segments whose keyframe is
+        // ahead of the target).
+        self.anchor_pending = true;
+    }
+
+    /// All frames have been presented (FIFO `EndOfStream` marker): end playback.
+    ///
+    /// Mirrors mpv's EOF path: the video driver only signals EOF once the final
+    /// frame has been drained (`STATUS_DRAINING` → `STATUS_EOF`,
+    /// `video.c:1092-1121`), and the last frame's duration is counted out
+    /// before playback ends (`video.c:1098-1100`). Pacing already waited out
+    /// that final frame in `pace_frame`, so this is the point where `Ended` /
+    /// `EndOfFile` may be surfaced. `Ended` keeps `can_seek`/`can_play` true so
+    /// a seek after EOF resumes decoding (the decode thread is parked in
+    /// `wait_for_seek_or_shutdown`).
+    fn handle_eof_marker(&mut self) {
+        *self.shared.state.lock() = PlaybackState::Ended;
+        self.shared.event_bus.push(EngineEvent::EndOfFile);
+        // Freeze the position at the end of the stream (mpv stops the video
+        // clock at EOF; the reported position clamps to the file length —
+        // `get_playback_time`, `playloop.c:555-569`).
+        self.clock.pause();
+        tracing::info!("end of stream: all frames presented");
+    }
+
+    /// Return a frame's GPU resources (runs its `recycle_drop` on this thread).
+    fn recycle(&mut self, frame: OutputFrame) {
+        if let Some(drop_fn) = frame.recycle_drop {
+            drop_fn();
+        }
+        self.recycled.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+// ── PlaybackSession ─────────────────────────────────────────────────────────
+
+/// Owns one decode thread + one render thread plus their queues and channels.
+pub(crate) struct PlaybackSession {
+    shared: Arc<Shared>,
+    source: Option<Box<dyn DecodeSource + Send>>,
+    /// Cancellation flag shared with the decode source (installed as FFmpeg's
+    /// `AVIOInterruptCB`). Set by [`PlaybackSession::shutdown`] so a decode
+    /// thread blocked in demux I/O aborts promptly instead of hanging `join`.
+    interrupt: Arc<AtomicBool>,
+    frame_tx: Sender<FrameMsg>,
+    frame_rx: Receiver<FrameMsg>,
+    ctrl_tx: Sender<PlaybackCommand>,
+    ctrl_rx: Receiver<PlaybackCommand>,
+    shutdown_tx: Sender<()>,
+    shutdown_rx: Receiver<()>,
+    recycle_tx: Sender<OutputFrame>,
+    recycle_rx: Receiver<OutputFrame>,
+    output: Arc<OutputQueue>,
+    /// One wake channel per worker thread (capacity 1 each), registered at
+    /// spawn. `wake_threads` pings all of them on play/pause.
+    state_txs: Mutex<Vec<Sender<()>>>,
+    renderer: Option<Renderer>,
+    threads: Vec<JoinHandle<()>>,
+    pub(crate) video_streams: u32,
+    pub(crate) audio_streams: u32,
+    pub(crate) duration_us: Option<i64>,
+    /// Number of frames returned to the render thread via the recycle channel
+    /// (observable for tests/debugging).
+    pub(crate) recycled: Arc<AtomicUsize>,
+}
+
+impl PlaybackSession {
+    /// Build a session (no threads yet — spawned by [`PlaybackSession::spawn`]
+    /// on the first `engine_play`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        source: Box<dyn DecodeSource + Send>,
+        event_bus: Arc<EventBus>,
+        state: Arc<Mutex<PlaybackState>>,
+        properties: Arc<Mutex<PropertyRegistry>>,
+        video_streams: u32,
+        audio_streams: u32,
+        duration_us: Option<i64>,
+        interrupt: Arc<AtomicBool>,
+        clock: Arc<MediaClock>,
+    ) -> Self {
+        let (frame_tx, frame_rx) = bounded(8);
+        let (ctrl_tx, ctrl_rx) = bounded(8);
+        let (shutdown_tx, shutdown_rx) = bounded(1);
+        let (recycle_tx, recycle_rx) = bounded(16);
+
+        let shared = Arc::new(Shared {
+            playing: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
+            state,
+            event_bus,
+            seek_target_us: AtomicI64::new(0),
+            seek_in_flight: AtomicBool::new(false),
+            clock,
+            properties,
+            duration_us,
+        });
+
+        Self {
+            shared,
+            source: Some(source),
+            interrupt,
+            frame_tx,
+            frame_rx,
+            ctrl_tx,
+            ctrl_rx,
+            shutdown_tx,
+            shutdown_rx,
+            recycle_tx,
+            recycle_rx,
+            output: Arc::new(OutputQueue::new(3)),
+            state_txs: Mutex::new(Vec::new()),
+            renderer: None,
+            threads: Vec::new(),
+            video_streams,
+            audio_streams,
+            duration_us,
+            recycled: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    // ── Accessors used by the C layer ─────────────────────────────────────
+
+    pub(crate) fn set_playing(&self, value: bool) {
+        self.shared.playing.store(value, Ordering::Release);
+    }
+
+    pub(crate) fn is_playing(&self) -> bool {
+        self.shared.playing.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_seek_target(&self, target_us: i64) {
+        self.shared.seek_target_us.store(target_us, Ordering::Release);
+    }
+
+    /// Signal the render thread that a seek is in flight (`engine_seek`):
+    /// pacing is suspended until the seek's `SeekFlush` marker is processed.
+    pub(crate) fn begin_seek(&self) {
+        self.shared.seek_in_flight.store(true, Ordering::Release);
+    }
+
+    /// Wake both worker threads so they re-check `playing` (used on play/pause).
+    pub(crate) fn wake_threads(&self) {
+        let txs = self.state_txs.lock();
+        for tx in txs.iter() {
+            let _ = tx.try_send(());
+        }
+    }
+
+    pub(crate) fn send_seek(&self, target_us: i64) {
+        let _ = self.ctrl_tx.send(PlaybackCommand::Seek { target_us });
+    }
+
+    pub(crate) fn pop_output(&self) -> Option<OutputFrame> {
+        self.output.pop()
+    }
+
+    pub(crate) fn recycle_sender(&self) -> Sender<OutputFrame> {
+        self.recycle_tx.clone()
+    }
+
+    pub(crate) fn output_len(&self) -> usize {
+        self.output.len()
+    }
+
+    // ── Lifecycle ─────────────────────────────────────────────────────────
+
+    /// Attach the render pipeline created by `engine_init_renderer` so it is
+    /// moved into the render thread (and dropped there) at spawn.
+    #[cfg(feature = "libplacebo")]
+    pub(crate) fn attach_pipeline(&mut self, pipeline: Option<Box<crate::RenderPipelineHandle>>) {
+        match &mut self.renderer {
+            Some(r) => r.attach_pipeline(pipeline),
+            None => {
+                let mut r = Renderer::new();
+                r.attach_pipeline(pipeline);
+                self.renderer = Some(r);
+            }
+        }
+    }
+
+    /// Spawn the worker threads. Idempotent (safe to call on resume).
+    ///
+    /// Must be called after `playing` is set so the threads start working.
+    pub(crate) fn spawn(&mut self) {
+        if !self.threads.is_empty() {
+            return;
+        }
+
+        let source = self.source.take().expect("session already spawned");
+        let renderer = self.renderer.take().unwrap_or_else(Renderer::new);
+
+        let (decode_wake_tx, decode_wake_rx) = bounded(1);
+        let (render_wake_tx, render_wake_rx) = bounded(1);
+        self.state_txs.lock().extend([decode_wake_tx, render_wake_tx]);
+
+        let decode = DecodeThread {
+            source,
+            frame_tx: self.frame_tx.clone(),
+            ctrl_rx: self.ctrl_rx.clone(),
+            state_rx: decode_wake_rx,
+            shared: Arc::clone(&self.shared),
+            eof_reported: false,
+        };
+        let render = RenderThread {
+            frame_rx: self.frame_rx.clone(),
+            recycle_rx: self.recycle_rx.clone(),
+            shutdown_rx: self.shutdown_rx.clone(),
+            state_rx: render_wake_rx,
+            output: Arc::clone(&self.output),
+            shared: Arc::clone(&self.shared),
+            renderer,
+            awaiting_seek: false,
+            anchor_pending: true,
+            warned_error: false,
+            recycled: Arc::clone(&self.recycled),
+            clock: Arc::clone(&self.shared.clock),
+        };
+
+        self.threads.push(
+            std::thread::Builder::new()
+                .name("engine-decode".into())
+                .spawn(move || decode.run())
+                .expect("failed to spawn decode thread"),
+        );
+        self.threads.push(
+            std::thread::Builder::new()
+                .name("engine-render".into())
+                .spawn(move || render.run())
+                .expect("failed to spawn render thread"),
+        );
+    }
+
+    /// Signal shutdown and join both threads. All GPU teardown happens on the
+    /// render thread before this returns. Idempotent.
+    pub(crate) fn shutdown(&mut self) {
+        if self.threads.is_empty() {
+            return;
+        }
+        // Signal the FFmpeg interrupt callback FIRST, so a decode thread
+        // blocked in demux I/O (`av_read_frame`, `avformat_seek_file`) aborts
+        // and can observe the ctrl Shutdown instead of hanging `join`.
+        self.interrupt.store(true, Ordering::Release);
+        self.shared.shutdown.store(true, Ordering::Release);
+        let _ = self.ctrl_tx.send(PlaybackCommand::Shutdown);
+        let _ = self.shutdown_tx.send(());
+        for handle in self.threads.drain(..) {
+            let _ = handle.join();
+        }
+        tracing::info!("playback session shut down");
+    }
+}
+
+// ── Tests ───────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_core::PropertyKind;
+    use engine_decode::{ColorMetadata, HwSurfaceHandle};
+    use std::sync::atomic::AtomicUsize;
+
+    /// Synthetic decoded frame with a unique PTS/frame number.
+    fn synth_frame(frame_number: u64) -> HwFrame {
+        HwFrame::new(
+            HwSurfaceHandle::Software {
+                width: 64,
+                height: 48,
+                pix_fmt: 0,
+            },
+            (frame_number * 40_000) as i64,
+            40_000,
+            64,
+            48,
+            frame_number,
+            ColorMetadata::default(),
+        )
+    }
+
+    #[test]
+    fn output_queue_evicts_oldest() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let q = OutputQueue::new(3);
+
+        for i in 0..5 {
+            let drops = Arc::clone(&drops);
+            let frame = OutputFrame {
+                native_handle: i as *mut c_void,
+                width: i as u32,
+                height: 1,
+                pts_seconds: i as f64,
+                recycle_drop: Some(Box::new(move || {
+                    drops.fetch_add(1, Ordering::Relaxed);
+                })),
+            };
+            q.push(frame);
+        }
+
+        // Capacity 3 → the two oldest (0, 1) were evicted and their drop
+        // closures ran synchronously on push.
+        assert_eq!(q.len(), 3);
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+
+        // Remaining are the three newest, in FIFO order.
+        let first = q.pop().unwrap();
+        assert_eq!(first.pts_seconds, 2.0);
+        let second = q.pop().unwrap();
+        assert_eq!(second.pts_seconds, 3.0);
+        let third = q.pop().unwrap();
+        assert_eq!(third.pts_seconds, 4.0);
+        assert!(q.pop().is_none());
+    }
+
+    /// Drive a full session end to end with synthetic software frames: decode
+    /// source → render thread → output queue → pop (what `engine_acquire_frame`
+    /// does) → recycle (what `engine_release_frame` does). Asserts the recycle
+    /// happens on the render thread (the `recycled` counter only increments
+    /// there).
+    #[test]
+    fn session_roundtrip_software_frames() {
+        let (src_tx, src_rx) = bounded::<HwFrame>(8);
+        let source = Box::new(TestSource {
+            rx: src_rx,
+            seek_count: Arc::new(AtomicUsize::new(0)),
+        });
+
+        let event_bus = Arc::new(EventBus::new(64));
+        let state = Arc::new(Mutex::new(PlaybackState::Idle));
+        let mut session = PlaybackSession::new(
+            source,
+            Arc::clone(&event_bus),
+            Arc::clone(&state),
+            Arc::new(Mutex::new(PropertyRegistry::new())),
+            1,
+            0,
+            Some(1_000_000),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(MediaClock::new()),
+        );
+
+        session.set_playing(true);
+        session.spawn();
+
+        // Feed three frames, then EOF.
+        for i in 0..3 {
+            src_tx.send(synth_frame(i)).unwrap();
+        }
+        drop(src_tx);
+
+        // Wait for all three frames to appear on the output queue.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while session.output_len() < 3 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(session.output_len(), 3, "all frames should reach the output queue");
+
+        // "Acquire" each frame and check its metadata (mirrors engine_acquire_frame).
+        let mut frames = Vec::new();
+        for expected in 0..3 {
+            let frame = session.pop_output().expect("frame available");
+            assert_eq!(frame.width, 64);
+            assert_eq!(frame.height, 48);
+            assert_eq!(frame.pts_seconds, (expected as f64) * 0.04);
+            assert!(!frame.native_handle.is_null());
+            frames.push(frame);
+        }
+        assert!(session.pop_output().is_none(), "queue drained");
+
+        // "Release" each frame the way `engine_release_frame` does: hand it
+        // back over the recycle channel. The drop closure must then run on the
+        // render thread — the `recycled` counter only increments there.
+        assert_eq!(session.recycled.load(Ordering::Relaxed), 0);
+        for frame in frames {
+            session.recycle_sender().send(frame).unwrap();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while session.recycled.load(Ordering::Relaxed) < 3 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            session.recycled.load(Ordering::Relaxed),
+            3,
+            "frames must be recycled back to the render thread"
+        );
+
+        // EOF is emitted by the *render* thread once the FIFO `EndOfStream`
+        // marker arrives behind the final frame (mpv STATUS_DRAINING→STATUS_EOF).
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let eof_event = loop {
+            if let Some(ev) = event_bus.try_recv() {
+                break ev;
+            }
+            if std::time::Instant::now() >= deadline {
+                break EngineEvent::Shutdown;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(
+            matches!(eof_event, EngineEvent::EndOfFile),
+            "expected EndOfFile, got {eof_event:?}"
+        );
+
+        session.shutdown();
+    }
+
+    /// Drive a seek end to end: pre-seek frames land on the output queue, the
+    /// seek clears them (mirroring mpv `reset_playback_state`), exactly one
+    /// `SeekComplete` fires on the first post-seek frame, and the output queue
+    /// afterwards holds only post-seek frames.
+    #[test]
+    fn session_seek_clears_output_and_emits_complete() {
+        let (src_tx, src_rx) = bounded::<HwFrame>(8);
+        let seek_count = Arc::new(AtomicUsize::new(0));
+        let source = Box::new(TestSource {
+            rx: src_rx,
+            seek_count: Arc::clone(&seek_count),
+        });
+
+        let event_bus = Arc::new(EventBus::new(64));
+        let state = Arc::new(Mutex::new(PlaybackState::Idle));
+        let mut session = PlaybackSession::new(
+            source,
+            Arc::clone(&event_bus),
+            Arc::clone(&state),
+            Arc::new(Mutex::new(PropertyRegistry::new())),
+            1,
+            0,
+            Some(1_000_000),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(MediaClock::new()),
+        );
+
+        session.set_playing(true);
+        session.spawn();
+
+        // Three pre-seek frames (pts 0.00 / 0.04 / 0.08).
+        for i in 0..3 {
+            src_tx.send(synth_frame(i)).unwrap();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while session.output_len() < 3 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(session.output_len(), 3, "pre-seek frames should be queued");
+        let recycled_baseline = session.recycled.load(Ordering::Relaxed);
+
+        // Issue the seek, then keep feeding post-seek frames (pts 10.0 + n*0.04)
+        // until the decode loop has picked up the ctrl command. The decode loop
+        // only checks ctrl between frames, so the number of frames needed to land
+        // the seek is nondeterministic; poll the source's seek counter.
+        session.set_seek_target(500_000);
+        session.send_seek(500_000);
+        let mut sent = 0usize;
+        let mut n = 250u64;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while seek_count.load(Ordering::Relaxed) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "seek never reached the decode source"
+            );
+            src_tx.send(synth_frame(n)).unwrap();
+            n += 1;
+            sent += 1;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(sent > 0, "post-seek frames should have been sent");
+
+        // Enough post-seek frames to refill the output queue.
+        for _ in 0..4 {
+            src_tx.send(synth_frame(n)).unwrap();
+            n += 1;
+        }
+
+        // Exactly one SeekComplete with the requested position.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut completes = 0usize;
+        let mut saw_seek_complete = false;
+        while std::time::Instant::now() < deadline {
+            match event_bus.try_recv() {
+                Some(EngineEvent::SeekComplete { position }) => {
+                    saw_seek_complete = true;
+                    assert_eq!(position, Duration::from_millis(500));
+                    completes += 1;
+                    // Keep draining briefly to catch duplicate emissions.
+                    std::thread::sleep(Duration::from_millis(20));
+                    while let Some(ev) = event_bus.try_recv() {
+                        if let EngineEvent::SeekComplete { .. } = ev {
+                            completes += 1;
+                        }
+                    }
+                    break;
+                }
+                Some(_) => {}
+                None => std::thread::sleep(Duration::from_millis(2)),
+            }
+        }
+        assert!(saw_seek_complete, "expected exactly one SeekComplete event");
+        assert_eq!(completes, 1, "SeekComplete must fire exactly once");
+
+        // The output queue must now hold only post-seek frames.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while session.output_len() < 3 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(session.output_len(), 3, "post-seek frames should be queued");
+        let mut all_post_seek = true;
+        while let Some(frame) = session.pop_output() {
+            if frame.pts_seconds < 10.0 {
+                all_post_seek = false;
+            }
+            session.recycle_sender().send(frame).unwrap();
+        }
+        assert!(
+            all_post_seek,
+            "output queue must not contain pre-seek frames after a seek"
+        );
+        assert_eq!(seek_count.load(Ordering::Relaxed), 1, "exactly one seek");
+
+        // The pre-seek frames were dropped on the render thread (clear_and_drop).
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while session.recycled.load(Ordering::Relaxed) < recycled_baseline + 3
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            session.recycled.load(Ordering::Relaxed) >= recycled_baseline + 3,
+            "pre-seek frames must be recycled after a seek"
+        );
+
+        // Unblock the decode thread (blocked in next_frame) so it reaches EOF
+        // and can observe the shutdown command — otherwise join() would hang.
+        drop(src_tx);
+        session.shutdown();
+    }
+
+    /// Pacing: with a running clock, the first frame of a segment re-anchors
+    /// the clock to its own PTS (presented immediately), but every subsequent
+    /// frame must NOT reach the output queue before its PTS and MUST be
+    /// presented once the clock passes it. Mirrors mpv's VO thread sleeping
+    /// until `frame->pts + duration` (`vo.c` `vo_queue_frame` / `wait_until`).
+    #[test]
+    fn session_paces_frames_against_clock() {
+        let (src_tx, src_rx) = bounded::<HwFrame>(8);
+        let source = Box::new(TestSource {
+            rx: src_rx,
+            seek_count: Arc::new(AtomicUsize::new(0)),
+        });
+
+        let event_bus = Arc::new(EventBus::new(64));
+        let state = Arc::new(Mutex::new(PlaybackState::Idle));
+        let clock = Arc::new(MediaClock::new());
+        let mut session = PlaybackSession::new(
+            source,
+            Arc::clone(&event_bus),
+            Arc::clone(&state),
+            Arc::new(Mutex::new(PropertyRegistry::new())),
+            1,
+            0,
+            Some(1_000_000),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&clock),
+        );
+
+        session.set_playing(true);
+        session.spawn();
+        clock.start(Duration::ZERO);
+
+        // Let the threads settle, then feed two frames 0.6s apart:
+        //   A pts=0.52 (re-anchors the clock, presents immediately)
+        //   B pts=1.12 (must be held until the clock reaches it)
+        std::thread::sleep(Duration::from_millis(50));
+        src_tx.send(synth_frame(13)).unwrap();
+        src_tx.send(synth_frame(28)).unwrap();
+
+        // At t≈120ms the anchor frame is up but B must still be in the future.
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            session.output_len(),
+            1,
+            "frame B must not be presented before its PTS"
+        );
+        let first = session.pop_output().expect("anchor frame present");
+        assert!((first.pts_seconds - 0.52).abs() < 1e-6, "anchor is frame A");
+
+        // Once the clock passes B's PTS (0.6s after the anchor) it arrives.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while session.output_len() < 1 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(session.output_len(), 1, "paced frame B should now be up");
+        let second = session.pop_output().unwrap();
+        assert!((second.pts_seconds - 1.12).abs() < 1e-6, "second frame is B");
+        assert!(
+            second.pts_seconds > first.pts_seconds,
+            "frames must present in PTS order"
+        );
+
+        // Unblock the decode thread (blocked in next_frame) and shut down.
+        drop(src_tx);
+        session.shutdown();
+    }
+
+    /// `clamp_seek_us` mirrors mpv's clamp semantics: negative targets clamp to
+    /// 0 (`cmd_seek`, `command.c:5953-5960`) and targets past the end clamp to
+    /// the duration (`get_playback_time`, `playloop.c:555-569`).
+    #[test]
+    fn clamp_seek_us_clamps_to_playable_range() {
+        assert_eq!(clamp_seek_us(-5.0, Some(1_000_000)), 0);
+        assert_eq!(clamp_seek_us(0.0, Some(1_000_000)), 0);
+        assert_eq!(clamp_seek_us(0.25, Some(1_000_000)), 250_000);
+        assert_eq!(clamp_seek_us(2.0, Some(1_000_000)), 1_000_000);
+        assert_eq!(clamp_seek_us(50.0, Some(1_000_000)), 1_000_000);
+        // Unknown duration → only the lower bound is enforced.
+        assert_eq!(clamp_seek_us(-1.0, None), 0);
+        assert_eq!(clamp_seek_us(123.0, None), 123_000_000);
+    }
+
+    /// Rapid seeks must coalesce into the last target (mpv `queue_seek`
+    /// overwrites `mpctx->seek`, `playloop.c:454`): exactly one decoder seek,
+    /// one `SeekComplete` positioned at the final target.
+    #[test]
+    fn session_coalesces_rapid_seeks() {
+        let (src_tx, src_rx) = bounded::<HwFrame>(8);
+        let seek_count = Arc::new(AtomicUsize::new(0));
+        let source = Box::new(TestSource {
+            rx: src_rx,
+            seek_count: Arc::clone(&seek_count),
+        });
+
+        let event_bus = Arc::new(EventBus::new(64));
+        let state = Arc::new(Mutex::new(PlaybackState::Idle));
+        let mut session = PlaybackSession::new(
+            source,
+            Arc::clone(&event_bus),
+            Arc::clone(&state),
+            Arc::new(Mutex::new(PropertyRegistry::new())),
+            1,
+            0,
+            Some(1_000_000),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(MediaClock::new()),
+        );
+
+        session.set_playing(true);
+        session.spawn();
+
+        // Queue three seeks before any frame wakes the decode thread, so all
+        // three sit in the ctrl channel together.
+        session.set_seek_target(2_500_000);
+        session.send_seek(500_000);
+        session.send_seek(1_500_000);
+        session.send_seek(2_500_000);
+
+        // Feed frames until the decode loop picks up the coalesced ctrl batch.
+        let mut n = 250u64;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while seek_count.load(Ordering::Relaxed) == 0 {
+            assert!(std::time::Instant::now() < deadline, "seek never coalesced");
+            src_tx.send(synth_frame(n)).unwrap();
+            n += 1;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            seek_count.load(Ordering::Relaxed),
+            1,
+            "three queued seeks must collapse into one decoder seek"
+        );
+
+        // Refill with post-seek frames so the render thread can complete the seek.
+        for _ in 0..4 {
+            src_tx.send(synth_frame(n)).unwrap();
+            n += 1;
+        }
+
+        // Exactly one SeekComplete, positioned at the *last* target.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut completes = 0usize;
+        let mut saw = false;
+        while std::time::Instant::now() < deadline {
+            match event_bus.try_recv() {
+                Some(EngineEvent::SeekComplete { position }) => {
+                    assert_eq!(position, Duration::from_millis(2500));
+                    saw = true;
+                    completes += 1;
+                    std::thread::sleep(Duration::from_millis(20));
+                    while let Some(ev) = event_bus.try_recv() {
+                        if let EngineEvent::SeekComplete { .. } = ev {
+                            completes += 1;
+                        }
+                    }
+                    break;
+                }
+                Some(_) => {}
+                None => std::thread::sleep(Duration::from_millis(2)),
+            }
+        }
+        assert!(saw, "expected a SeekComplete");
+        assert_eq!(completes, 1, "SeekComplete must fire exactly once");
+
+        drop(src_tx);
+        session.shutdown();
+    }
+
+    /// Regression test for the seek/pacing deadlock: a seek freezes the clock
+    /// at its target, but the decode thread races up to `CAP` frames ahead, so
+    /// a pre-seek frame can carry a PTS *beyond* the target. Without the
+    /// `seek_in_flight` pacing gate such a frame is paced against the frozen
+    /// clock forever, the render thread never reaches the `SeekFlush` marker
+    /// behind it, and the seek never completes.
+    #[test]
+    fn session_seek_past_prefetch_does_not_deadlock() {
+        let (src_tx, src_rx) = bounded::<HwFrame>(8);
+        let seek_count = Arc::new(AtomicUsize::new(0));
+        let source = Box::new(TestSource {
+            rx: src_rx,
+            seek_count: Arc::clone(&seek_count),
+        });
+
+        let event_bus = Arc::new(EventBus::new(64));
+        let state = Arc::new(Mutex::new(PlaybackState::Idle));
+        let clock = Arc::new(MediaClock::new());
+        let mut session = PlaybackSession::new(
+            source,
+            Arc::clone(&event_bus),
+            Arc::clone(&state),
+            Arc::new(Mutex::new(PropertyRegistry::new())),
+            1,
+            0,
+            Some(1_000_000),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&clock),
+        );
+
+        session.set_playing(true);
+        session.spawn();
+        clock.start(Duration::ZERO);
+
+        // Present three frames (pts 0.0 / 0.04 / 0.08) under normal pacing.
+        for i in 0..3 {
+            src_tx.send(synth_frame(i)).unwrap();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while session.output_len() < 3 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(session.output_len(), 3, "pre-seek frames should be queued");
+
+        // Simulate `engine_seek(0.12)`: freeze the clock at the target and arm
+        // the pacing gate, exactly as the C layer does.
+        clock.seek(Duration::from_micros(120_000));
+        clock.pause();
+        session.set_seek_target(120_000);
+        session.begin_seek();
+        session.send_seek(120_000);
+
+        // A pre-seek frame already past the target (pts 0.40) sits ahead of the
+        // flush marker in the frame channel. Before the fix this frame stalled
+        // the render thread in `pace_frame` (the frozen clock never reaches
+        // 0.40), so the `SeekFlush` behind it was never processed.
+        src_tx.send(synth_frame(10)).unwrap();
+
+        // Feed more frames until the decode loop picks up the ctrl seek and
+        // pushes the flush marker (the decode loop only checks ctrl between
+        // frames). The frame that lands the seek is consumed *before* the seek
+        // is handled, so top up with a few more so the flush marker has
+        // post-seek frames behind it.
+        let mut n = 11u64;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while seek_count.load(Ordering::Relaxed) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "seek never reached the decode source"
+            );
+            src_tx.send(synth_frame(n)).unwrap();
+            n += 1;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(seek_count.load(Ordering::Relaxed), 1);
+        for _ in 0..4 {
+            src_tx.send(synth_frame(n)).unwrap();
+            n += 1;
+        }
+
+        // The first post-seek frame re-anchors the clock and completes the seek
+        // with the requested position. A hang here (5s deadline) is the bug.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut saw = false;
+        while std::time::Instant::now() < deadline {
+            match event_bus.try_recv() {
+                Some(EngineEvent::SeekComplete { position }) => {
+                    assert_eq!(position, Duration::from_millis(120));
+                    saw = true;
+                    break;
+                }
+                Some(_) => {}
+                None => std::thread::sleep(Duration::from_millis(2)),
+            }
+        }
+        assert!(saw, "seek must complete despite a pre-seek frame past the target");
+
+        drop(src_tx);
+        session.shutdown();
+    }
+
+    /// EOF must be surfaced by the *render* thread only after the final frame
+    /// was presented (mpv STATUS_DRAINING→STATUS_EOF, `video.c:1092-1121`),
+    /// not when the decoder merely runs dry. With a running clock and frames
+    /// spaced 0.4s apart, no EOF may appear before the last frame's PTS.
+    #[test]
+    fn session_emits_eof_after_last_frame_presented() {
+        let (src_tx, src_rx) = bounded::<HwFrame>(8);
+        let source = Box::new(TestSource {
+            rx: src_rx,
+            seek_count: Arc::new(AtomicUsize::new(0)),
+        });
+
+        let event_bus = Arc::new(EventBus::new(64));
+        let state = Arc::new(Mutex::new(PlaybackState::Idle));
+        let clock = Arc::new(MediaClock::new());
+        let mut session = PlaybackSession::new(
+            source,
+            Arc::clone(&event_bus),
+            Arc::clone(&state),
+            Arc::new(Mutex::new(PropertyRegistry::new())),
+            1,
+            0,
+            Some(1_000_000),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&clock),
+        );
+
+        session.set_playing(true);
+        session.spawn();
+        clock.start(Duration::ZERO);
+
+        // Feed two frames whose PTS are 0.4s apart: A=0.20 (anchor), B=0.60.
+        std::thread::sleep(Duration::from_millis(50));
+        src_tx.send(synth_frame(5)).unwrap();
+        src_tx.send(synth_frame(15)).unwrap();
+        drop(src_tx);
+
+        // Wait for the anchor frame to be presented (immediately, re-anchored).
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while session.output_len() == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(session.output_len(), 1, "anchor frame presented");
+        // B is 0.4s in the future, and the EOF marker is FIFO *behind* B, so no
+        // EOF may be visible yet.
+        let mut eof_yet = false;
+        while let Some(ev) = event_bus.try_recv() {
+            if matches!(ev, EngineEvent::EndOfFile) {
+                eof_yet = true;
+            }
+        }
+        assert!(!eof_yet, "EOF must not fire before the final frame is presented");
+        assert_eq!(session.output_len(), 1, "frame B must still be pacing");
+        let first = session.pop_output().unwrap();
+        assert!((first.pts_seconds - 0.20).abs() < 1e-6, "first frame is A");
+
+        // Only once the clock passes B's PTS (0.6s) is B presented, and only
+        // then does the render thread surface EndOfFile.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let eof = loop {
+            if let Some(ev) = event_bus.try_recv() {
+                if matches!(ev, EngineEvent::EndOfFile) {
+                    break true;
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(eof, "EndOfFile must fire after the last frame is presented");
+
+        assert_eq!(session.output_len(), 1, "both frames must have been presented");
+        assert_eq!(*state.lock(), PlaybackState::Ended, "state must be Ended at EOF");
+        let last = session.pop_output().unwrap();
+        assert!((last.pts_seconds - 0.60).abs() < 1e-6, "final frame is B");
+        assert!(session.pop_output().is_none(), "queue fully drained");
+
+        session.shutdown();
+    }
+
+    /// Observed properties are flushed by the render thread on each tick:
+    /// registering for `state` yields an initial event plus one per transition,
+    /// with no duplicates (mpv `mpv_observe_property` + per-playloop flush,
+    /// `mp_client_send_property_changes`). Drive the session to EOF (state
+    /// Idle → Ended) and check exactly those two State events arrive.
+    #[test]
+    fn session_flushes_observed_property_changes() {
+        let (src_tx, src_rx) = bounded::<HwFrame>(8);
+        let source = Box::new(TestSource {
+            rx: src_rx,
+            seek_count: Arc::new(AtomicUsize::new(0)),
+        });
+
+        let event_bus = Arc::new(EventBus::new(64));
+        let state = Arc::new(Mutex::new(PlaybackState::Idle));
+        let clock = Arc::new(MediaClock::new());
+        let properties = Arc::new(Mutex::new(PropertyRegistry::new()));
+        properties.lock().observe(77, PropertyKind::State);
+
+        let mut session = PlaybackSession::new(
+            source,
+            Arc::clone(&event_bus),
+            Arc::clone(&state),
+            Arc::clone(&properties),
+            1,
+            0,
+            Some(1_000_000),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&clock),
+        );
+
+        session.set_playing(true);
+        session.spawn();
+
+        // Feed two frames; the clock is never started, so `pace_frame` no-ops
+        // and both present immediately, keeping this test cheap (no real-time
+        // pacing) while still exercising the per-tick property flush.
+        src_tx.send(synth_frame(5)).unwrap();
+        src_tx.send(synth_frame(15)).unwrap();
+        drop(src_tx);
+
+        // Wait for the render thread to reach EOF (which sets state Ended).
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if matches!(*state.lock(), PlaybackState::Ended) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "state never reached Ended"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Settle, then collect every State property event.
+        std::thread::sleep(Duration::from_millis(50));
+        let mut values: Vec<f64> = Vec::new();
+        while let Some(ev) = event_bus.try_recv() {
+            if let EngineEvent::PropertyChanged { id, kind, value } = ev {
+                assert_eq!(id, 77, "event carries the observer id");
+                assert_eq!(kind, PropertyKind::State);
+                values.push(value);
+            }
+        }
+
+        // Idle (initial, forced on observe) then Ended at EOF — each distinct
+        // value emitted at most once.
+        assert_eq!(
+            values,
+            vec![
+                PlaybackState::Idle.to_c_code() as f64,
+                PlaybackState::Ended.to_c_code() as f64,
+            ],
+            "expected initial State event then the EOF transition, no duplicates"
+        );
+
+        session.shutdown();
+    }
+
+    /// A `shutdown()` while the decode thread is blocked in `next_frame` must
+    /// return promptly: the interrupt flag unblocks the source (for the FFmpeg
+    /// path this is the `AVIOInterruptCB`, which aborts `av_read_frame`), the
+    /// decode loop treats `DecodeError::Interrupted` as a clean stop, and
+    /// `join` does not hang.
+    #[test]
+    fn session_shutdown_interrupts_blocked_source() {
+        let interrupt = Arc::new(AtomicBool::new(false));
+        let (src_tx, src_rx) = bounded::<HwFrame>(8);
+        let source = Box::new(BlockingInterruptSource {
+            rx: src_rx,
+            interrupt: Arc::clone(&interrupt),
+        });
+
+        let event_bus = Arc::new(EventBus::new(64));
+        let state = Arc::new(Mutex::new(PlaybackState::Idle));
+        let mut session = PlaybackSession::new(
+            source,
+            Arc::clone(&event_bus),
+            Arc::clone(&state),
+            Arc::new(Mutex::new(PropertyRegistry::new())),
+            1,
+            0,
+            Some(1_000_000),
+            Arc::clone(&interrupt),
+            Arc::new(MediaClock::new()),
+        );
+
+        session.set_playing(true);
+        session.spawn();
+
+        // No frames are fed: the decode thread is blocked inside next_frame.
+        // Give it a moment to reach the blocked state.
+        std::thread::sleep(Duration::from_millis(100));
+
+        // shutdown() sets the interrupt flag and must return within a bounded
+        // time — a hang here would be the bug under test.
+        let started = std::time::Instant::now();
+        session.shutdown();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "shutdown blocked for {elapsed:?}: decode thread never left next_frame"
+        );
+
+        drop(src_tx);
+    }
+
+    /// Test [`DecodeSource`] backed by a channel: blocks on `next_frame` like a
+    /// real decoder, reports EOF when the channel is disconnected. Tracks how
+    /// many times `seek` was called so tests can observe the seek arriving at
+    /// the source.
+    struct TestSource {
+        rx: Receiver<HwFrame>,
+        seek_count: Arc<AtomicUsize>,
+    }
+
+    /// A source whose `next_frame` blocks forever unless the shared interrupt
+    /// flag is set — the synthetic equivalent of a decode thread stuck in
+    /// FFmpeg I/O that the `AVIOInterruptCB` must abort.
+    struct BlockingInterruptSource {
+        rx: Receiver<HwFrame>,
+        interrupt: Arc<AtomicBool>,
+    }
+
+    impl DecodeSource for BlockingInterruptSource {
+        fn next_frame(&mut self) -> Result<Option<HwFrame>, DecodeError> {
+            loop {
+                match self.rx.recv_timeout(Duration::from_millis(10)) {
+                    Ok(frame) => return Ok(Some(frame)),
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                        if self.interrupt.load(Ordering::Acquire) {
+                            return Err(DecodeError::Interrupted);
+                        }
+                    }
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return Ok(None),
+                }
+            }
+        }
+
+        fn seek(&mut self, _target_us: i64) -> Result<(), DecodeError> {
+            Ok(())
+        }
+    }
+
+    impl DecodeSource for TestSource {
+        fn next_frame(&mut self) -> Result<Option<HwFrame>, DecodeError> {
+            match self.rx.recv() {
+                Ok(frame) => Ok(Some(frame)),
+                Err(_) => Ok(None),
+            }
+        }
+
+        fn seek(&mut self, _target_us: i64) -> Result<(), DecodeError> {
+            self.seek_count.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+}

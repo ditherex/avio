@@ -1,0 +1,23 @@
+[package]
+name        = "engine-gpu-vulkan"
+description = "Vulkan backend: device/queue management, command buffers, swapchain"
+version.workspace     = true
+edition.workspace     = true
+authors.workspace     = true
+license.workspace     = true
+
+# Only meaningful on Linux (and optionally Windows); Metal is macOS-only.
+# The "vulkan" feature enables the ash bindings.
+[features]
+default = []
+vulkan = ["dep:ash", "dep:gpu-allocator"]
+
+[dependencies]
+engine-core   = { path = "../core" }
+thiserror     = { workspace = true }
+anyhow        = { workspace = true }
+tracing       = { workspace = true }
+parking_lot   = { workspace = true }
+raw-window-handle = { workspace = true }
+ash           = { workspace = true, optional = true }
+gpu-allocator = { workspace = true, optional = true }

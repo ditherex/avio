@@ -1,0 +1,30 @@
+[package]
+name        = "engine-gpu-d3d"
+description = "D3D11/D3D12 backend: DXGI swapchain, device management (Windows only)"
+version.workspace     = true
+edition.workspace     = true
+authors.workspace     = true
+license.workspace     = true
+
+[features]
+default = []
+d3d11 = ["dep:windows", "dep:gpu-allocator"]
+d3d12 = ["dep:windows", "dep:gpu-allocator"]
+
+[dependencies]
+engine-core   = { path = "../core" }
+thiserror     = { workspace = true }
+anyhow        = { workspace = true }
+tracing       = { workspace = true }
+parking_lot   = { workspace = true }
+raw-window-handle = { workspace = true }
+windows       = { workspace = true, optional = true, features = [
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+gpu-allocator = { workspace = true, optional = true }
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+# No-op: this crate only builds real GPU code on Windows.

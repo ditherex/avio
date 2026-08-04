@@ -1,0 +1,25 @@
+[package]
+name        = "engine-present"
+description = "Native swapchain / surface per OS, raw-window-handle based"
+version.workspace     = true
+edition.workspace     = true
+authors.workspace     = true
+license.workspace     = true
+
+[features]
+default = []
+vulkan = ["engine-gpu-vulkan/vulkan", "dep:ash"]
+d3d11  = ["engine-gpu-d3d/d3d11"]
+d3d12  = ["engine-gpu-d3d/d3d12"]
+metal  = ["engine-gpu-metal/metal"]
+
+[dependencies]
+engine-core      = { path = "../core" }
+engine-gpu-vulkan = { path = "../gpu-vulkan" }
+engine-gpu-d3d   = { path = "../gpu-d3d" }
+engine-gpu-metal = { path = "../gpu-metal" }
+thiserror        = { workspace = true }
+anyhow           = { workspace = true }
+tracing          = { workspace = true }
+raw-window-handle = { workspace = true }
+ash              = { workspace = true, optional = true }

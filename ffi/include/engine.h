@@ -1,0 +1,420 @@
+/*
+ * engine.h — Public C ABI for the media engine.
+ *
+ * This is the ONLY header consumers ever include. Every other language
+ * (Python, Qt, .NET, your own UI framework) binds against this interface.
+ * It is generated from Rust source via cbindgen; do not edit by hand.
+ *
+ * Run `cargo xtask gen-header` from engine/ to regenerate.
+ *
+ * ABI stability contract
+ * ──────────────────────
+ * - ENGINE_API_VERSION encodes (major << 16 | minor).
+ * - The major version increments on any breaking ABI change.
+ * - All structs passed by pointer/value use explicit padding so their layout
+ *   never changes silently across compiler versions.
+ * - All new fields are added at the END of structs; old consumers ignore them.
+ * - New functions are additive (no existing signature changes).
+ * - Opaque pointers (engine_ctx *, engine_frame *) never expose internals.
+ *
+ * Error convention
+ * ─────────────────
+ * All functions that can fail return `int`:
+ *   0          success
+ *  -1          backend unavailable
+ *  -2          decode error
+ *  -3          GPU error
+ *  -4          interop error
+ *  -5          invalid state
+ *  -6          not found
+ *  -7          timeout
+ * -100          other / unexpected
+ *
+ * Call `engine_last_error(ctx)` for a human-readable description of the
+ * most recent error on that context.
+ */
+
+#ifndef ENGINE_H
+#define ENGINE_H
+
+#include <stdint.h>
+#include <stddef.h>
+/* Convenience macros */
+#define ENGINE_VERSION_MAJOR(v) (((v) >> 16) & 0xFFFF)
+#define ENGINE_VERSION_MINOR(v) ((v) & 0xFFFF)
+
+
+/**
+ * Event type discriminants, exposed to C as `ENGINE_EVENT_*` `#define`s.
+ */
+#define ENGINE_EVENT_NONE 0
+
+#define ENGINE_EVENT_END_OF_FILE 1
+
+#define ENGINE_EVENT_SHUTDOWN 2
+
+#define ENGINE_EVENT_FILE_LOADED 3
+
+#define ENGINE_EVENT_SEEK_DONE 4
+
+#define ENGINE_EVENT_WARNING 5
+
+#define ENGINE_EVENT_ERROR 6
+
+/**
+ * Emitted after a queue overflow once the queue drains (mpv
+ * `MPV_EVENT_QUEUE_OVERFLOW`); one or more events were dropped.
+ */
+#define ENGINE_EVENT_QUEUE_OVERFLOW 7
+
+/**
+ * An observed property changed value (mpv `MPV_EVENT_PROPERTY_CHANGE`).
+ * `engine_event_data_t` carries the observer id, property kind, and new value.
+ */
+#define ENGINE_EVENT_PROPERTY_CHANGED 8
+
+/**
+ * Property kind discriminants, exposed to C as `ENGINE_PROPERTY_*` `#define`s.
+ * Match `PropertyKind` discriminant order; used by `engine_observe_property`
+ * events to select the meaning of `engine_event_data_t.property_value`.
+ */
+#define ENGINE_PROPERTY_POSITION 1
+
+#define ENGINE_PROPERTY_DURATION 2
+
+#define ENGINE_PROPERTY_STATE 3
+
+/**
+ * Playback state discriminants, exposed to C as `ENGINE_STATE_*` `#define`s.
+ * Returned by `engine_state`; order matches `PlaybackState::to_c_code`.
+ */
+#define ENGINE_STATE_IDLE 0
+
+#define ENGINE_STATE_LOADING 1
+
+#define ENGINE_STATE_PAUSED 2
+
+#define ENGINE_STATE_PLAYING 3
+
+#define ENGINE_STATE_SEEKING 4
+
+#define ENGINE_STATE_ENDED 5
+
+#define ENGINE_STATE_ERROR 6
+
+/**
+ * GPU backend selector. Passed to `engine_create`.
+ */
+typedef enum EngineBackend {
+  ENGINE_BACKEND_VULKAN = 0,
+  ENGINE_BACKEND_D3D11 = 1,
+  ENGINE_BACKEND_D3D12 = 2,
+  ENGINE_BACKEND_METAL = 3,
+} EngineBackend;
+
+/**
+ * Opaque engine context. Created by `engine_create`, destroyed by `engine_destroy`.
+ */
+typedef struct engine_ctx engine_ctx;
+
+/**
+ * Opaque handle to a presentable GPU texture returned by `engine_acquire_frame`.
+ *
+ * The frame owns a reference on the render pipeline's output texture. When it
+ * is dropped — via `engine_release_frame`, or at session shutdown — the frame
+ * is returned over the recycle channel so the render thread can free the GPU
+ * resources on the thread that owns them.
+ */
+typedef struct engine_frame engine_frame;
+
+/**
+ * Stable C ABI name for the backend selector.
+ *
+ * cbindgen emits this as `typedef EngineBackend engine_backend_t;` while the
+ * variant names render as `ENGINE_BACKEND_VULKAN`, etc.
+ */
+typedef enum EngineBackend engine_backend_t;
+
+/**
+ * Payload for `ENGINE_EVENT_PROPERTY_CHANGED` (our analogue of mpv's
+ * `mpv_event_property`, which `mpv_event::data` points to).
+ */
+typedef struct PropertyChangedData {
+  /**
+   * Observer id passed to `engine_observe_property` (mpv `reply_userdata`).
+   */
+  uint64_t property_id;
+  /**
+   * Which property changed; one of the `ENGINE_PROPERTY_*` constants.
+   */
+  int32_t property_kind;
+  /**
+   * New property value; seconds for position/duration, an `ENGINE_STATE_*`
+   * code for state.
+   */
+  double property_value;
+} PropertyChangedData;
+
+/**
+ * Union of event payloads. Consumers switch on `event_type` to pick the
+ * correct field.
+ */
+typedef union engine_event_data_t {
+  uint8_t none;
+  int32_t error_code;
+  /**
+   * Loaded file duration in seconds (or -1.0 if unknown).
+   */
+  double duration_seconds;
+  /**
+   * Post-seek position in seconds (valid for `ENGINE_EVENT_SEEK_DONE`).
+   */
+  double seek_position_seconds;
+  /**
+   * Observer id, property kind, and new value (valid for
+   * `ENGINE_EVENT_PROPERTY_CHANGED`). Packed in one member because union
+   * fields all share offset 0 and would otherwise overwrite each other.
+   */
+  struct PropertyChangedData property;
+  /**
+   * Reserved space for future fields; keeps the union size stable.
+   */
+  uint8_t _pad[64];
+} engine_event_data_t;
+
+/**
+ * C-compatible event delivered by `engine_wait_event`.
+ */
+typedef struct engine_event_t {
+  /**
+   * Event type discriminant (see `ENGINE_EVENT_*` constants in engine.h).
+   */
+  uint32_t event_type;
+  /**
+   * Explicit padding so the layout is stable across compilers.
+   */
+  uint32_t _pad;
+  /**
+   * Event-specific data (interpretation depends on `event_type`).
+   */
+  union engine_event_data_t data;
+} engine_event_t;
+
+#ifdef __cplusplus
+extern "C" {
+#endif // __cplusplus
+
+/**
+ * Current API version. Bump the major number whenever a breaking ABI change
+ * is made to `engine.h`.
+ *
+ * Format: `(major << 16) | minor`
+ */
+extern const uint32_t ENGINE_API_VERSION;
+
+/**
+ * Create a new engine context using `backend`.
+ *
+ * `native_device` is an optional pre-created GPU device handle:
+ * * Vulkan  → `VkDevice`
+ * * D3D11   → `ID3D11Device *`
+ * * D3D12   → `ID3D12Device *`
+ * * Metal   → `id<MTLDevice>`
+ *
+ * Pass `NULL` to let the engine create its own device.
+ *
+ * Returns a pointer to the newly created context, or NULL on failure.
+ * Call `engine_last_error(NULL)` to retrieve a diagnostic string on NULL return.
+ */
+struct engine_ctx *engine_create(engine_backend_t backend, void *_native_device);
+
+/**
+ * Destroy an engine context and release all GPU resources.
+ *
+ * After this call, `ctx` is invalid and must not be used. All frames acquired
+ * from `engine_acquire_frame` must have been returned via `engine_release_frame`
+ * beforehand.
+ *
+ * The decode + render threads are stopped and joined, and the libplacebo
+ * pipeline is torn down on the render thread, before the context is freed.
+ */
+void engine_destroy(struct engine_ctx *ctx);
+
+/**
+ * Initialise the render pipeline for this context.
+ *
+ * For the Vulkan backend this creates a `VulkanDevice` (or wraps the
+ * caller-supplied `native_vk_device` when non-NULL) and attaches the
+ * libplacebo render pipeline (colour management, scaling, debanding, HDR
+ * tone-mapping).
+ *
+ * Requires the engine to be built with the `libplacebo` feature; otherwise
+ * returns a negative error code with a diagnostic via `engine_last_error`.
+ *
+ * Returns 0 on success, negative error code on failure.
+ */
+int engine_init_renderer(struct engine_ctx *ctx, void *native_vk_device);
+
+/**
+ * Query whether the render pipeline is initialised and ready.
+ *
+ * @return 1 if ready, 0 otherwise.
+ */
+int engine_renderer_ready(const struct engine_ctx *ctx);
+
+/**
+ * Open a media file at `path` (UTF-8, null-terminated).
+ *
+ * On success the engine is in the `Paused` state at position 0 and a
+ * `ENGINE_EVENT_FILE_LOADED` event has been emitted. Hardware (VA-API) decode
+ * is attempted first and falls back to software if unavailable (mpv
+ * `--hwdec=auto` behaviour), emitting a `ENGINE_EVENT_WARNING` on fallback.
+ *
+ * Returns 0 on success, a negative error code on failure.
+ */
+int engine_load_file(struct engine_ctx *ctx, const char *path);
+
+/**
+ * Start or resume playback.
+ *
+ * The decode + render threads are spawned on the first call and kept alive
+ * across pause/resume. Playing from `Ended` restarts from the beginning.
+ */
+int engine_play(struct engine_ctx *ctx);
+
+/**
+ * Pause playback. A no-op if already paused.
+ */
+int engine_pause(struct engine_ctx *ctx);
+
+/**
+ * Seek to `seconds` from the beginning of the file.
+ *
+ * Returns immediately; the engine enters the `Seeking` state and emits
+ * `ENGINE_EVENT_SEEK_DONE` with the target position once the first post-seek
+ * frame is rendered. Pre-seek frames still in the pipeline are discarded.
+ */
+int engine_seek(struct engine_ctx *ctx, double seconds);
+
+/**
+ * Current playback position in seconds, or -1.0 if no file is loaded.
+ *
+ * Mirrors mpv's `time-pos` property (`get_playback_time`, `playloop.c:555-569`):
+ * while a seek is in flight the position reports the seek target (the clock was
+ * re-based by `engine_seek`), and the value is clamped to `[0, duration]`.
+ * A loaded-but-never-played file reports 0.0.
+ */
+double engine_position(const struct engine_ctx *ctx);
+
+/**
+ * Duration of the loaded file in seconds, or -1.0 if no file is loaded or the
+ * duration is unknown (mpv's `duration` property / `get_time_length`).
+ */
+double engine_duration(const struct engine_ctx *ctx);
+
+/**
+ * Current [`PlaybackState`] as a stable C code (`ENGINE_STATE_*`), or -1 if
+ * `ctx` is NULL. Pollable counterpart to `engine_wait_event`, mirroring mpv's
+ * `pause`/`core-idle` properties.
+ */
+int engine_state(const struct engine_ctx *ctx);
+
+/**
+ * Register an observer for a property (mpv `mpv_observe_property` analog).
+ *
+ * `id` is an opaque caller-chosen value that is echoed back on every
+ * `ENGINE_EVENT_PROPERTY_CHANGED` event (mpv `reply_userdata`). `property_name`
+ * is one of: `"position"`, `"duration"`, `"state"`. The observer receives an
+ * initial event with the current value, then an event on every subsequent
+ * change. Events are delivered over the same bounded bus as `engine_wait_event`.
+ *
+ * Returns 0 on success, or a negative error code (unknown property = -6
+ * `ENGINE_ERR_NOT_FOUND`; id already in use = -5 `ENGINE_ERR_INVALID_STATE`).
+ */
+int engine_observe_property(struct engine_ctx *ctx, uint64_t id, const char *property_name);
+
+/**
+ * Remove every observer registered with `id` (mpv `mpv_unobserve_property`
+ * analog). Pass `id = 0` to remove all observers.
+ *
+ * Returns the number of observers removed (>= 0), or a negative error code if
+ * `ctx` is NULL.
+ */
+int engine_unobserve_property(struct engine_ctx *ctx, uint64_t id);
+
+/**
+ * Acquire the next presentable frame.
+ *
+ * The caller receives a native GPU texture handle via `engine_frame_native_handle`.
+ * The frame **must** be returned via `engine_release_frame` before the engine
+ * can recycle the backing memory (the texture is freed on the render thread).
+ *
+ * Returns NULL if no frame is ready (non-blocking).
+ */
+struct engine_frame *engine_acquire_frame(struct engine_ctx *ctx);
+
+/**
+ * Return the native GPU texture handle for `frame`.
+ *
+ * The type of the returned pointer matches the backend passed to `engine_create`:
+ * * Vulkan  → `VkImage` (u64 non-dispatchable handle cast to pointer)
+ * * D3D11   → `ID3D11Texture2D *`
+ * * D3D12   → `ID3D12Resource *`
+ * * Metal   → `id<MTLTexture>`
+ *
+ * Software-decoded frames (the headless fallback) return a pointer to an
+ * engine-owned CPU payload rather than a GPU texture until the CPU→GPU upload
+ * path lands.
+ */
+void *engine_frame_native_handle(const struct engine_frame *frame);
+
+/**
+ * Return the presentation timestamp (PTS) of a frame in seconds.
+ */
+double engine_frame_pts(const struct engine_frame *frame);
+
+/**
+ * Return the width of a frame in pixels.
+ */
+uint32_t engine_frame_width(const struct engine_frame *frame);
+
+/**
+ * Return the height of a frame in pixels.
+ */
+uint32_t engine_frame_height(const struct engine_frame *frame);
+
+/**
+ * Release a frame back to the engine's pool.
+ *
+ * Must be called exactly once for each frame acquired via `engine_acquire_frame`.
+ * The frame's GPU resources are freed on the render thread, not on the caller's.
+ */
+void engine_release_frame(struct engine_ctx *ctx, struct engine_frame *frame);
+
+/**
+ * Wait for an event, blocking for at most `timeout_seconds`.
+ *
+ * Writes the event into `*out`. Returns 1 if an event was available, 0 on
+ * timeout, negative on error.
+ */
+int engine_wait_event(struct engine_ctx *ctx, struct engine_event_t *out, double timeout_seconds);
+
+/**
+ * Return a null-terminated UTF-8 string describing the last error on `ctx`.
+ *
+ * When `ctx` is NULL, returns a static fallback message.
+ * The returned pointer is valid until the next call on this context.
+ */
+const char *engine_last_error(const struct engine_ctx *ctx);
+
+/**
+ * Return the string name of a backend enum value (e.g. "vulkan", "d3d11").
+ * Returns "unknown" for unrecognised values.
+ */
+const char *engine_backend_name(engine_backend_t backend);
+
+#ifdef __cplusplus
+}  // extern "C"
+#endif  // __cplusplus
+
+#endif  /* ENGINE_H */

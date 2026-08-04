@@ -1,0 +1,48 @@
+[package]
+name        = "engine-ffi"
+description = "Stable C ABI — the only header consumers ever include. Generates engine.h via cbindgen."
+version.workspace     = true
+edition.workspace     = true
+authors.workspace     = true
+license.workspace     = true
+
+[lib]
+# Produce both a C-compatible shared library and a static archive.
+crate-type = ["cdylib", "staticlib"]
+
+[features]
+default = []
+
+# Phase 1: Linux VA-API decode → Vulkan interop + libplacebo render.
+# Activate with: cargo check/run --features linux-vaapi-vulkan,libplacebo
+linux-vaapi-vulkan = [
+    "engine-interop/linux-vaapi-vulkan",
+    "engine-gpu-vulkan/vulkan",
+    "engine-decode/ffmpeg",
+]
+libplacebo = [
+    "engine-render/libplacebo",
+]
+
+[dependencies]
+engine-core      = { path = "../core" }
+engine-decode    = { path = "../decode" }
+engine-gpu-vulkan = { path = "../gpu-vulkan" }
+engine-gpu-d3d   = { path = "../gpu-d3d" }
+engine-gpu-metal = { path = "../gpu-metal" }
+engine-interop   = { path = "../interop" }
+engine-render    = { path = "../render" }
+engine-present   = { path = "../present" }
+thiserror        = { workspace = true }
+anyhow           = { workspace = true }
+tracing          = { workspace = true }
+parking_lot      = { workspace = true }
+once_cell        = { workspace = true }
+crossbeam-channel = { workspace = true }
+
+[dev-dependencies]
+# Used by the phase1_import example for log output.
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[build-dependencies]
+# cbindgen is run by xtask, not build.rs, to keep the build clean.

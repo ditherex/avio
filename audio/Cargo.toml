@@ -1,0 +1,24 @@
+[package]
+name        = "engine-audio"
+description = "Audio backend abstraction: native-per-platform backends + null fallback"
+version.workspace     = true
+edition.workspace     = true
+authors.workspace     = true
+license.workspace     = true
+
+[dependencies]
+engine-decode = { path = "../decode" }
+engine-core   = { path = "../core" }
+thiserror     = { workspace = true }
+tracing       = { workspace = true }
+
+[features]
+default = []
+# Pass through the decode crate's FFmpeg feature so integration tests can
+# decode real media headlessly (A/V sync round-trip).
+ffmpeg = ["engine-decode/ffmpeg"]
+
+[[test]]
+name = "av_sync_roundtrip"
+# Requires real decoding; skipped entirely without the feature.
+required-features = ["ffmpeg"]
