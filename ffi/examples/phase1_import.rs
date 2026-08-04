@@ -15,7 +15,7 @@
 //! ```
 //!
 //! Requirements: a real DRM GPU (VAAPI), Vulkan driver with
-//! `VK_EXT_external_memory_dma_buf`, and libplacebo 3.x installed.
+//! `VK_EXT_external_memory_dma_buf`, and libplacebo v5+ installed.
 //!
 //! In the Replit sandbox (no GPU), the binary prints a clear diagnostic and
 //! exits 1 rather than panicking.

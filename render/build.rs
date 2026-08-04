@@ -79,7 +79,8 @@ fn main() {
         .opt_level(2)
         .warnings(true)
         // Silence overly verbose warnings from pl_render_default_params
-        // (it contains deprecated fields in 3.x)
+        // (it contains deprecated fields in 7.x; e.g. the deprecated
+        // pl_color_space.sig_peak/sig_avg fields remain behind an #ifdef)
         .flag_if_supported("-Wno-deprecated-declarations")
         // libav.h declares large static inline functions; silence the
         // unused-function warning that fires when only some are called.

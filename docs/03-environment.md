@@ -13,20 +13,27 @@ This is a Replit/NixOS container. It sets `PKG_CONFIG_PATH_FOR_TARGET`, and the 
 - **Fix:** put the path in `.cargo/config.toml` (workspace root) under `[env]` with `force = true`.
 - `~/.bashrc` is **read-only** in this environment — do not try to persist env vars there.
 
-Working block (already in the repo, do not edit unless the nix store path changes):
+Working block (already in the repo, do not edit unless the nix store path changes). The machine-bake points at three version-specific dev packages — libplacebo, libva and vulkan-loader; the snippet below shows the pattern for libplacebo only:
 
 ```toml
 [env]
-PKG_CONFIG_PATH_FOR_TARGET = { value = "/nix/store/ws3apqqlh9qnra3b1kzh56d7w6cbz7dm-libplacebo-3.120.3/lib/pkgconfig", force = true }
+PKG_CONFIG_PATH_FOR_TARGET = { value = "/nix/store/ac6zzp8z7sj0zc2njwmpv4acps028sma-libplacebo-7.349.0/lib/pkgconfig", force = true }
 ```
 
 If another pkg-config-based dependency is ever added, use the same `[env]` pattern; do not append unrelated paths to this value.
 
-## libplacebo version — v3, not v5+
+## Native dependency versions (bumped 2026-08)
 
-Installed version: **3.120.3** at `/nix/store/ws3apqqlh9qnra3b1kzh56d7w6cbz7dm-libplacebo-3.120.3`.
+Current pinned versions in the machine-bake (newest the `stable-25_05` channel ships):
 
-This matters for the colour API: v3 `pl_color_space` uses flat `sig_peak`/`sig_avg` fields — there is **no `.hdr` struct and no `.min_luma`** (min-luma only exists in v5+). Always check the installed version before writing colour code. See `04-decisions.md` for the implications.
+- **libplacebo 7.349.0** at `/nix/store/ac6zzp8z7sj0zc2njwmpv4acps028sma-libplacebo-7.349.0` (upstream latest is 7.360.1, one release newer, not yet in the channel).
+- **libva 2.22.0-dev** (was 1.7.3-dev).
+- **vulkan-loader 1.4.313.0-dev** (was 1.3.296.0-dev).
+- **ffmpeg-full 7.1.1-dev** (unchanged — the channel does not ship 8.x/9.x; `ffmpeg-sys-next` 8.1.0 already supports up to FFmpeg 8.1 the moment the store catches up).
+
+### libplacebo v5+ colour API (migrated from v3)
+
+`engine_placebo_shim.c` now targets the v5+ colour API. HDR brightness lives in `pl_color_space.hdr` (`struct pl_hdr_metadata`) as **absolute cd/m²** (`min_luma`/`max_luma`/`max_cll`/`max_fall`) — the v3 flat `sig_peak`/`sig_avg` fields (relative to `PL_COLOR_SDR_WHITE`) no longer exist, and the v6+ context is a `pl_log` (the old `pl_context_create(api_ver, &params)` is gone). Always check the installed version before writing colour code. See `04-decisions.md` for the implications.
 
 ## Other persisted bits
 

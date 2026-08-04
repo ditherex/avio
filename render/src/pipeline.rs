@@ -290,9 +290,10 @@ impl RenderPipeline {
         //   max_content_light_level / max_frame_average_light_level are in
         //   cd/m² directly (u16)
         //
-        // Priority in the shim (matches libplacebo v3 pl_frame_from_avframe):
-        // mastering max_luminance overrides MaxCLL when both are present.
-        // hdr_min_luma is RESERVED — unused in libplacebo v3, kept for v5+.
+        // Priority in the shim (matches libplacebo v5+ pl_map_hdr_metadata):
+        // max_luma/min_luma = mastering display luminance; max_cll/max_fall
+        // are informational only. All values are absolute cd/m².
+        // hdr_min_luma is now live (v5+ pl_hdr_metadata.min_luma).
         let color = &params.color;
         let (hdr_max_luma, hdr_min_luma, hdr_max_cll, hdr_max_fall) =
             if let Some(ref h) = color.hdr10 {

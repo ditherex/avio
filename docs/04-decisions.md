@@ -71,11 +71,11 @@ These close out the remaining "don't defer these" decisions from `01-master-plan
 
 
 
-- **HDR peak priority: mastering max_luminance OVERRIDES MaxCLL when both are present.** Matches libplacebo v3 `pl_frame_from_avframe` (`utils/libav_internal.h:505-520`). Do not flip back to MaxCLL-preferred. (Applied in `engine_placebo_shim.c` + docs.)
+- **HDR metadata follows libplacebo v5+ semantics (migrated 2026-08, v3→7.349).** `pl_color_space.hdr` (`struct pl_hdr_metadata`) holds **absolute cd/m²**: `max_luma`/`min_luma` from mastering-display metadata, `max_cll`/`max_fall` from content light levels (informational — libplacebo ignores CLL for tone-mapping). The v3 model (relative `sig_peak`/`sig_avg`, mastering "overriding" MaxCLL) is gone; this supersedes the earlier v3 priority decision. Sanity check mirrors `pl_map_hdr_metadata` exactly (`max_luma < 5.0 || min_luma >= max_luma` → 0).
 - **`pl_frame_from_avframe()` direct-call was REJECTED.** mpv itself does not use it — it has no live `AVFrame` at render time, keeping an `mp_image_params` abstraction like our `ColorMetadata`, and it populates colour fields via the `pl_*_from_av` helpers (`mp_image.c:1122-1130`). Additionally it would map NV12 as 2 planes while our render path wraps NV12 as a single multi-plane VkImage. Field-by-field construction is the mpv-matching approach.
-- **`hdr_min_luma` is reserved/unused in libplacebo v3** (no min-luma field until v5+). Kept in the ABI for future migration; do not wire it to anything in v3.
-- **Explicit non-HDR zeroing.** When the frame is not HDR, explicitly set `sig_peak = sig_avg = 0` rather than leaving stale metadata.
-- **libplacebo v3.120.3 vs v5+ API.** v3 `pl_color_space` has flat `sig_peak`/`sig_avg`; no `.hdr` struct, no `.min_luma`. Always check the installed version before assuming v5+ shapes (see `03-environment.md`).
+- **`hdr_min_luma` is now live** (v5+ `pl_hdr_metadata.min_luma`); it was reserved/unused under v3. Wired end-to-end from `ColorMetadata` → `engine_pl_render_image`.
+- **Non-HDR frames leave `pl_color_space.hdr` zeroed** (memset of the frame struct), so libplacebo's tone-mapping is never triggered for SDR content. (Supersedes the v3 explicit `sig_peak = sig_avg = 0`.)
+- **libplacebo v6+ context is a `pl_log`.** `pl_context_create(api_ver, &params)` no longer exists; create a `pl_log` via `pl_log_create(api_ver, &params)` (compat alias `pl_context`). Types `pl_vulkan`/`pl_tex`/`pl_fmt`/`pl_renderer` are now typedefs (`pl_vulkan_t` etc.) — anonymous `struct pl_vulkan` etc. are gone. See `03-environment.md` for pinned versions.
 
 ## 2026-08 — Render pipeline design
 

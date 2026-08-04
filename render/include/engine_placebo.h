@@ -177,11 +177,11 @@ uint64_t engine_pl_tex_hold_for_blit(
  *   chroma_location  — AVChromaLocation (0=unspecified, 1=left, 2=center, …)
  *
  * HDR metadata (all in cd/m², set to 0 if not present):
- *   hdr_max_luma   — mastering display peak luminance (overrides MaxCLL when both present)
- *   hdr_min_luma   — RESERVED: unused in libplacebo v3 (pl_color_space has no
- *                    min-luma field until v5+). Kept for ABI stability; pass 0.
- *   hdr_max_cll    — content MaxCLL
- *   hdr_max_fall   — content MaxFALL
+ *   hdr_max_luma   — mastering display peak luminance (cd/m²)
+ *   hdr_min_luma   — mastering display min luminance (cd/m²); live since
+ *                    libplacebo v5 (pl_hdr_metadata.min_luma). Pass 0 if absent.
+ *   hdr_max_cll    — content MaxCLL (informational; ignored by libplacebo)
+ *   hdr_max_fall   — content MaxFALL (informational; ignored by libplacebo)
  *
  * @param hdr_tonemapping  enable HDR→SDR tone-mapping (set false for SDR content)
  * @param deband           enable debanding filter

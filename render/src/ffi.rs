@@ -134,12 +134,11 @@ unsafe extern "C" {
     ///   chroma_location  — AVChromaLocation (0=unspecified, 1=left, 2=center)
     ///
     /// HDR static metadata in cd/m² — pass 0 for any absent value:
-    ///   hdr_max_luma    — mastering display peak luminance (overrides MaxCLL
-    ///                     when both are present, matching libplacebo v3)
-    ///   hdr_min_luma    — RESERVED: unused in libplacebo v3 (no min-luma field
-    ///                     until v5+). Kept for ABI stability; pass 0.
-    ///   hdr_max_cll     — MaxCLL
-    ///   hdr_max_fall    — MaxFALL
+    ///   hdr_max_luma    — mastering display peak luminance
+    ///   hdr_min_luma    — mastering display min luminance (live since
+    ///                     libplacebo v5 pl_hdr_metadata.min_luma)
+    ///   hdr_max_cll     — MaxCLL (informational; ignored by libplacebo)
+    ///   hdr_max_fall    — MaxFALL (informational; ignored by libplacebo)
     #[allow(clippy::too_many_arguments)]
     pub fn engine_pl_render_image(
         rr:               *mut EnginePlRenderer,

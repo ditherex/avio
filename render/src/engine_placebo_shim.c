@@ -17,6 +17,10 @@
  * pl_color_repr (see mpv's video/mp_image.c:color_metadata_from_av_frame
  * and video/out/vo_gpu_next.c:map_frame).
  *
+ * Target: libplacebo v5+ (written against 7.349). HDR brightness lives in
+ * pl_color_space.hdr (struct pl_hdr_metadata) in ABSOLUTE cd/m² — the v3
+ * flat sig_peak/sig_avg (relative to PL_COLOR_SDR_WHITE) no longer exists.
+ *
  * libav.h is a "static inline implementation" header — it compiles its
  * function bodies directly into this translation unit when included without
  * a prior PL_LIBAV_IMPLEMENTATION definition.  We suppress the
@@ -31,7 +35,9 @@
 
 #include <vulkan/vulkan.h>
 #include <libplacebo/config.h>
-#include <libplacebo/context.h>
+/* NOTE: libplacebo v6+ removed context.h — the context lives in log.h
+ * (pl_context is a compat alias for pl_log). */
+#include <libplacebo/log.h>
 #include <libplacebo/gpu.h>
 #include <libplacebo/vulkan.h>
 #include <libplacebo/renderer.h>
@@ -74,20 +80,24 @@ static void engine_pl_log_cb(void *priv,
  * -------------------------------------------------------------------------- */
 
 struct EnginePlCtx {
-    struct pl_context *ctx;
+    /* libplacebo v6+ folded the context into the logger: the old
+     * pl_context_create(api_ver, &params) is gone, replaced by
+     * pl_log_create(api_ver, &params). `pl_context` is only a compat alias
+     * for `pl_log`, so store the pl_log handle directly. */
+    pl_log ctx;
 };
 
 struct EnginePlVk {
-    const struct pl_vulkan *vk;
-    struct EnginePlCtx     *pl_ctx; /* borrowed; NOT owned */
+    pl_vulkan             vk;
+    struct EnginePlCtx   *pl_ctx; /* borrowed; NOT owned */
 };
 
 struct EnginePlRenderer {
-    struct pl_renderer *rr;
+    pl_renderer rr;
 };
 
 struct EnginePlTex {
-    const struct pl_tex *tex;
+    pl_tex tex;
 };
 
 /* --------------------------------------------------------------------------
@@ -99,11 +109,11 @@ EnginePlCtx *engine_pl_ctx_create(void)
     EnginePlCtx *ctx = calloc(1, sizeof(EnginePlCtx));
     if (!ctx) return NULL;
 
-    struct pl_context_params params = {
+    struct pl_log_params params = {
         .log_cb    = engine_pl_log_cb,
         .log_level = PL_LOG_DEBUG,
     };
-    ctx->ctx = pl_context_create(PL_API_VER, &params);
+    ctx->ctx = pl_log_create(PL_API_VER, &params);
     if (!ctx->ctx) {
         free(ctx);
         return NULL;
@@ -115,7 +125,7 @@ void engine_pl_ctx_destroy(EnginePlCtx **ctx_ptr)
 {
     if (!ctx_ptr || !*ctx_ptr) return;
     EnginePlCtx *ctx = *ctx_ptr;
-    pl_context_destroy(&ctx->ctx);
+    pl_log_destroy(&ctx->ctx);
     free(ctx);
     *ctx_ptr = NULL;
 }
@@ -147,7 +157,7 @@ EnginePlVk *engine_pl_vulkan_import(
         .queue_transfer = { .index = xfer_family,    .count = xfer_count    },
     };
 
-    const struct pl_vulkan *vk = pl_vulkan_import(pl_ctx->ctx, &params);
+    pl_vulkan vk = pl_vulkan_import(pl_ctx->ctx, &params);
     if (!vk) {
         fprintf(stderr, "[placebo:ERROR] pl_vulkan_import failed\n");
         return NULL;
@@ -181,7 +191,7 @@ EnginePlRenderer *engine_pl_renderer_create(EnginePlCtx *pl_ctx,
 {
     if (!pl_ctx || !vk) return NULL;
 
-    struct pl_renderer *rr = pl_renderer_create(pl_ctx->ctx, vk->vk->gpu);
+    pl_renderer rr = pl_renderer_create(pl_ctx->ctx, vk->vk->gpu);
     if (!rr) {
         fprintf(stderr, "[placebo:ERROR] pl_renderer_create failed\n");
         return NULL;
@@ -228,7 +238,7 @@ EnginePlTex *engine_pl_wrap_vkimage(
         .usage  = (VkImageUsageFlags)vk_usage,
     };
 
-    const struct pl_tex *tex = pl_vulkan_wrap(vk->vk->gpu, &params);
+    pl_tex tex = pl_vulkan_wrap(vk->vk->gpu, &params);
     if (!tex) {
         fprintf(stderr,
                 "[placebo:ERROR] pl_vulkan_wrap failed "
@@ -254,7 +264,7 @@ EnginePlTex *engine_pl_create_output_tex(
     if (!vk) return NULL;
 
     /* Find a renderable + sampleable RGBA8 format */
-    const struct pl_fmt *fmt = pl_find_fmt(
+    pl_fmt fmt = pl_find_fmt(
         vk->vk->gpu,
         PL_FMT_UNORM,
         4,     /* 4 components (RGBA) */
@@ -284,7 +294,7 @@ EnginePlTex *engine_pl_create_output_tex(
         .blit_dst   = true,
     };
 
-    const struct pl_tex *tex = pl_tex_create(vk->vk->gpu, &params);
+    pl_tex tex = pl_tex_create(vk->vk->gpu, &params);
     if (!tex) {
         fprintf(stderr,
                 "[placebo:ERROR] pl_tex_create for output %dx%d failed\n",
@@ -322,12 +332,24 @@ void engine_pl_tex_release(
     uint64_t     sem_in)
 {
     if (!vk || !tex) return;
-    pl_vulkan_release(
+
+    /* libplacebo v6+ replaced pl_vulkan_release() with pl_vulkan_release_ex()
+     * taking a params struct; the VkAccessFlags argument is gone and the queue
+     * family to transition to is explicit (IGNORED = single-queue import, no
+     * family change — matches mpv's hwdec_vulkan.c usage). */
+    (void)vk_access;
+
+    pl_vulkan_release_ex(
         vk->vk->gpu,
-        tex->tex,
-        (VkImageLayout)vk_layout,
-        (VkAccessFlags)vk_access,
-        (VkSemaphore)(uintptr_t)sem_in);
+        pl_vulkan_release_params(
+            .tex    = tex->tex,
+            .layout = (VkImageLayout)vk_layout,
+            .qf     = VK_QUEUE_FAMILY_IGNORED,
+            .semaphore = (pl_vulkan_sem) {
+                .sem   = (VkSemaphore)(uintptr_t)sem_in,
+                .value = 0, /* binary semaphore */
+            },
+        ));
 }
 
 uint64_t engine_pl_tex_hold_for_blit(
@@ -337,12 +359,17 @@ uint64_t engine_pl_tex_hold_for_blit(
 {
     if (!vk || !tex) return 0;
 
-    bool ok = pl_vulkan_hold(
+    bool ok = pl_vulkan_hold_ex(
         vk->vk->gpu,
-        tex->tex,
-        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        VK_ACCESS_TRANSFER_READ_BIT,
-        (VkSemaphore)(uintptr_t)sem_out);
+        pl_vulkan_hold_params(
+            .tex    = tex->tex,
+            .layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            .qf     = VK_QUEUE_FAMILY_IGNORED,
+            .semaphore = (pl_vulkan_sem) {
+                .sem   = (VkSemaphore)(uintptr_t)sem_out,
+                .value = 0, /* binary semaphore */
+            },
+        ));
 
     if (!ok) {
         fprintf(stderr,
@@ -368,10 +395,15 @@ uint64_t engine_pl_tex_hold_for_blit(
  *   color.primaries = pl_primaries_from_av(color_primaries)
  *   color.transfer  = pl_transfer_from_av(color_trc)
  *   chroma location = pl_chroma_from_av(chroma_location)
- *   sig_peak/sig_avg filled from MaxCLL/MaxFALL + mastering display metadata,
- *     where mastering max_luminance overrides MaxCLL when both are present
- *     (matches libplacebo v3 pl_frame_from_avframe, libav_internal.h:505-520)
- *   sig_peak/sig_avg explicitly zeroed for non-HDR content
+ *
+ * HDR metadata follows libplacebo v7 pl_map_hdr_metadata()
+ * (utils/libav_internal.h):
+ *   hdr.max_luma / hdr.min_luma = mastering display max/min luminance
+ *   hdr.max_cll  / hdr.max_fall = content light levels (MaxCLL/MaxFALL)
+ * with the same sanity check (max_luma < 5.0 || min_luma >= max_luma → 0).
+ * Values are ABSOLUTE cd/m²; there is no longer a v3-style SDR-relative
+ * sig_peak/sig_avg, and max_cll is explicitly ignored by libplacebo for
+ * tone-mapping (kept as informational metadata only).
  * -------------------------------------------------------------------------- */
 
 bool engine_pl_render_image(
@@ -394,11 +426,6 @@ bool engine_pl_render_image(
     bool              deband)
 {
     if (!rr || !vk || !src || !dst) return false;
-
-    /* hdr_min_luma is reserved: libplacebo v3's pl_color_space has no
-     * min-luma field (only sig_peak/sig_avg). It is forwarded through the
-     * ABI for future libplacebo v5+ where pl_hdr_metadata.min_luma exists. */
-    (void)hdr_min_luma;
 
     /* ── Input frame ───────────────────────────────────────────────────── */
     struct pl_frame image;
@@ -426,55 +453,38 @@ bool engine_pl_render_image(
                                 (enum AVColorTransferCharacteristic)color_trc);
 
     /*
-     * HDR static metadata — fill pl_color_space.sig_peak / sig_avg.
+     * HDR static metadata — fill pl_color_space.hdr.
      *
-     * libplacebo v3 encodes HDR brightness as values relative to the SDR
-     * reference white (PL_COLOR_SDR_WHITE = 203 nits).
+     * libplacebo v5+ encodes HDR brightness in pl_hdr_metadata as ABSOLUTE
+     * cd/m² (min_luma/max_luma/max_cll/max_fall); the v3 flat sig_peak/sig_avg
+     * fields (relative to PL_COLOR_SDR_WHITE) no longer exist. The ABI's
+     * hdr_min_luma parameter, previously reserved, is now live.
      *
-     * This mirrors libplacebo's own pl_frame_from_avframe() logic in
-     * libav_internal.h (lines ~505-520):
+     * This mirrors libplacebo v7's own pl_map_hdr_metadata() in
+     * utils/libav_internal.h:
      *
-     *   1. sig_peak = clm->MaxCLL / PL_COLOR_SDR_WHITE   (content light)
-     *      sig_avg  = clm->MaxFALL / PL_COLOR_SDR_WHITE
-     *   2. mastering-display peak luminance OVERRIDES MaxCLL when both are
-     *      present — libav_internal.h:512-516:
-     *      "This overrides the CLL values above, if both are present"
-     *      sig_peak = av_q2d(mdm->max_luminance) / PL_COLOR_SDR_WHITE
-     *   3. sanity check: sig_peak < 1.0 || > 50.0 → 0.0
+     *   1. max_luma/min_luma = mastering-display max/min luminance (cd/m²)
+     *   2. sanity check (mirrors the reference exactly):
+     *      "if (max_luma < 5.0 || min_luma >= max_luma) max_luma = min_luma = 0"
+     *   3. max_cll/max_fall = content light levels (informational only;
+     *      libplacebo ignores them for tone-mapping).
      *
-     * The priority in step 2 is deliberate and matches the reference
-     * implementation exactly; do not "improve" it back to preferring MaxCLL.
-     *
-     * Only run this for HDR transfers; non-HDR content is explicitly zeroed
-     * below so libplacebo's tone-mapping logic is never triggered for SDR.
+     * Do not "improve" this — the priority and sanity check match the
+     * reference implementation deliberately. Only run this for HDR transfers;
+     * non-HDR content is left zeroed (memset above) so libplacebo's
+     * tone-mapping logic is never triggered for SDR.
      */
     if (pl_color_transfer_is_hdr(image.color.transfer)) {
-        float sig_peak = 0.0f, sig_avg = 0.0f;
+        float max_luma = hdr_max_luma;
+        float min_luma = hdr_min_luma;
 
-        /* 1. Content light levels (MaxCLL / MaxFALL). */
-        if (hdr_max_cll > 0.0f) {
-            sig_peak = hdr_max_cll / PL_COLOR_SDR_WHITE;
-            sig_avg  = (hdr_max_fall > 0.0f)
-                       ? hdr_max_fall / PL_COLOR_SDR_WHITE
-                       : 0.0f;
-        }
+        if (max_luma < 5.0f || (min_luma > 0.0f && min_luma >= max_luma))
+            max_luma = min_luma = 0.0f;
 
-        /* 2. Mastering-display peak luminance overrides MaxCLL, matching
-         *    libplacebo v3 pl_frame_from_avframe() priority. */
-        if (hdr_max_luma > 0.0f)
-            sig_peak = hdr_max_luma / PL_COLOR_SDR_WHITE;
-
-        /* 3. libplacebo rejects out-of-range peaks. */
-        if (sig_peak < 1.0f || sig_peak > 50.0f)
-            sig_peak = 0.0f;
-
-        image.color.sig_peak = sig_peak;
-        image.color.sig_avg  = sig_avg;
-    } else {
-        /* Non-HDR content: zero explicitly (mpv does the same for non-HDR
-         * frames, mp_image.c). Do not rely solely on the memset above. */
-        image.color.sig_peak = 0.0f;
-        image.color.sig_avg  = 0.0f;
+        image.color.hdr.max_luma = max_luma;
+        image.color.hdr.min_luma = min_luma;
+        image.color.hdr.max_cll  = hdr_max_cll;
+        image.color.hdr.max_fall = hdr_max_fall;
     }
 
     /*
