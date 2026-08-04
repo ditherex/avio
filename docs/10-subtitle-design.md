@@ -8,7 +8,7 @@ decoded alongside video, rendered to a BGRA overlay composited with the output
 texture. Implementation is Phase 5 and partly hardware-gated; this doc fixes the
 architecture and ABI surface now.
 
-Reference: `attached_assets/mpv/` is the authoritative model throughout.
+Reference: `../mpv/` is the authoritative model throughout.
 
 ---
 

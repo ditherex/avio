@@ -4,12 +4,12 @@ Recorded decisions with rationale. New entries go on top. Dates are approximate 
 
 ## 2026-08 — Audio decode + A/V sync core + format coverage + subtitle doc + CI (Step 2G-4/5/6)
 
-- **`AudioFrame` carries raw `AVSampleFormat` as an `i32`, and the backend layer maps it — not the decode layer.** `AudioFrame.sample_fmt` keeps the FFmpeg enum value so `engine-decode` stays a thin wrapper; `engine/audio`'s `SampleFormat` enum (`#[repr(i32)]`, values = `AV_SAMPLE_FMT_*`) owns the `bytes_per_sample`/`is_planar` mapping for negotiation. The decode crate's `bytes_per_sample()` helper keeps a non-ffmpeg fallback table so the crate compiles without the `ffmpeg` feature.
+- **`AudioFrame` carries raw `AVSampleFormat` as an `i32`, and the backend layer maps it — not the decode layer.** `AudioFrame.sample_fmt` keeps the FFmpeg enum value so `engine-decode` stays a thin wrapper; `audio/`'s `SampleFormat` enum (`#[repr(i32)]`, values = `AV_SAMPLE_FMT_*`) owns the `bytes_per_sample`/`is_planar` mapping for negotiation. The decode crate's `bytes_per_sample()` helper keeps a non-ffmpeg fallback table so the crate compiles without the `ffmpeg` feature.
 - **A/V sync lives in `engine-core` and is backend-agnostic by design.** `core` must not depend on `decode`/`audio` (audio depends on both), so `PtsQueue<T>`/`AudioSync`/`AvSync` deal in PTS integers + seconds + a `TimedChunk` trait; `engine-decode` implements `TimedChunk for AudioFrame` (legal: decode already depends on core). The ffi layer wires `PtsQueue<AudioFrame>` → `AudioBackend` concretely. `playing_audio_pts = written PTS − sink delay` (mpv `ao->pts − ao_get_delay`), correction re-anchors the clock only when audio is master and `|desync| > 40 ms`.
 - **AAC overshoot is expected, not a bug.** AAC encodes 1024-sample frames, so 1 s@44.1 kHz yields ~45056 samples (44 × 1024); decode tests must tolerate the padding rather than assert exact 44100.
-- **Feature-gate integration tests that decode real media.** `engine/audio`'s `av_sync_roundtrip` test is `required-features = ["ffmpeg"]` so `cargo test --workspace --no-default-features` stays pure-Rust (the `ffmpeg_available()` CLI check alone is insufficient — a present CLI + absent feature panics on `NotBuilt`).
+- **Feature-gate integration tests that decode real media.** `audio/`'s `av_sync_roundtrip` test is `required-features = ["ffmpeg"]` so `cargo test --workspace --no-default-features` stays pure-Rust (the `ffmpeg_available()` CLI check alone is insufficient — a present CLI + absent feature panics on `NotBuilt`).
 - **CI deletes the VM-only `.cargo/config.toml` in jobs that need native deps.** Its Nix-store `LIBCLANG_PATH`/`PKG_CONFIG_PATH_FOR_TARGET` pins are `force = true`, so ambient env cannot override them; the workflow removes the file and locates libclang dynamically instead of fighting the pin with `--config`. The feature-matrix job is best-effort (`continue-on-error`) because native-feature configs are runner-dependent (see `03-environment.md`).
-- **xtask expects CWD = `engine/`** (it uses `current_dir()` as the workspace root for `cbindgen.toml`/`ffi/`). CI runs `cd engine && cargo run -p xtask -- check-header`.
+- **xtask expects CWD = workspace root** (it uses `current_dir()` as the workspace root for `cbindgen.toml`/`ffi/`). CI runs `cargo run -p xtask -- check-header` from the repo root.
 
 ## 2026-08 — Property observe (Step 2G-1) + seek/pacing deadlock fix + `thread_model.rs` removed
 
@@ -19,12 +19,12 @@ Recorded decisions with rationale. New entries go on top. Dates are approximate 
 
 ## 2026-08 — Product shape = libmpv-style library; the player frontend is out of scope
 
-From the full-source analysis of `attached_assets/mpv/` (606 files, ~221k lines; surveys of `video/`, `filters/`, `player/`, `demux/`-adjacent plumbing, the public API in `include/mpv/*.h`, options/input/threading):
+From the full-source analysis of `../mpv/` (606 files, ~221k lines; surveys of `video/`, `filters/`, `player/`, `demux/`-adjacent plumbing, the public API in `include/mpv/*.h`, options/input/threading):
 
 - **Where the "mpv vs libmpv" line actually is:** there is **no** split in the playback engine. `mpv` (the binary) and `libmpv` (the library) share the *identical* core — `MPContext` + `playloop.c` + demux/decode/filters/VO/AO + `command.c` (`player/`). The separation is only the layer attached around that shared core:
   - **mpv binary** = shared core + a *frontend*: terminal UI, keybindings (`input/`), config-file loading (frontend half of `options/`), lua/js scripting, JSON IPC server.
   - **libmpv** = shared core + the *public C API* instead of that frontend: `player/client.c` (implements `client.h`) and `video/out/libmpv/render.c` (implements `render.h`). The embedder drives the same core via `mpv_command`/`mpv_wait_event`/render API; no auto-play, no terminal.
-- **Decision: this project is libmpv-only.** Our `engine.h` is the analog of libmpv's `client.h` + `render.h`; our `engine/core/` + `engine/ffi/` map to the shared core + the client-API layer. Everything from mpv's *app* side — input keybindings, terminal, config-file auto-loading, JSON IPC, scripting — is **permanently out of scope**, not "later". Embedding hosts get none of that from libmpv anyway; they drive via the API.
+- **Decision: this project is libmpv-only.** Our `engine.h` is the analog of libmpv's `client.h` + `render.h`; our `core/` + `ffi/` map to the shared core + the client-API layer. Everything from mpv's *app* side — input keybindings, terminal, config-file auto-loading, JSON IPC, scripting — is **permanently out of scope**, not "later". Embedding hosts get none of that from libmpv anyway; they drive via the API.
 - **Frontends/UI are the consumer's job.** An mpv-like UI or frontend (CLI player, GUI, web player) is a *product someone else builds on top of our library*, exactly as apps are built on top of libmpv today. We ship the embeddable library usable in various places; we do not ship a player application. Consumers bind `engine.h` and bring their own presentation/compositor/UI.
 - **Consequences for the gap list:** `input/`, the config-frontend half of `options/`, and the scripting dirs are removed from the traceability matrix (`docs/09-master-plan-status.md`). What remains of "the libmpv layer" on our side is completing the `client.h` contract in `ffi/` (property observe → set/get property → command-as-node → wakeup callbacks → hooks) plus the render-API contract (our `engine_acquire_frame` texture-grab model vs mpv's render-into-your-FBO callback model).
 
@@ -85,7 +85,7 @@ These close out the remaining "don't defer these" decisions from `01-master-plan
 
 ## Earlier sessions — Build / environment
 
-- **pkg-config on Replit/NixOS:** `PKG_CONFIG_PATH_FOR_TARGET` is authoritative over `PKG_CONFIG_PATH`; override it in `engine/.cargo/config.toml` `[env]` with `force = true` (see `03-environment.md`). `~/.bashrc` is read-only.
+- **pkg-config on Replit/NixOS:** `PKG_CONFIG_PATH_FOR_TARGET` is authoritative over `PKG_CONFIG_PATH`; override it in `.cargo/config.toml` `[env]` with `force = true` (see `03-environment.md`). `~/.bashrc` is read-only.
 - **ash 0.38 API change:** extension-loader methods (`destroy_swapchain`, `destroy_surface`, `acquire_next_image`, `create_swapchain`, `get_swapchain_images`) no longer take the device/instance handle as the first argument. "Wrong number of arguments" on ash extension calls ⇒ same class of issue; check `Cargo.lock` ash version against the call signature.
 - **`OwnedFd::from_raw_fd`** needs `use std::os::fd::FromRawFd as _;` in scope (missing-trait-import failure mode in `hw_accel.rs`).
 - **Invalid escape sequences** in generated Rust string literals (`\ ` backslash-space meant to be `\t`), plus stray curly quotes / em-dashes — a recurring copy-paste failure mode.
@@ -94,7 +94,7 @@ These close out the remaining "don't defer these" decisions from `01-master-plan
 ## Process / policy
 
 - **Headless-VM policy:** compile/link verification only. Do not attempt real presentation or VAAPI decode here; reframe "run on hardware" as "verify logical/structural correctness as far as the environment allows". (`vainfo`/`vulkaninfo`/`$DISPLAY` may all be dead in this VM — verified live.)
-- **mpv source is the authoritative reference** for correctness-critical interop/colour work (`attached_assets/mpv/`). Headers tell you what is *legal* to call; mpv's usage (`vo_gpu_next.c`, `mp_image.c`) tells you what is *correct*. Do not re-derive struct-filling logic from headers alone.
+- **mpv source is the authoritative reference** for correctness-critical interop/colour work (`../mpv/`). Headers tell you what is *legal* to call; mpv's usage (`vo_gpu_next.c`, `mp_image.c`) tells you what is *correct*. Do not re-derive struct-filling logic from headers alone.
 - **`engine.h` is hand-maintained after cbindgen** (custom preamble, `_pad` field, `ENGINE_EVENT_*` macros). Edits are by hand in that style; reconciling with cbindgen is open debt (see `05-next-steps.md` step 1).
 - **Session-quota pattern:** every session so far has been cut off by usage limits, usually right before a batch of new files. When running low: finish and `cargo check` whatever is mid-edit before starting anything new, and update the handoff docs with precise state. Half-written uncompiled files with no note are the most expensive thing to inherit.
-- **Verify before stopping:** always end with `cargo check --workspace --features linux-vaapi-vulkan,libplacebo` (zero errors) and update `docs/02-current-state.md` / `replit.md`.
+- **Verify before stopping:** always end with `cargo check --workspace --features linux-vaapi-vulkan,libplacebo` (zero errors) and update `docs/02-current-state.md` / `docs/09-master-plan-status.md`.

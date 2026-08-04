@@ -213,3 +213,7 @@ cargo test --workspace --no-default-features    # headless tests (core/audio/ffi
   `cfg(target_os = "windows")` in `gpu-d3d`/`interop`, so the headless
   baseline (`--no-default-features`) must stay clean before any Windows
   feature work.
+
+---
+
+> **ARCHIVED (2026-08).** Superseded. See `../README.md` for the current doc map. Kept verbatim for provenance/session history.

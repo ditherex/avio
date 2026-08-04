@@ -20,7 +20,9 @@ code, compile/link-verified only · **DESIGNED** = architecture fixed, not coded
 | `engine_frame_native_handle` / `pts` / `width` / `height` | DONE | |
 | `engine_wait_event(ctx, out, timeout)` | DONE | blocking-wait with timeout + poll; overflow-surfaced |
 | Property getters (`engine_position` / `duration` / `state`) | DONE | ABI 0.3 (additive) |
-| **Property observe (mpv `mpv_observe_property` analog)** | **NOT STARTED** | poll-only today; see Step 2G |
+| Property observe (mpv `mpv_observe_property` analog) | DONE | ABI 0.4; `props_test.c` 32/32 PASS |
+| Write-side properties + command dispatch (`engine_set_property` / `get_property` / `command`) | **NEXT** | ABI 0.5 blueprint → `docs/11-next-feature-plan.md` |
+| Typed values + string properties (`engine_get_property_string` / `format` / `free`) | **PLANNED** | ABI 0.6 blueprint → `docs/12-master-plan-0-6.md` |
 | Header generated via cbindgen; `ENGINE_API_VERSION` | DONE | `engine.h` regenerated, `check-header` green |
 | Error convention (return codes + `engine_last_error`) | DONE | ratified in `04-decisions.md` |
 | C/C++ consumers compile against `engine.h` | DONE | verified `-Wall -Wextra -pedantic` |
@@ -57,7 +59,7 @@ code, compile/link-verified only · **DESIGNED** = architecture fixed, not coded
 | 5 — Audio pipeline | **PARTIAL** | `audio/` crate landed: `AudioBackend` trait + `NullBackend` + negotiation types (headless-tested); A/V sync core (`core/sync.rs`: PTS-ordered FIFO + delay→clock correction) headless-tested; platform backends (WASAPI/AUHAL/PipeWire) not coded — `docs/08-audio-design.md` |
 | 5 — Seeking edge cases | MOSTLY DONE | clamp, coalesce, clock-freeze, EOF deferral, post-EOF resume |
 | 5 — Format coverage | **DONE (headless)** | `decode/tests/format_coverage.rs`: h264/mpeg4/vp8/vp9/av1 decode+seek matrix (3 tests, 6 codecs) |
-| 6 — API stabilization (freeze 1.0) | NOT STARTED | currently 0.3 |
+| 6 — API stabilization (freeze 1.0) | NOT STARTED | currently 0.4; roadmap 0.5→1.0 in `docs/12-master-plan-0-6.md` (Part 1) |
 
 ## §8 — Open decisions (master plan said *don't defer*)
 
@@ -97,6 +99,8 @@ code, compile/link-verified only · **DESIGNED** = architecture fixed, not coded
 ## What is left out (consolidated), and the plan to close it
 
 ### VM-doable now (no GPU needed)
+0. **ABI 0.5 — write-side properties + command dispatch** (`engine_set_property`, unified `engine_get_property`, `engine_command`; volume/speed/mute). → blueprint: `docs/11-next-feature-plan.md` (headless-testable, next code work).
+0. **ABI 0.6 — typed values + string properties** (`engine_get_property_string` / `format` / `engine_free`; `filename`/`path`/`media-title`/`format`/`video-codec`/`audio-codec`; decode-layer metadata plumbing). → blueprint: `docs/12-master-plan-0-6.md` (headless-testable).
 1. **Ratify the remaining §8 decisions** — subtitles (libass), threading model, error convention → recorded in `04-decisions.md` (done 2026-08).
 2. **Property observe/subscribe** (mpv `mpv_observe_property` analog): additive ABI — subscribe to a property, receive `ENGINE_EVENT_PROPERTY_CHANGED` on change (position ticks, state, duration). Reuses the event bus; fully headless-testable. → **DONE (2026-08, Step 2G-1)**: `engine_observe_property`/`engine_unobserve_property`, ABI 0.4, `props_test.c` 32/32 PASS; also fixed a pre-existing seek/pacing deadlock (`seek_in_flight` gate, regression-tested).
 3. **Remove/wire dead `core/thread_model.rs`** — either delete `ThreadSet`/`ShutdownToken` or migrate `playback.rs` onto them; currently two threading models live in the tree. → **DONE (2026-08, Step 2G-2)**: deleted.

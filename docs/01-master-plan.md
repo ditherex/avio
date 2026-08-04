@@ -67,23 +67,23 @@ No unifying "one API to rule them all" abstraction. Each backend gets real, firs
 ## 3. Workspace layout
 
 ```
-engine/
-├── core/            orchestrator: clock, threading model, event bus, playback state
-├── decode/          ffmpeg-sys-next wrapper — demux, decode, hw_frames_ctx extraction only
-│                     (not the full libavfilter graph; you don't need it)
-├── gpu-vulkan/       ash-based backend: device/queue mgmt, command buffers, swapchain
-├── gpu-d3d/          windows-rs based backend: D3D11 + D3D12, DXGI swapchain
-├── gpu-metal/        objc2-metal based backend: device/queue mgmt, drawable presentation
-├── interop/          per-(decode-source, gpu-backend) pair, feature-gated by platform:
-│                       - linux_vaapi_vulkan.rs   (DMA-BUF + VK_EXT_external_memory_dma_buf)
-│                       - linux_nvdec_vulkan.rs   (CUDA/Vulkan external memory, optional fast path)
-│                       - windows_d3d11va_d3d.rs  (native, no cross-API hop needed)
-│                       - windows_d3d11va_vulkan.rs (NT shared handle → VK_KHR_external_memory_win32)
-│                       - macos_videotoolbox_metal.rs (CVPixelBuffer → IOSurface → MTLTexture)
-├── render/           shader pass pipeline; v1 = FFI shim into libplacebo (pl_renderer, pl_shader)
-├── present/          native swapchain/surface per OS, raw-window-handle based
-├── ffi/              extern "C" boundary: the actual public API, cbindgen-generated header
-└── xtask/            build tooling, header generation, CI matrix
+core/            orchestrator: clock, threading model, event bus, playback state
+decode/          ffmpeg-sys-next wrapper — demux, decode, hw_frames_ctx extraction only
+                 (not the full libavfilter graph; you don't need it)
+audio/           audio decode + backend layer (NullBackend today; PipeWire/WASAPI/CoreAudio)
+gpu-vulkan/       ash-based backend: device/queue mgmt, command buffers, swapchain
+gpu-d3d/          windows-rs based backend: D3D11 + D3D12, DXGI swapchain
+gpu-metal/        objc2-metal based backend: device/queue mgmt, drawable presentation
+interop/          per-(decode-source, gpu-backend) pair, feature-gated by platform:
+                   - linux_vaapi_vulkan.rs   (DMA-BUF + VK_EXT_external_memory_dma_buf)
+                   - linux_nvdec_vulkan.rs   (CUDA/Vulkan external memory, optional fast path)
+                   - windows_d3d11va_d3d.rs  (native, no cross-API hop needed)
+                   - windows_d3d11va_vulkan.rs (NT shared handle → VK_KHR_external_memory_win32)
+                   - macos_videotoolbox_metal.rs (CVPixelBuffer → IOSurface → MTLTexture)
+render/           shader pass pipeline; v1 = FFI shim into libplacebo (pl_renderer, pl_shader)
+present/          native swapchain/surface per OS, raw-window-handle based
+ffi/              extern "C" boundary: the actual public API, cbindgen-generated header
+xtask/            build tooling, header generation, CI matrix
 ```
 
 Each backend crate (`gpu-*`, and the platform-specific files in `interop/`) is feature-gated so a build only pulls in what the target OS needs.

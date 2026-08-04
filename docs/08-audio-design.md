@@ -5,7 +5,7 @@ alongside the video architecture, not after"). Implementation is Phase 5 and
 hardware-gated; this doc fixes the architecture and the ABI surface now so the
 video work never assumes a silent world.
 
-Reference: `attached_assets/mpv/` is the authoritative model throughout.
+Reference: `../mpv/` is the authoritative model throughout.
 
 ---
 
@@ -20,7 +20,7 @@ what the backend actually is, not a fictional universal one. There is no
 ## 2. The mpv model: `struct ao_driver`
 
 mpv abstracts every audio device behind one vtable
-(`attached_assets/mpv/audio/out/internal.h:130-199`):
+(`../mpv/audio/out/internal.h:130-199`):
 
 | callback        | semantics                                                                                  |
 |-----------------|--------------------------------------------------------------------------------------------|

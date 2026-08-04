@@ -1,21 +1,25 @@
 # Docs
 
-Organized documentation for the media engine project (from-scratch Rust media engine, libmpv-style stable C ABI). This directory is the canonical home for project docs. The raw uploaded source files they were consolidated from are preserved (unmodified) in `attached_assets/archive/`.
+Organized documentation for the media engine project — a from-scratch media
+engine in Rust with a stable C ABI (`engine.h`, libmpv-style). The authoritative
+reference implementation is the full mpv tree at `../mpv/` (checked in alongside
+this repo).
 
-| Doc | Purpose | Consolidated from |
+## Doc map
+
+| Doc | Role | Freshness |
 |---|---|---|
-| [01-master-plan.md](01-master-plan.md) | The plan: vision, non-negotiable principles, architecture, C ABI shape, backend matrix, render strategy, phased roadmap | `attached_assets/archive/media-engine-master-plan_*.md` (canonical copy) |
-| [02-current-state.md](02-current-state.md) | What is built vs. what is still a skeleton, verified build baseline, known debt | Three Handoff-Summary txts + colour-conversion handoff |
-| [03-environment.md](03-environment.md) | Native libraries, the pkg-config fix, hardware reality (headless VM) | Two `env-setup.sh` txts + live environment checks |
-| [04-decisions.md](04-decisions.md) | Decision log with rationale (HDR priority, ABI choices, ash/libplacebo gotchas) | Handoff docs + session records |
-| [05-next-steps.md](05-next-steps.md) | Recommended next work in order, each step with mpv references + verification commands | Analysis against `attached_assets/mpv/` |
-
-## Related files (not consolidated — already organized)
-
-- `replit.md` — root-level run/operate quick-reference + brief handoff (auto-displayed by Replit).
-- `.agents/memory/MEMORY.md` — lightweight cross-session gotcha notes, indexed.
-- `attached_assets/mpv/` — full mpv source tree (~17 MB), the authoritative reference implementation for correctness-critical work. Do not re-fetch.
-- `attached_assets/archive/` — the raw uploaded `.txt`/`.md` originals (including older/duplicate drafts), kept for provenance.
+| [01-master-plan.md](01-master-plan.md) | Vision, non-negotiable principles, architecture, C ABI shape, interop matrix, phased roadmap | authoritative |
+| [02-current-state.md](02-current-state.md) | What is real vs. not real today, verified baseline, known debt | authoritative (rewritten 2026-08) |
+| [03-environment.md](03-environment.md) | Build env, pkg-config fix, VM hardware reality | authoritative |
+| [04-decisions.md](04-decisions.md) | Decision log with rationale (newest first) | authoritative |
+| [05-next-steps.md](05-next-steps.md) | Remaining work in order (headless ABI 0.5/0.6 → hardware) | authoritative (trimmed 2026-08) |
+| [08-audio-design.md](08-audio-design.md) | Audio backend architecture (WASAPI/CoreAudio/PipeWire) | design, Phase 5 |
+| [09-master-plan-status.md](09-master-plan-status.md) | Traceability matrix: every master-plan deliverable + status + gap list | authoritative, live |
+| [10-subtitle-design.md](10-subtitle-design.md) | Subtitle architecture (libass via FFI) | design, Phase 5 |
+| [11-next-feature-plan.md](11-next-feature-plan.md) | Executable blueprint: ABI 0.5 (write properties + commands) | next code work |
+| [12-master-plan-0-6.md](12-master-plan-0-6.md) | Roadmap 0.5→1.0 + executable blueprint: ABI 0.6 (formats, strings, playlist) | next code work |
+| [archive/](archive/) | Superseded snapshots + session history, kept for provenance | historical |
 
 ## Reading order
 
@@ -23,4 +27,13 @@ Organized documentation for the media engine project (from-scratch Rust media en
 2. `02-current-state.md` — where the code actually is right now.
 3. `03-environment.md` — how to build, and what this VM can/cannot validate.
 4. `04-decisions.md` — why things were done the way they were.
-5. `05-next-steps.md` — what to do next, in order.
+5. `09-master-plan-status.md` — the authoritative what-is-left list.
+6. Then the executable plans: `11-next-feature-plan.md` (0.5), `12-master-plan-0-6.md` (0.6).
+
+## Conventions
+
+- **Paths:** the workspace is flat — crates live at the repo root (`core/`,
+  `ffi/`, `decode/`, …), not under `engine/`. mpv is at `../mpv/`.
+- **Session discipline:** every session ends with `cargo check --workspace
+  --features linux-vaapi-vulkan,libplacebo` zero errors and an update to
+  `02-current-state.md` / `09-master-plan-status.md` (see `04-decisions.md`).

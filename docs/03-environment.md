@@ -4,13 +4,13 @@
 
 ## Current status (as of the latest session)
 
-All native libraries are **confirmed installed and working**. Do not spend time re-checking or re-installing them. `engine/.cargo/config.toml` already bakes in the pkg-config fix described below.
+All native libraries are **confirmed installed and working**. Do not spend time re-checking or re-installing them. The pkg-config fix described below is already baked into `.cargo/config.toml` (workspace root — gitignored, machine-specific; it is not in the repo).
 
 ## The critical environment lesson (found the hard way, twice)
 
 This is a Replit/NixOS container. It sets `PKG_CONFIG_PATH_FOR_TARGET`, and the Rust `pkg-config` crate checks **that** variable **in preference over plain `PKG_CONFIG_PATH`**. Exporting `PKG_CONFIG_PATH` in your shell is ignored by cargo builds here.
 
-- **Fix:** put the path in `engine/.cargo/config.toml` under `[env]` with `force = true`.
+- **Fix:** put the path in `.cargo/config.toml` (workspace root) under `[env]` with `force = true`.
 - `~/.bashrc` is **read-only** in this environment — do not try to persist env vars there.
 
 Working block (already in the repo, do not edit unless the nix store path changes):
@@ -30,7 +30,7 @@ This matters for the colour API: v3 `pl_color_space` uses flat `sig_peak`/`sig_a
 
 ## Other persisted bits
 
-- `LIBCLANG_PATH` for bindgen (used by `ffmpeg-sys-next`) — persisted in `engine/.cargo/config.toml`; verify it still resolves to a valid nix store path in a new environment.
+- `LIBCLANG_PATH` for bindgen (used by `ffmpeg-sys-next`) — persisted in `.cargo/config.toml`; verify it still resolves to a valid nix store path in a new environment.
 - Rust toolchain is installed manually (not via nix-env).
 
 ## Hardware reality of this VM (verified live)
@@ -42,7 +42,7 @@ This matters for the colour API: v3 `pl_color_space` uses flat `sig_peak`/`sig_a
 
 ```sh
 pkg-config --modversion libavcodec libva vulkan libplacebo
-cd engine && cargo check --workspace --features linux-vaapi-vulkan,libplacebo   # zero errors, warnings only
+cargo check --workspace --features linux-vaapi-vulkan,libplacebo   # zero errors, warnings only
 ```
 
 ## Reference: full env-setup script (deduplicated from the two versions)
@@ -71,4 +71,4 @@ nix-env -iA nixpkgs.xorg.libxcb                     # XCB surface support (swapc
 nix-env -iA nixpkgs.wayland                         # Wayland surface support (swapchain.rs)
 ```
 
-If any `nix-env -iA` fails with "attribute not found", search with `nix-env -qaP '.*<keyword>.*'` and swap in the correct name. After installing libplacebo, capture its exact store path and bake it into `engine/.cargo/config.toml` per the `[env]` pattern above.
+If any `nix-env -iA` fails with "attribute not found", search with `nix-env -qaP '.*<keyword>.*'` and swap in the correct name. After installing libplacebo, capture its exact store path and bake it into `.cargo/config.toml` per the `[env]` pattern above.

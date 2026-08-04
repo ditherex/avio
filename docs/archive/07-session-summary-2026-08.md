@@ -106,3 +106,7 @@ User asked for a full "what is actually built" review and then a product-shape d
 - **Steps 2G-2 / 2G-3 DONE / RE-SCOPED.** `core/thread_model.rs` deleted (dead, superseded by `playback.rs`). Frame-pool plumbing tests re-scoped: no pool code exists (Step 2C is NOT STARTED / hardware-gated), so there is nothing to test without creating new dead code.
 - **Final verification:** `cargo test --workspace --no-default-features` → 14 core + 10 ffi green; `cargo check --workspace --all-targets` clean under both feature sets; `cargo xtask check-header` green; **`props_test.c` 32/32 PASS** (incl. `saw seek_done` and the `unobserve` check, the latter fixed in the harness: mpv does not withdraw events queued before unobserve, so the test drains in-flight events first), `eof_test.c` 11/11 PASS.
 - **v4 archive:** `media-engine-workspacev4.zip` generated from the new commit via `git archive`.
+
+---
+
+> **ARCHIVED (2026-08).** Superseded. See `../README.md` for the current doc map. Kept verbatim for provenance/session history.

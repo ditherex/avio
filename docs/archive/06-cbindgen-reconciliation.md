@@ -169,3 +169,7 @@ All six open questions from §7 resolved, with two corrections to the proposed p
 - `cargo check --workspace --features linux-vaapi-vulkan,libplacebo` → zero errors (1 pre-existing dead-code warning)
 - `cargo check --workspace --all-targets --features linux-vaapi-vulkan,libplacebo` → clean
 - C smoke test: `gcc -std=c11 -Wall -Wextra -pedantic` and `g++ -std=c++17` compile a consumer against `engine.h`, link against `libengine_ffi.so`, and run all ABI checks (version extractor macros, event/backend constants, struct/union offsets, `engine_backend_name("vulkan")`, `engine_last_error(NULL)`, non-blocking `engine_wait_event`) → all pass.
+
+---
+
+> **ARCHIVED (2026-08).** Superseded. See `../README.md` for the current doc map. Kept verbatim for provenance/session history.
