@@ -18,13 +18,14 @@ public contract.
 ## Workspace layout
 
 ```
-engine/
+./  (flat at the repo root — no `engine/` dir; older archive docs still use that prefix)
 ├── core/            Orchestrator: clock, threading, event bus, state machine
 ├── decode/          FFmpeg wrapper (demux + decode + hw_frames_ctx extraction)
+├── audio/           Audio decode + backend layer (NullBackend today)
 ├── gpu-vulkan/      ash-based Vulkan backend
 ├── gpu-d3d/         windows-rs D3D11/D3D12 backend (Windows only)
 ├── gpu-metal/       objc2-metal Metal backend (macOS only)
-├── interop/         ★ The core original work: per-(decode×GPU) zero-copy shims
+├── interop/src/     ★ The core original work: per-(decode×GPU) zero-copy shims
 │   ├── linux_vaapi_vulkan.rs        VASurfaceID → DMA-BUF → VkImage
 │   ├── linux_nvdec_vulkan.rs        NVDEC CUdeviceptr → Vulkan ext memory
 │   ├── windows_d3d11va_d3d.rs       D3D11VA → D3D11 (native, no hop)
@@ -38,7 +39,7 @@ engine/
 
 ## Building
 
-From the `engine/` directory:
+From the repo root (all `cargo` commands run with CWD = workspace root):
 
 ```sh
 # Stub build (no GPU deps, confirms the Rust skeleton compiles)
@@ -71,6 +72,9 @@ cargo xtask check-header
 | 4 | Windows/D3D: both `d3d11va_d3d` and `d3d11va_vulkan` paths |
 | 5 | Hardening: NVDEC fast path, HDR pass-through, subtitles, audio backends |
 | 6 | API stabilisation: freeze `ENGINE_API_VERSION` 1.0 |
+
+Full phased detail: `docs/01-master-plan.md` §7. Freeze criteria:
+`docs/12-master-plan-0-6.md` Part 1 (authoritative).
 
 ## Reuse vs. new work
 

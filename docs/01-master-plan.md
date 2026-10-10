@@ -157,13 +157,13 @@ Each row is a self-contained module with its own unit tests (create a decode sur
 Define `engine.h` (even if incomplete), stand up the workspace, get `core/` and `decode/` producing hw frames on Linux with no rendering yet (dump frame metadata to stdout).
 
 **Phase 1 — Linux/Vulkan vertical slice**
-`gpu-vulkan/` + `interop/linux_vaapi_vulkan.rs` + `render/` (libplacebo FFI) + `present/` on Linux. Goal: play a file, zero-copy decode→render→present, in a bare window. This is the proof that the architecture works end to end.
+`gpu-vulkan/` + `interop/src/linux_vaapi_vulkan.rs` + `render/` (libplacebo FFI) + `present/` on Linux. Goal: play a file, zero-copy decode→render→present, in a bare window. This is the proof that the architecture works end to end.
 
 **Phase 2 — Composite into your UI**
 Expose the processed frame as a `VkImage` through the C ABI, consume it from your webcore-based UI library on Linux. This proves the *actual* differentiator — video as a first-class texture in your own compositor — before you spend effort on more platforms.
 
 **Phase 3 — macOS/Metal**
-Repeat Phase 1 + 2 on macOS with `gpu-metal/` + `interop/macos_videotoolbox_metal.rs`. Cleanest interop story of the three; should mostly validate that your C ABI shape is actually platform-agnostic and not accidentally Vulkan-shaped.
+Repeat Phase 1+2 on macOS with `gpu-metal/` + `interop/src/macos_videotoolbox_metal.rs`. Cleanest interop story of the three; should mostly validate that your C ABI shape is actually platform-agnostic and not accidentally Vulkan-shaped.
 
 **Phase 4 — Windows/D3D**
 `gpu-d3d/` + both `windows_d3d11va_d3d.rs` (native) and `windows_d3d11va_vulkan.rs` (if you still want a Vulkan path on Windows for consistency). Messiest of the three; done last on purpose.

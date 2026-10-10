@@ -58,8 +58,10 @@ and `cargo test --workspace --no-default-features`.
   written against `cargo xtask ci-matrix` + `check-header` and validated
   command-by-command in this VM, but no runner has executed it yet.
 - **Null-ctx handling is inconsistent across the ABI.** Most functions
-  `.expect()` on a null `ctx` (panics across FFI); `engine_get_property`,
-  `engine_state`, and the frame/event getters guard null gracefully. Tighten
+  `.expect()` on a null `ctx` (panics across FFI); `engine_state` and the
+  frame/event getters guard null gracefully. The planned unified
+  `engine_get_property` (ABI 0.5, `11-next-feature-plan.md` Step 6) must be
+  null-safe from the start. Tighten
   in a future hardening pass (mpv returns `MPV_ERROR_INVALID_PARAMETER`).
 - **Doc-layout drift:** the workspace was flattened (crates live at the repo
   root, not under `engine/`); older archive docs still use the `engine/`

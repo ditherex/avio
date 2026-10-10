@@ -41,7 +41,7 @@ runtime exists (mpv model: `video/mp_image_pool.c` LRU reuse, `:122-187`).
 ## Current headless work — ABI 0.5 and beyond
 
 - **ABI 0.5** (write-side properties + command dispatch): `docs/11-next-feature-plan.md`.
-- **ABI 0.6** (format-aware/string properties, playlist): `docs/12-master-plan-0-6.md`.
+- **ABI 0.6** (format-aware/string properties + media-metadata plumbing): `docs/12-master-plan-0-6.md` (playlist is ABI 0.7).
 
 These are the only headless-testable surface left before hardware is required.
 
@@ -83,7 +83,7 @@ this in the headless VM.
 
 ## Step 5 — Phase 3: macOS/Metal
 
-Repeat Phase 1+2 with `gpu-metal/` + `interop/macos_videotoolbox_metal.rs`
+Repeat Phase 1+2 with `gpu-metal/` + `interop/src/macos_videotoolbox_metal.rs`
 (currently a skeleton). Cleanest interop story (IOSurface); validates that the
 C ABI shape is genuinely platform-agnostic. Requires a macOS machine.
 
@@ -91,14 +91,16 @@ C ABI shape is genuinely platform-agnostic. Requires a macOS machine.
 
 ## Step 6 — Phase 4: Windows/D3D
 
-`gpu-d3d/` + `windows_d3d11va_d3d.rs` (native) and
-`windows_d3d11va_vulkan.rs`. Messiest of the three, done last on purpose. A
+`gpu-d3d/` + `windows_d3d11va_d3d.rs` (native, `interop/src/`) and
+`windows_d3d11va_vulkan.rs` (`interop/src/`). Messiest of the three, done last on purpose. A
 probed target machine + install list + work plan is in
 `archive/11-windows-workstation.md`.
 
 ---
 
 ## Step 7 — Phases 5–6: Hardening and API stabilization
+
+Freeze criteria: per `docs/12-master-plan-0-6.md` Part 1 (authoritative).
 
 Audio backends (PipeWire/WASAPI/AUHAL), subtitle rendering (libass via FFI),
 NVDEC fast path, HDR pass-through correctness, seeking edge cases, format

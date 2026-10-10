@@ -1,0 +1,100 @@
+# AGENTS.md — Avio media engine
+
+Canonical agent instructions. Tool-agnostic (OpenCode, Claude Code, Codex,
+Cursor, Copilot, Jules, Gemini CLI). Keep this file short; details live in
+`docs/` and `scripts/` via progressive disclosure.
+
+## What this repo is
+
+From-scratch media engine in Rust, **stable C ABI (`ffi/include/engine.h`) is
+the product** (see the Philosophy section of `README.md`, `docs/01-master-plan.md`). Rust is an
+implementation detail. Product shape = libmpv-only library; player frontends
+are out of scope (`docs/04-decisions.md:20-29`).
+
+## First thing on a fresh box / after env reset
+
+```sh
+./scripts/bootstrap.sh
+```
+
+This installs the Rust toolchain (rustup stable), native libs (nix),
+writes the machine-specific `.cargo/config.toml` (gitignored), clones the
+mpv reference to `../mpv`, and runs the baseline check. ~5–15 min first run,
+idempotent — safe to re-run. Details: `scripts/README.md`.
+
+If `bootstrap.sh` just ran green, **do not reinstall anything**
+(see `docs/03-environment.md:3-7`).
+
+## Environment facts (do not re-derive)
+
+- Replit/NixOS container. The Rust `pkg-config` crate forwards only plain
+  `PKG_CONFIG_PATH` (not `PKG_CONFIG_PATH_FOR_TARGET`, which is display-only);
+  the fix lives in generated `.cargo/config.toml` `[env]` with `force = true`
+  (both vars). `~/.bashrc` is read-only.
+- `rustc` fails with `cannot allocate memory in static TLS block` when
+  `LD_AUDIT`/`REPLIT_LD_AUDIT` is set — scripts unset both; every new shell
+  must too.
+- Headless VM: no GPU, no display, no lavapipe ICD. Validate at
+  **compile/link + headless-test level only**. Never attempt on-screen
+  presentation or VAAPI decode here (`docs/03-environment.md:43-46`).
+- mpv reference source is at `../mpv/` (sibling of this repo, cloned by
+  `scripts/setup-mpv.sh`). Headers say what is *legal*; mpv usage says what
+  is *correct*. Never re-derive color/interop logic from headers alone.
+- `xtask` expects CWD = workspace root.
+
+## Canonical commands (run from repo root)
+
+```sh
+cargo check --workspace --features linux-vaapi-vulkan,libplacebo  # baseline: zero errors, warnings only
+cargo check --workspace                             # stub build, must be clean
+cargo check --workspace --all-targets --features linux-vaapi-vulkan,libplacebo
+cargo test --workspace --no-default-features        # pure-Rust headless tests
+cargo test -p engine-decode --features ffmpeg --test format_coverage   # needs FFmpeg
+cargo xtask gen-header    # regenerate engine.h after FFI changes
+cargo xtask check-header  # must be green before stopping
+```
+
+`engine.h` is cbindgen-**generated** from `ffi/`; never hand-edit
+(`docs/archive/06-cbindgen-reconciliation.md`).
+
+## Reading order (before writing code)
+
+1. `docs/01-master-plan.md` — product + roadmap
+2. `docs/02-current-state.md` — what is real vs not real right now
+3. `docs/09-master-plan-status.md` — authoritative gap list
+4. `docs/04-decisions.md` — why (newest first)
+5. `docs/05-next-steps.md` — ordered work plan; executable blueprints:
+   `docs/11-next-feature-plan.md` (ABI 0.5), `docs/12-master-plan-0-6.md` (0.6)
+6. `docs/03-environment.md` + `docs/08-audio-design.md` +
+   `docs/10-subtitle-design.md` as needed
+
+## Session discipline (every session, no exceptions)
+
+1. Start: run the baseline `cargo check` above. If not zero-errors, diagnose
+   env drift before writing code.
+2. End: same `cargo check` zero errors **and** update `docs/02-current-state.md`
+   + `docs/09-master-plan-status.md`. Half-written uncompiled files with no
+   note are the most expensive thing to inherit.
+3. Keep changes focused; one threading model (`ffi/src/playback.rs`); error
+   convention = return codes + `engine_last_error` (`docs/04-decisions.md:35-37`).
+
+## Parallel agents (many agents, one repo)
+
+- **One agent = one branch = one git worktree.** Never share a checkout:
+  `git worktree add ../avio-<topic> -b agent/<topic>`. Merge sequentially,
+  smallest first. See `docs/13-parallel-agents.md`.
+- Scope tasks to non-overlapping files (see ownership table there). Hotspots
+  requiring sequencing: `ffi/src/lib.rs`, `ffi/include/engine.h`,
+  `ffi/src/playback.rs`, `core/src/property.rs`.
+- Claim work via a GitHub issue (`.github/ISSUE_TEMPLATE/agent-task.md`);
+  open a PR with the verification table filled (`PULL_REQUEST_TEMPLATE.md`).
+  No direct pushes to `main`.
+- Never commit secrets, `*.mp4/*.mkv/*.webm` fixtures, `target/`, or the
+  machine-specific `.cargo/config.toml` (all gitignored).
+
+## Do NOT do in this VM
+
+- On-screen presentation / VAAPI hardware decode (impossible here).
+- Re-install or re-verify native libs after a green baseline.
+- Re-derive color struct logic from libplacebo headers alone — diff `../mpv/` first.
+- Commit `.cargo/config.toml`, test media, or `/tmp/` harnesses.

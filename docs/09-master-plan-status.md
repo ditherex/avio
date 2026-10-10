@@ -20,7 +20,7 @@ code, compile/link-verified only · **DESIGNED** = architecture fixed, not coded
 | `engine_frame_native_handle` / `pts` / `width` / `height` | DONE | |
 | `engine_wait_event(ctx, out, timeout)` | DONE | blocking-wait with timeout + poll; overflow-surfaced |
 | Property getters (`engine_position` / `duration` / `state`) | DONE | ABI 0.3 (additive) |
-| Property observe (mpv `mpv_observe_property` analog) | DONE | ABI 0.4; `props_test.c` 32/32 PASS |
+| Property observe (mpv `mpv_observe_property` analog) | DONE | ABI 0.4; `props_test.c` 32/32 PASS (harness lived in `/tmp/opencode/`, wiped on reset; fixture recipe in `archive/07-session-summary-2026-08.md`) |
 | Write-side properties + command dispatch (`engine_set_property` / `get_property` / `command`) | **NEXT** | ABI 0.5 blueprint → `docs/11-next-feature-plan.md` |
 | Typed values + string properties (`engine_get_property_string` / `format` / `free`) | **PLANNED** | ABI 0.6 blueprint → `docs/12-master-plan-0-6.md` |
 | Header generated via cbindgen; `ENGINE_API_VERSION` | DONE | `engine.h` regenerated, `check-header` green |
@@ -68,7 +68,7 @@ code, compile/link-verified only · **DESIGNED** = architecture fixed, not coded
 | Audio backend abstraction | **DECIDED** — `docs/08-audio-design.md` |
 | Subtitle rendering | **DECIDED 2026-08** — libass via FFI (recorded in `04-decisions.md`) |
 | Threading model for `engine_wait_event` | **DECIDED 2026-08** — blocking-wait + poll over a bounded typed channel (ratified in `04-decisions.md`) |
-| Versioning strategy for `engine.h` | DECIDED — opaque pointers + `ENGINE_API_VERSION`, additive bumps 0.1→0.2→0.3 |
+| Versioning strategy for `engine.h` | DECIDED — opaque pointers + `ENGINE_API_VERSION`, additive bumps 0.1→0.2→0.3→0.4 |
 | Error-handling convention across C boundary | **DECIDED 2026-08** — return codes + `engine_last_error`, no out-params (ratified in `04-decisions.md`) |
 
 ## §9 — Reuse vs. rewrite
@@ -102,12 +102,12 @@ code, compile/link-verified only · **DESIGNED** = architecture fixed, not coded
 0. **ABI 0.5 — write-side properties + command dispatch** (`engine_set_property`, unified `engine_get_property`, `engine_command`; volume/speed/mute). → blueprint: `docs/11-next-feature-plan.md` (headless-testable, next code work).
 0. **ABI 0.6 — typed values + string properties** (`engine_get_property_string` / `format` / `engine_free`; `filename`/`path`/`media-title`/`format`/`video-codec`/`audio-codec`; decode-layer metadata plumbing). → blueprint: `docs/12-master-plan-0-6.md` (headless-testable).
 1. **Ratify the remaining §8 decisions** — subtitles (libass), threading model, error convention → recorded in `04-decisions.md` (done 2026-08).
-2. **Property observe/subscribe** (mpv `mpv_observe_property` analog): additive ABI — subscribe to a property, receive `ENGINE_EVENT_PROPERTY_CHANGED` on change (position ticks, state, duration). Reuses the event bus; fully headless-testable. → **DONE (2026-08, Step 2G-1)**: `engine_observe_property`/`engine_unobserve_property`, ABI 0.4, `props_test.c` 32/32 PASS; also fixed a pre-existing seek/pacing deadlock (`seek_in_flight` gate, regression-tested).
+2. **Property observe/subscribe** (mpv `mpv_observe_property` analog): additive ABI — subscribe to a property, receive `ENGINE_EVENT_PROPERTY_CHANGED` on change (position ticks, state, duration). Reuses the event bus; fully headless-testable. → **DONE (2026-08, Step 2G-1)**: `engine_observe_property`/`engine_unobserve_property`, ABI 0.4, `props_test.c` 32/32 PASS (ephemeral `/tmp` harness, wiped on reset); also fixed a pre-existing seek/pacing deadlock (`seek_in_flight` gate, regression-tested).
 3. **Remove/wire dead `core/thread_model.rs`** — either delete `ThreadSet`/`ShutdownToken` or migrate `playback.rs` onto them; currently two threading models live in the tree. → **DONE (2026-08, Step 2G-2)**: deleted.
 4. **Frame-pool plumbing unit tests (2C, partial)** — the keyed-LRU pool logic can be unit-tested on the synthetic software path even though runtime texture reuse stays hardware-gated. → **RE-SCOPED (N/A until 2C)**: Step 2C is NOT STARTED / hardware-gated, so no pool code exists to test; writing a speculative pool would recreate the dead code 2G-2 removes.
 5. **Format-coverage decode tests** — software-decode matrix (h264, mpeg4, vp8/9, av1 if libav has it) asserting demux/decode/seeks per codec. → **DONE (2026-08)**: `decode/tests/format_coverage.rs`, 3 tests / 6 codecs, all PASS headless (`cargo test -p engine-decode --features ffmpeg --test format_coverage`).
 6. **Subtitle design doc + ABI sketch** (`docs/10-subtitle-design.md`) — libass lifecycle, render-thread ownership, overlay compositing, `engine_set_subtitles` surface. → **DONE (2026-08)**: doc written; no code yet (Phase 5).
-7. **CI workflow** — a `.github/workflows` running `cargo xtask ci-matrix` configs + `check-header` (note: Nix store paths make this environment-specific; lowest-cost is a Linux runner with the native libs installed). → **DONE (2026-08)**: `.github/workflows/ci.yml` — fmt, headless tests ×3 OS, ffmpeg-gated decode/A-V-sync tests, `check-header`, and the `ci-matrix`-driven feature-matrix job. Workflow deletes the VM-specific `.cargo/config.toml` pins in jobs that need native deps.
+7. **CI workflow** — a `.github/workflows` running `cargo xtask ci-matrix` configs + `check-header` (note: Nix store paths make this environment-specific; lowest-cost is a Linux runner with the native libs installed). → **DONE (2026-08)**: `.github/workflows/ci.yml` — fmt, headless tests ×3 OS, ffmpeg-gated decode/A-V-sync tests, `check-header`, and the `ci-matrix`-driven feature-matrix job. Workflow deletes the VM-specific `.cargo/config.toml` pins in jobs that need native deps. Status stays provisional until a runner goes green (see `02-current-state.md` known debt).
 
 ### Hardware-gated (in dependency order)
 1. **Step 3** — lavapipe runtime validation (decode→import→render→acquire→release). Unblocks 2C and the only real frame-pool observation.

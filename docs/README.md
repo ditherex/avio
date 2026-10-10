@@ -2,8 +2,8 @@
 
 Organized documentation for the media engine project — a from-scratch media
 engine in Rust with a stable C ABI (`engine.h`, libmpv-style). The authoritative
-reference implementation is the full mpv tree at `../mpv/` (checked in alongside
-this repo).
+reference implementation is the full mpv tree at `../mpv/` (sibling clone via
+`./scripts/setup-mpv.sh`, not checked in).
 
 ## Doc map
 
@@ -18,8 +18,16 @@ this repo).
 | [09-master-plan-status.md](09-master-plan-status.md) | Traceability matrix: every master-plan deliverable + status + gap list | authoritative, live |
 | [10-subtitle-design.md](10-subtitle-design.md) | Subtitle architecture (libass via FFI) | design, Phase 5 |
 | [11-next-feature-plan.md](11-next-feature-plan.md) | Executable blueprint: ABI 0.5 (write properties + commands) | next code work |
-| [12-master-plan-0-6.md](12-master-plan-0-6.md) | Roadmap 0.5→1.0 + executable blueprint: ABI 0.6 (formats, strings, playlist) | next code work |
+| [12-master-plan-0-6.md](12-master-plan-0-6.md) | Roadmap 0.5→1.0 + executable blueprint: ABI 0.6 (formats, strings, metadata; playlist is 0.7) | next code work |
+| [13-parallel-agents.md](13-parallel-agents.md) | Worktree + branch + merge discipline for parallel agents | standing rules |
 | [archive/](archive/) | Superseded snapshots + session history, kept for provenance | historical |
+
+## Agent bootstrap
+
+New agent or fresh box? Start at the repo root: [`AGENTS.md`](../AGENTS.md)
+(canonical instructions) → `./scripts/bootstrap.sh` (provisions Rust, native
+libs, `.cargo/config.toml`, `../mpv` reference, baseline check). Script docs:
+[`scripts/README.md`](../scripts/README.md).
 
 ## Reading order
 

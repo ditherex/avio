@@ -5,8 +5,9 @@
 > properties**. Companion to `11-next-feature-plan.md` (ABI 0.5); the pattern is
 > one plan doc per version, executed top-to-bottom.
 >
-> **Baseline:** `cargo check --workspace --no-default-features` must be zero
-> errors before starting. mpv reference: `../mpv/`.
+> **Baseline:** `cargo check --workspace --features linux-vaapi-vulkan,libplacebo`
+> must be zero errors before starting (the canonical baseline, `AGENTS.md`).
+> mpv reference: `../mpv/`.
 
 ---
 
@@ -172,7 +173,7 @@ Rust unit tests (headless):
 - `filename`/`path`/`format`/`video-codec`/`audio-codec` against fixtures.
 - `engine_free` on a returned string (no double-free, no leak under the allocator).
 
-C integration test — `prop_str_test.c` (mirrors `props_test.c`/plan-11 pattern):
+C integration test — new `prop_str_test.c` (ephemeral /tmp harness, not committed; regenerate fixtures per `archive/07-session-summary-2026-08.md` recipe, same pattern as plan 11):
 ```c
 engine_load_file(ctx, "smoke.mp4");
 char *title = NULL;

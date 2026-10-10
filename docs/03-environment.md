@@ -4,16 +4,34 @@
 
 ## Current status (as of the latest session)
 
-All native libraries are **confirmed installed and working**. Do not spend time re-checking or re-installing them. The pkg-config fix described below is already baked into `.cargo/config.toml` (workspace root — gitignored, machine-specific; it is not in the repo).
+All native libraries were confirmed installed and working as of the last green
+session. If `./scripts/verify.sh` is green, do not spend time re-checking or
+re-installing them. If it fails (missing `.cargo/config.toml`,
+`/tmp/avio-env.sh`, or `../mpv`), re-provision via `./scripts/bootstrap.sh`.
+The pkg-config fix described below is baked into the generated
+`.cargo/config.toml` (workspace root — gitignored, machine-specific; it is not in the repo).
 
-## The critical environment lesson (found the hard way, twice)
+## The critical environment lesson (found the hard way, three times)
 
-This is a Replit/NixOS container. It sets `PKG_CONFIG_PATH_FOR_TARGET`, and the Rust `pkg-config` crate checks **that** variable **in preference over plain `PKG_CONFIG_PATH`**. Exporting `PKG_CONFIG_PATH` in your shell is ignored by cargo builds here.
+This is a Replit/NixOS container. The Rust `pkg-config` crate (0.3.x) forwards
+only `PKG_CONFIG_PATH_<target>` / `TARGET_PKG_CONFIG_PATH` / plain
+`PKG_CONFIG_PATH` to its child probe — `PKG_CONFIG_PATH_FOR_TARGET` is
+display-only (it appears in the crate's error hint, which is what misled the
+earlier session into thinking the crate "prefers" it; verified against the
+vendored `pkg-config-0.3.33` source, `targeted_env_var`). Exporting
+`PKG_CONFIG_PATH` in your shell is still ignored by cargo builds here.
 
-- **Fix:** put the path in `.cargo/config.toml` (workspace root) under `[env]` with `force = true`.
+- **Fix:** put **both** `PKG_CONFIG_PATH` and `PKG_CONFIG_PATH_FOR_TARGET`
+  in `.cargo/config.toml` (workspace root) under `[env]` with `force = true`.
+  `./scripts/setup-cargo-config.sh` does this (it re-queries the store
+  out-paths every run — never hardcode `/nix/store/<hash>` strings).
 - `~/.bashrc` is **read-only** in this environment — do not try to persist env vars there.
 
-Working block (already in the repo, do not edit unless the nix store path changes). The machine-bake points at three version-specific dev packages — libplacebo, libva and vulkan-loader; the snippet below shows the pattern for libplacebo only:
+The fix pattern (reference only — do not hand-write this file). Run
+`./scripts/setup-cargo-config.sh`, which discovers the current store paths
+from the installed profile and writes gitignored `.cargo/config.toml`
+(`[env]` with `force = true`). Never hardcode `/nix/store/<hash>` strings;
+they move on every env reset. Pattern for one entry (example hash, will differ):
 
 ```toml
 [env]
@@ -33,7 +51,7 @@ Current pinned versions in the machine-bake (newest the `stable-25_05` channel s
 
 ### libplacebo v5+ colour API (migrated from v3)
 
-`engine_placebo_shim.c` now targets the v5+ colour API. HDR brightness lives in `pl_color_space.hdr` (`struct pl_hdr_metadata`) as **absolute cd/m²** (`min_luma`/`max_luma`/`max_cll`/`max_fall`) — the v3 flat `sig_peak`/`sig_avg` fields (relative to `PL_COLOR_SDR_WHITE`) no longer exist, and the v6+ context is a `pl_log` (the old `pl_context_create(api_ver, &params)` is gone). Always check the installed version before writing colour code. See `04-decisions.md` for the implications.
+`render/src/engine_placebo_shim.c` now targets the v5+ colour API. HDR brightness lives in `pl_color_space.hdr` (`struct pl_hdr_metadata`) as **absolute cd/m²** (`min_luma`/`max_luma`/`max_cll`/`max_fall`) — the v3 flat `sig_peak`/`sig_avg` fields (relative to `PL_COLOR_SDR_WHITE`) no longer exist, and the v6+ context is a `pl_log` (the old `pl_context_create(api_ver, &params)` is gone). Always check the installed version before writing colour code. See `04-decisions.md` for the implications.
 
 ## Other persisted bits
 

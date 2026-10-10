@@ -4,7 +4,8 @@
 > Written for an agent to execute from top to bottom without needing extra research.
 > Every decision references mpv source so the agent knows *why*, not just *what*.
 >
-> **Baseline:** `cargo check --workspace --no-default-features` must be zero errors before starting.
+> **Baseline:** `cargo check --workspace --features linux-vaapi-vulkan,libplacebo`
+> must be zero errors before starting (the canonical baseline, `AGENTS.md`).
 > Run it first. If it fails, the environment drifted — diagnose before writing code.
 >
 > **mpv reference location:** `../mpv/` (checked in alongside this repo).
@@ -405,8 +406,8 @@ function that already holds `&mut EngineCtx` derived from the same raw pointer
 creates a second `&mut` to the same object — an aliasing hazard (Stacked
 Borrows / Miri), not merely a style nit.
 
-**Move the bodies of `engine_play` (ffi/src/lib.rs:556–600), `engine_pause`
-(:604–620), and `engine_seek` (:628–662) into `impl EngineCtx` methods, verbatim,
+**Move the bodies of `engine_play`, `engine_pause`, and `engine_seek` (locate via
+`grep -n 'pub unsafe extern "C" fn engine_' `ffi/src/lib.rs`) into `impl EngineCtx` methods, verbatim,
 replacing `ctx.` with `self.` and the `.expect(...)`/`as_mut()` prologues with
 nothing (callers have already validated the ctx):**
 
@@ -782,7 +783,7 @@ engine_set_property_unknown_returns_not_found:
     set_property("nonexistent", 1.0) == -6. ✓
 ```
 
-### C integration test — `prop_set_test.c` (mirroring `props_test.c`)
+### C integration test — new `prop_set_test.c` (ephemeral /tmp harness, not committed; regenerate `smoke.mp4` per `archive/07-session-summary-2026-08.md` fixture recipe)
 
 ```c
 engine_ctx *ctx = engine_create(ENGINE_BACKEND_VULKAN, NULL);
@@ -821,6 +822,7 @@ engine_destroy(ctx);
 cargo check --workspace --no-default-features           # must be zero errors
 cargo check --workspace --all-targets --no-default-features
 cargo test  --workspace --no-default-features           # all tests pass
+cargo check --workspace --features linux-vaapi-vulkan,libplacebo  # canonical baseline
 cargo xtask check-header                                 # green
 ```
 
