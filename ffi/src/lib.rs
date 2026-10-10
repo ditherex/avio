@@ -28,7 +28,10 @@ use crossbeam_channel::Sender;
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 
-use engine_core::{EngineError, EventBus, PlaybackParams, PlaybackState, PropertyKind, PropertyRegistry};
+use engine_core::{
+    EngineError, EventBus, MediaInfo, PlaybackParams, PlaybackState, PropertyFormat,
+    PropertyKind, PropertyRegistry, PropertyValue,
+};
 
 mod playback;
 
@@ -41,7 +44,7 @@ use playback::PlaybackSession;
 ///
 /// Format: `(major << 16) | minor`
 #[no_mangle]
-pub static ENGINE_API_VERSION: u32 = (0 << 16) | 5; // 0.5
+pub static ENGINE_API_VERSION: u32 = (0 << 16) | 6; // 0.6
 
 // ── Backend selector ────────────────────────────────────────────────────────
 
@@ -101,6 +104,11 @@ pub struct EngineCtx {
     /// Shared with the render thread's `Shared` so both sides see the same
     /// values.
     params: Arc<Mutex<PlaybackParams>>,
+    /// Metadata about the loaded file backing the string properties
+    /// (`filename`/`path`/`media-title`/`format`/`video-codec`/`audio-codec`).
+    /// `Some` exactly when a file is loaded (set by `engine_load_file`
+    /// alongside the session).
+    media: Option<MediaInfo>,
     /// Phase 1: optional libplacebo render pipeline (Vulkan backend). The
     /// handle is moved into the render thread at `engine_play` so the pipeline
     /// is dropped on that thread.
@@ -123,6 +131,7 @@ impl EngineCtx {
             session: None,
             properties: Arc::new(Mutex::new(PropertyRegistry::new())),
             params: Arc::new(Mutex::new(PlaybackParams::default())),
+            media: None,
             #[cfg(feature = "libplacebo")]
             render: Mutex::new(None),
             #[cfg(feature = "libplacebo")]
@@ -163,9 +172,14 @@ impl EngineCtx {
     }
 
     /// Read a property by name as `f64` (no FFI, no C strings). `None` when
-    /// unavailable (unknown name, or no session for position/duration).
+    /// unavailable (unknown name, no session for position/duration, or a
+    /// string-typed property — those are not double-readable and return
+    /// `None` here; read them via [`EngineCtx::property_typed`]).
     fn property(&self, name: &str) -> Option<f64> {
         let kind = PropertyKind::from_name(name)?;
+        if kind.format() == PropertyFormat::String {
+            return None;
+        }
         if matches!(kind, PropertyKind::Position | PropertyKind::Duration)
             && self.session.is_none()
         {
@@ -179,6 +193,93 @@ impl EngineCtx {
             duration_us,
             &self.params.lock(),
         ))
+    }
+
+    /// Typed read of a property by name (no FFI, no C strings). `None` when
+    /// unavailable (unknown name, no session for position/duration, or no
+    /// loaded [`MediaInfo`] / absent backing value for string properties).
+    fn property_typed(&self, name: &str) -> Option<PropertyValue> {
+        let kind = PropertyKind::from_name(name)?;
+        if matches!(kind, PropertyKind::Position | PropertyKind::Duration)
+            && self.session.is_none()
+        {
+            return None;
+        }
+        let duration_us = self.session.as_ref().and_then(|s| s.duration_us);
+        engine_core::value_for_typed(
+            kind,
+            &self.clock,
+            &self.state.lock(),
+            duration_us,
+            &self.params.lock(),
+            self.media.as_ref(),
+        )
+    }
+
+    /// String value of any property (mpv `M_PROPERTY_GET_STRING` semantics:
+    /// DOUBLE → decimal, FLAG → `"yes"`/`"no"`, STRING → passthrough).
+    /// `None` exactly when [`EngineCtx::property_typed`] is `None`.
+    fn property_string(&self, name: &str) -> Option<String> {
+        match self.property_typed(name)? {
+            PropertyValue::Double(v) => Some(stringify_double(v)),
+            PropertyValue::Flag(b) => Some(if b { "yes" } else { "no" }.to_owned()),
+            PropertyValue::String(s) => Some(s),
+        }
+    }
+
+    /// Parse and set a property from a string (mpv `mpv_set_property_string`
+    /// analog, `player/client.c:1345`). DOUBLE parses `f64`, FLAG accepts
+    /// `yes/no/true/false/1/0` (mpv `mp_parse_yes_no`), STRING passes
+    /// through — every 0.6 string property is read-only, so that arm reports
+    /// `NotFound` like the double setter does for read-only properties.
+    /// Parse failure → `InvalidState` (`-5`). Flushes observers on success.
+    fn set_property_str(&mut self, name: &str, value: &str) -> c_int {
+        // `"pause"` is an alias, not a `PropertyKind`: flag-shaped, like mpv.
+        if name == "pause" {
+            return match parse_flag(value) {
+                Some(flag) => self.set_property(name, if flag { 1.0 } else { 0.0 }),
+                None => {
+                    let e = EngineError::InvalidState(format!(
+                        "pause: '{value}' is not a flag (yes/no/true/false/1/0)"
+                    ));
+                    self.set_error(&e);
+                    e.c_code()
+                }
+            };
+        }
+        let Some(kind) = PropertyKind::from_name(name) else {
+            let e = EngineError::NotFound(format!("unknown property '{name}'"));
+            self.set_error(&e);
+            return e.c_code();
+        };
+        match kind.format() {
+            PropertyFormat::Double => match value.trim().parse::<f64>() {
+                Ok(v) => self.set_property(name, v),
+                Err(_) => {
+                    let e = EngineError::InvalidState(format!(
+                        "'{value}' is not a valid number for '{name}'"
+                    ));
+                    self.set_error(&e);
+                    e.c_code()
+                }
+            },
+            PropertyFormat::Flag => match parse_flag(value) {
+                Some(flag) => self.set_property(name, if flag { 1.0 } else { 0.0 }),
+                None => {
+                    let e = EngineError::InvalidState(format!(
+                        "'{value}' is not a flag (yes/no/true/false/1/0) for '{name}'"
+                    ));
+                    self.set_error(&e);
+                    e.c_code()
+                }
+            },
+            PropertyFormat::String => {
+                let e =
+                    EngineError::NotFound(format!("property '{name}' is read-only"));
+                self.set_error(&e);
+                e.c_code()
+            }
+        }
     }
 
     /// Body of `engine_play`. Never re-enters the extern surface.
@@ -448,6 +549,50 @@ impl EngineCtx {
     }
 }
 
+// ── ABI 0.6 string helpers ───────────────────────────────────────────────────
+
+/// Decimal stringify for double-typed properties (mpv `M_PROPERTY_GET_STRING`
+/// analog). Integral values render without a fraction (`75`, not `75.000`);
+/// the rest use Rust's shortest round-trip (`5.5`). Exact mpv `%.3f`
+/// time-pos parity is deferred to the hardware-gated steps (plan 12 §2.8).
+fn stringify_double(v: f64) -> String {
+    if v.is_finite() && v.fract() == 0.0 && v.abs() < 9e15 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v}")
+    }
+}
+
+/// Parse a flag string (mpv `mp_parse_yes_no`, `options/m_option.c`):
+/// `yes/no/true/false/1/0`, ASCII case-insensitive, surrounding whitespace
+/// ignored. `None` on any other input.
+fn parse_flag(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "yes" | "true" | "1" => Some(true),
+        "no" | "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// Allocate a NUL-terminated copy of `s` with `libc::malloc` (mpv
+/// `mpv_get_property_string` contract: the caller frees it with
+/// `engine_free`). Returns null on OOM. Never Rust-allocates across the ABI
+/// (`CString::into_raw` would pair the wrong allocator with `free`).
+fn malloc_cstring(s: &str) -> *mut c_char {
+    let bytes = s.as_bytes();
+    // SAFETY: `bytes.len() + 1` bytes are malloc'd and fully initialised
+    // (payload + NUL) before the pointer escapes.
+    unsafe {
+        let ptr = libc::malloc(bytes.len() + 1) as *mut u8;
+        if ptr.is_null() {
+            return std::ptr::null_mut();
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        *ptr.add(bytes.len()) = 0;
+        ptr as *mut c_char
+    }
+}
+
 // ── Opaque frame handle ──────────────────────────────────────────────────────
 
 /// Opaque handle to a presentable GPU texture returned by `engine_acquire_frame`.
@@ -513,6 +658,46 @@ pub const ENGINE_PROPERTY_STATE: i32 = 3;
 pub const ENGINE_PROPERTY_VOLUME: i32 = 4; // mpv `volume`
 pub const ENGINE_PROPERTY_SPEED: i32 = 5; // mpv `speed` / `playback-speed`
 pub const ENGINE_PROPERTY_MUTE: i32 = 6; // mpv `mute`
+// --- new in ABI 0.6 (string properties; `PropertyKind::Filename..AudioCodec`) ---
+pub const ENGINE_PROPERTY_FILENAME: i32 = 7; // mpv `filename`
+pub const ENGINE_PROPERTY_PATH: i32 = 8; // mpv `path`
+pub const ENGINE_PROPERTY_MEDIA_TITLE: i32 = 9; // mpv `media-title`
+pub const ENGINE_PROPERTY_FORMAT: i32 = 10; // container format name
+pub const ENGINE_PROPERTY_VIDEO_CODEC: i32 = 11; // mpv `video-codec`
+pub const ENGINE_PROPERTY_AUDIO_CODEC: i32 = 12; // mpv `audio-codec`
+
+/// Declared value type of a property (mpv `mpv_format` analog, scoped to
+/// ABI 0.6).
+///
+/// `INT64`/`NODE` are reserved for the 0.7/0.8 playlist/track-list work and
+/// have no producers yet; `OSD_STRING` is reserved for display-prettified
+/// strings (parity verified on a real file later).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineFormat {
+    String = 1,
+    OsdString = 2,
+    Flag = 3,
+    Int64 = 4,
+    Double = 5,
+    Node = 6,
+}
+
+/// Stable C ABI name for the format selector.
+///
+/// cbindgen emits this as `typedef EngineFormat engine_format_t;` while the
+/// variant names render as `ENGINE_FORMAT_STRING`, etc.
+#[allow(non_camel_case_types)]
+pub type engine_format_t = EngineFormat;
+
+/// Map a core [`PropertyFormat`] to its C ABI discriminant.
+fn format_to_c(format: PropertyFormat) -> engine_format_t {
+    match format {
+        PropertyFormat::Double => EngineFormat::Double,
+        PropertyFormat::Flag => EngineFormat::Flag,
+        PropertyFormat::String => EngineFormat::String,
+    }
+}
 
 /// Playback state discriminants, exposed to C as `ENGINE_STATE_*` `#define`s.
 /// Returned by `engine_state`; order matches `PlaybackState::to_c_code`.
@@ -805,6 +990,42 @@ pub unsafe extern "C" fn engine_load_file(ctx: *mut EngineCtx, path: *const c_ch
         .iter()
         .find(|s| s.is_video)
         .and_then(|s| s.duration_us);
+    let video_codec = streams
+        .iter()
+        .find(|s| s.is_video)
+        .and_then(|s| s.codec_name.clone());
+    // The demuxer only distinguishes video from non-video; the first
+    // non-video stream is the audio codec for normal fixtures.
+    let audio_codec = streams
+        .iter()
+        .find(|s| !s.is_video)
+        .and_then(|s| s.codec_name.clone());
+
+    // Container format name + metadata tags for the 0.6 string properties.
+    // `VideoDecoder` owns the decode demuxer and exposes only its streams, so
+    // a second short-lived metadata-only `Demuxer` open reads
+    // `iformat->name` + `metadata` without touching the decode path (kept out
+    // of `decode/src/decoder.rs`, which is owned by another workstream). A
+    // metadata-open failure degrades to `None`/empty — filename/path/codecs
+    // above still work.
+    let (format_name, tags) = match engine_decode::demux::Demuxer::open(
+        &path,
+        engine_decode::HwAccelKind::Software,
+        Arc::new(AtomicBool::new(false)),
+    ) {
+        Ok(meta) => (
+            meta.format_name().map(str::to_owned),
+            meta.tags().to_vec(),
+        ),
+        Err(_) => (None, Vec::new()),
+    };
+    ctx.media = Some(MediaInfo {
+        path: path.clone(),
+        format_name,
+        tags,
+        video_codec,
+        audio_codec,
+    });
 
     ctx.session = Some(PlaybackSession::new(
         Box::new(playback::DecoderSource(decoder)),
@@ -944,6 +1165,10 @@ pub unsafe extern "C" fn engine_state(ctx: *const EngineCtx) -> c_int {
 /// Supported names: `"position"` / `"time-pos"`, `"duration"`, `"state"`,
 /// `"volume"`, `"speed"` / `"playback-speed"`, `"mute"`.
 ///
+/// String-typed properties (`"filename"`, `"path"`, `"media-title"`,
+/// `"format"`, `"video-codec"`, `"audio-codec"`) are NOT double-readable:
+/// they report -1.0 here — read them with `engine_get_property_string`.
+///
 /// Returns the value on success, or -1.0 when the property is unavailable
 /// (null ctx, null/unparseable name, no file loaded for position/duration,
 /// unknown name).
@@ -979,7 +1204,10 @@ pub unsafe extern "C" fn engine_get_property(
 /// `id` is an opaque caller-chosen value that is echoed back on every
 /// `ENGINE_EVENT_PROPERTY_CHANGED` event (mpv `reply_userdata`). `property_name`
 /// is one of: `"position"` / `"time-pos"`, `"duration"`, `"state"`,
-/// `"volume"`, `"speed"` / `"playback-speed"`, `"mute"`. The observer receives an
+/// `"volume"`, `"speed"` / `"playback-speed"`, `"mute"`, `"filename"`,
+/// `"path"`, `"media-title"`, `"format"`, `"video-codec"`, `"audio-codec"`.
+/// String-typed properties observe as a constant 0.0 placeholder (events stay
+/// `f64`); read their text with `engine_get_property_string`. The observer receives an
 /// initial event with the current value, then an event on every subsequent
 /// change. Events are delivered over the same bounded bus as `engine_wait_event`.
 ///
@@ -1120,6 +1348,157 @@ pub unsafe extern "C" fn engine_command(ctx: *mut EngineCtx, command: *const c_c
     };
 
     ctx.command(&cmd_str)
+}
+
+// ── Typed property values (ABI 0.6) ──────────────────────────────────────────
+
+/// Declared value type of a property (mpv's `mpv_get_property` format
+/// negotiation / `M_PROPERTY_GET_TYPE` analog).
+///
+/// Returns an `ENGINE_FORMAT_*` discriminant (non-negative), or a negative
+/// error code: `-1` when `name` is null, non-UTF-8, or unknown; `-100` on
+/// null ctx. Never panics across FFI.
+///
+/// The return type is `int`, not `engine_format_t`, so the `-1`/`-100`
+/// sentinels stay sound (constructing an out-of-range C enum on the Rust
+/// side would be UB — the same reason `engine_state` returns `int`).
+/// C consumers compare non-negative results against `ENGINE_FORMAT_*`.
+#[no_mangle]
+pub unsafe extern "C" fn engine_get_property_format(
+    ctx: *const EngineCtx,
+    property_name: *const c_char,
+) -> c_int {
+    if ctx.is_null() {
+        return -100;
+    }
+    if property_name.is_null() {
+        return -1;
+    }
+    let name = match unsafe { CStr::from_ptr(property_name) }.to_str() {
+        Ok(n) => n,
+        Err(_) => return -1,
+    };
+    match PropertyKind::from_name(name) {
+        Some(kind) => format_to_c(kind.format()) as c_int,
+        None => -1,
+    }
+}
+
+/// String value of any property (mpv `mpv_get_property_string`,
+/// `player/client.c:1493` analog).
+///
+/// DOUBLE → decimal, FLAG → `"yes"`/`"no"`, STRING → passthrough. On success
+/// writes a `libc::malloc`'d NUL-terminated string to `*out`; the caller must
+/// free it with `engine_free()`.
+///
+/// Returns 0 on success, or a negative error code:
+///   -5  ENGINE_ERR_INVALID_STATE  (null/unparseable name, null out, or no
+///                                  file loaded for file-backed properties)
+///   -6  ENGINE_ERR_NOT_FOUND      (unknown property name)
+/// -100  null ctx, or OOM
+#[no_mangle]
+pub unsafe extern "C" fn engine_get_property_string(
+    ctx: *const EngineCtx,
+    property_name: *const c_char,
+    out: *mut *mut c_char,
+) -> c_int {
+    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+        return -100;
+    };
+    if property_name.is_null() || out.is_null() {
+        let e = EngineError::InvalidState("null property name or out pointer".into());
+        ctx.set_error(&e);
+        return e.c_code();
+    }
+    let name = match unsafe { CStr::from_ptr(property_name) }.to_str() {
+        Ok(n) => n,
+        Err(_) => {
+            let e = EngineError::InvalidState("property name not UTF-8".into());
+            ctx.set_error(&e);
+            return e.c_code();
+        }
+    };
+    let Some(value) = ctx.property_string(name) else {
+        let e = if PropertyKind::from_name(name).is_none() {
+            EngineError::NotFound(format!("unknown property '{name}'"))
+        } else {
+            EngineError::InvalidState(format!("property '{name}' unavailable (no file loaded)"))
+        };
+        ctx.set_error(&e);
+        return e.c_code();
+    };
+    let ptr = malloc_cstring(&value);
+    if ptr.is_null() {
+        let e = EngineError::Other(anyhow::anyhow!("out of memory duplicating property string"));
+        ctx.set_error(&e);
+        return e.c_code();
+    }
+    // SAFETY: `out` was null-checked above; storing the malloc'd pointer.
+    unsafe {
+        *out = ptr;
+    }
+    0
+}
+
+/// Parse `value` per the property's format and set it (mpv
+/// `mpv_set_property_string`, `client.c:1345` analog).
+///
+/// DOUBLE props parse `f64` (ranges enforced as in `engine_set_property`);
+/// FLAG props accept `yes/no/true/false/1/0`; STRING props pass through
+/// (all 0.6 string properties are read-only → `-6`). `"pause"` accepts flag
+/// strings as an alias for play/pause.
+///
+/// Returns 0 on success, or a negative error code:
+///   -5  ENGINE_ERR_INVALID_STATE  (unparseable value, or null name/value)
+///   -6  ENGINE_ERR_NOT_FOUND      (unknown or read-only property)
+/// -100  null ctx (or out-of-range numeric, via `engine_set_property`)
+#[no_mangle]
+pub unsafe extern "C" fn engine_set_property_string(
+    ctx: *mut EngineCtx,
+    property_name: *const c_char,
+    value: *const c_char,
+) -> c_int {
+    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+        return -100;
+    };
+    if property_name.is_null() || value.is_null() {
+        let e = EngineError::InvalidState("null property name or value".into());
+        ctx.set_error(&e);
+        return e.c_code();
+    }
+    let name = match unsafe { CStr::from_ptr(property_name) }.to_str() {
+        Ok(n) => n.to_owned(),
+        Err(_) => {
+            let e = EngineError::InvalidState("property name not UTF-8".into());
+            ctx.set_error(&e);
+            return e.c_code();
+        }
+    };
+    let val = match unsafe { CStr::from_ptr(value) }.to_str() {
+        Ok(v) => v.to_owned(),
+        Err(_) => {
+            let e = EngineError::InvalidState("property value not UTF-8".into());
+            ctx.set_error(&e);
+            return e.c_code();
+        }
+    };
+    ctx.set_property_str(&name, &val)
+}
+
+/// Free memory returned by the ABI — the strings from
+/// `engine_get_property_string` (mpv `mpv_free`, `client.c:2128` analog).
+/// A null pointer is a no-op. Must pair exactly once with each returned
+/// string; anything else is a caller bug (double-free / foreign pointer).
+#[no_mangle]
+pub unsafe extern "C" fn engine_free(ptr: *mut c_void) {
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: `ptr` came from `malloc_cstring` (`libc::malloc`) and, by
+    // contract, is freed exactly once here.
+    unsafe {
+        libc::free(ptr);
+    }
 }
 
 // ── Frame acquisition ────────────────────────────────────────────────────────
@@ -1623,5 +2002,228 @@ mod tests {
             assert_eq!(engine_command(ctx_ptr, cmd.as_ptr()), 0);
             assert_eq!(engine_get_property(ctx_ptr, CString::new("mute").unwrap().as_ptr()), 1.0);
         }
+    }
+
+    // ── ABI 0.6 tests ────────────────────────────────────────────────────
+
+    /// Context with [`MediaInfo`] filled by hand (no fixture needed, so these
+    /// run in the stub `--no-default-features` build too). Mirrors what
+    /// `engine_load_file` stores: path + mov-demuxer format list + title tag.
+    fn media_ctx() -> EngineCtx {
+        let mut ctx = EngineCtx::new(EngineBackend::Vulkan);
+        ctx.media = Some(MediaInfo {
+            path: "/tmp/smoke.mp4".into(),
+            format_name: Some("mov,mp4,m4a,3gp,3g2,mj2".into()),
+            tags: vec![("title".into(), "Smoke Title".into())],
+            video_codec: Some("h264".into()),
+            audio_codec: Some("aac".into()),
+        });
+        ctx
+    }
+
+    /// Read a string property through the real extern surface (malloc'd out).
+    fn get_string(ctx: *const EngineCtx, name: &str) -> (c_int, Option<String>) {
+        let cname = CString::new(name).unwrap();
+        let mut out: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe { engine_get_property_string(ctx, cname.as_ptr(), &mut out) };
+        if rc != 0 || out.is_null() {
+            return (rc, None);
+        }
+        let s = unsafe { CStr::from_ptr(out) }.to_string_lossy().into_owned();
+        unsafe { engine_free(out as *mut c_void) };
+        (rc, Some(s))
+    }
+
+    #[test]
+    fn format_table_exposes_declared_types() {
+        let ctx = media_ctx();
+        let ptr: *const EngineCtx = &ctx;
+        let fmt = |name: &str| {
+            let cname = CString::new(name).unwrap();
+            unsafe { engine_get_property_format(ptr, cname.as_ptr()) }
+        };
+        assert_eq!(fmt("volume"), EngineFormat::Double as i32);
+        assert_eq!(fmt("speed"), EngineFormat::Double as i32);
+        assert_eq!(fmt("position"), EngineFormat::Double as i32);
+        assert_eq!(fmt("duration"), EngineFormat::Double as i32);
+        assert_eq!(fmt("state"), EngineFormat::Double as i32);
+        assert_eq!(fmt("mute"), EngineFormat::Flag as i32);
+        for name in [
+            "filename",
+            "path",
+            "media-title",
+            "format",
+            "video-codec",
+            "audio-codec",
+        ] {
+            assert_eq!(fmt(name), EngineFormat::String as i32, "{name} must be STRING");
+        }
+        // Unknown / null / non-UTF8 names → -1 sentinel.
+        assert_eq!(fmt("nonexistent"), -1);
+        assert_eq!(unsafe { engine_get_property_format(ptr, std::ptr::null()) }, -1);
+        // Null ctx → -100, never a panic.
+        assert_eq!(
+            unsafe {
+                engine_get_property_format(
+                    std::ptr::null(),
+                    CString::new("mute").unwrap().as_ptr(),
+                )
+            },
+            -100
+        );
+        // Discriminants match the plan's C table.
+        assert_eq!(EngineFormat::String as i32, 1);
+        assert_eq!(EngineFormat::Flag as i32, 3);
+        assert_eq!(EngineFormat::Double as i32, 5);
+    }
+
+    #[test]
+    fn string_getter_stringifies_every_format() {
+        let mut ctx = media_ctx();
+        ctx.params.lock().volume = 75.0;
+        let ptr: *const EngineCtx = &ctx;
+        assert_eq!(get_string(ptr, "volume"), (0, Some("75".into())));
+        assert_eq!(get_string(ptr, "mute"), (0, Some("no".into())));
+        assert_eq!(get_string(ptr, "filename"), (0, Some("smoke.mp4".into())));
+        assert_eq!(
+            get_string(ptr, "path"),
+            (0, Some("/tmp/smoke.mp4".into()))
+        );
+        assert_eq!(
+            get_string(ptr, "media-title"),
+            (0, Some("Smoke Title".into()))
+        );
+        assert_eq!(
+            get_string(ptr, "format"),
+            (0, Some("mov,mp4,m4a,3gp,3g2,mj2".into()))
+        );
+        assert_eq!(get_string(ptr, "video-codec"), (0, Some("h264".into())));
+        assert_eq!(get_string(ptr, "audio-codec"), (0, Some("aac".into())));
+        // Unknown name → -6; no-media string prop → -5.
+        assert_eq!(get_string(ptr, "nonexistent").0, -6);
+        let bare = bare_ctx();
+        let bare_ptr: *const EngineCtx = &bare;
+        assert_eq!(get_string(bare_ptr, "filename").0, -5);
+        // …but session-independent doubles still stringify without a file.
+        assert_eq!(get_string(bare_ptr, "volume"), (0, Some("100".into())));
+        // Null surface: null ctx → -100; null name/out → -5.
+        let cname = CString::new("mute").unwrap();
+        let mut out: *mut c_char = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                engine_get_property_string(std::ptr::null(), cname.as_ptr(), &mut out),
+                -100
+            );
+            assert_eq!(
+                engine_get_property_string(ptr, std::ptr::null(), &mut out),
+                -5
+            );
+            assert_eq!(
+                engine_get_property_string(ptr, cname.as_ptr(), std::ptr::null_mut()),
+                -5
+            );
+        }
+    }
+
+    #[test]
+    fn string_setter_parses_per_format() {
+        let mut ctx = bare_ctx();
+        let ptr: *mut EngineCtx = &mut ctx;
+        let set = |ptr: *mut EngineCtx, name: &str, val: &str| {
+            let n = CString::new(name).unwrap();
+            let v = CString::new(val).unwrap();
+            unsafe { engine_set_property_string(ptr, n.as_ptr(), v.as_ptr()) }
+        };
+        // FLAG spellings (case-insensitive).
+        assert_eq!(set(ptr, "mute", "yes"), 0);
+        assert_eq!(ctx.params.lock().mute, true);
+        assert_eq!(get_string(ptr, "mute").1.as_deref(), Some("yes"));
+        assert_eq!(set(ptr, "mute", "NO"), 0);
+        assert_eq!(ctx.params.lock().mute, false);
+        for (word, want) in [("true", true), ("False", false), ("1", true), ("0", false)] {
+            assert_eq!(set(ptr, "mute", word), 0);
+            assert_eq!(ctx.params.lock().mute, want, "word {word}");
+        }
+        // DOUBLE parse + range enforcement.
+        assert_eq!(set(ptr, "speed", "2"), 0);
+        assert_eq!(ctx.params.lock().speed, 2.0);
+        assert_eq!(set(ptr, "volume", "75.5"), 0);
+        assert_eq!(ctx.params.lock().volume, 75.5);
+        // Bad flag / bad number → -5.
+        assert_eq!(set(ptr, "mute", "maybe"), -5);
+        assert_eq!(set(ptr, "speed", "fast"), -5);
+        assert_eq!(set(ptr, "volume", ""), -5);
+        // Read-only STRING props and unknown names → -6.
+        assert_eq!(set(ptr, "filename", "x.mp4"), -6);
+        assert_eq!(set(ptr, "media-title", "x"), -6);
+        assert_eq!(set(ptr, "nonexistent", "1"), -6);
+        // Null surface.
+        let n = CString::new("mute").unwrap();
+        let v = CString::new("yes").unwrap();
+        unsafe {
+            assert_eq!(
+                engine_set_property_string(std::ptr::null_mut(), n.as_ptr(), v.as_ptr()),
+                -100
+            );
+            assert_eq!(
+                engine_set_property_string(ptr, std::ptr::null(), v.as_ptr()),
+                -5
+            );
+            assert_eq!(
+                engine_set_property_string(ptr, n.as_ptr(), std::ptr::null()),
+                -5
+            );
+        }
+    }
+
+    #[test]
+    fn media_title_falls_back_to_filename() {
+        let mut ctx = media_ctx();
+        // Drop the title tag: media-title must equal the filename.
+        ctx.media.as_mut().unwrap().tags.clear();
+        let ptr: *const EngineCtx = &ctx;
+        assert_eq!(get_string(ptr, "media-title"), (0, Some("smoke.mp4".into())));
+    }
+
+    #[test]
+    fn double_reader_rejects_string_kinds() {
+        let ctx = media_ctx();
+        // Internal reader: string kinds are not double-readable…
+        for name in [
+            "filename",
+            "path",
+            "media-title",
+            "format",
+            "video-codec",
+            "audio-codec",
+        ] {
+            assert_eq!(ctx.property(name), None, "{name}");
+        }
+        // …so the double extern reports -1.0 for them…
+        let ptr: *const EngineCtx = &ctx;
+        for name in ["filename", "media-title", "format"] {
+            let cname = CString::new(name).unwrap();
+            assert_eq!(unsafe { engine_get_property(ptr, cname.as_ptr()) }, -1.0);
+        }
+        // …while flag/double kinds stay double-readable.
+        assert_eq!(ctx.property("mute"), Some(0.0));
+        assert_eq!(ctx.property("volume"), Some(100.0));
+    }
+
+    #[test]
+    fn free_handles_returned_and_null_pointers() {
+        // engine_free on a real getter string (no double-free: exactly once).
+        let ctx = media_ctx();
+        let ptr: *const EngineCtx = &ctx;
+        let cname = CString::new("path").unwrap();
+        let mut out: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { engine_get_property_string(ptr, cname.as_ptr(), &mut out) },
+            0
+        );
+        assert!(!out.is_null());
+        unsafe { engine_free(out as *mut c_void) };
+        // Null is a no-op, never a crash.
+        unsafe { engine_free(std::ptr::null_mut()) };
     }
 }

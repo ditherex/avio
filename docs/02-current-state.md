@@ -30,6 +30,7 @@ and `cargo test --workspace --no-default-features`.
 | acquire / release frame (bounded evict-oldest output queue + recycle) | DONE | `ffi/src/playback.rs` |
 | Property poll + observe (`engine_position/duration/state`, `engine_observe_property`) | DONE | `ffi/src/lib.rs`, `core/src/property.rs` |
 | Property write + unified getter + commands (`engine_set_property`, `engine_get_property`, `engine_command`; volume/speed/mute) | DONE (ABI 0.5, headless-verified) | `core/src/params.rs`, `ffi/src/lib.rs` (`do_play`/`do_pause`/`do_seek` internals, no extern re-entry) |
+| Typed property values + string properties (`engine_get_property_string` / `format` / `set_property_string` / `free`; `filename`/`path`/`media-title`/`format`/`video-codec`/`audio-codec`) | DONE (ABI 0.6, headless-verified) | `core/src/property.rs` (`PropertyValue`/`PropertyFormat`/`MediaInfo`), `ffi/src/lib.rs` (`engine_format_t`, `libc::malloc` strings, `MediaInfo` filled by `engine_load_file`) |
 | Event bus with overflow surfacing (`ENGINE_EVENT_QUEUE_OVERFLOW`) | DONE | `core/src/event.rs` |
 | Audio decode (`AudioDecoder`) | DONE | `decode/src/audio.rs` |
 | `AudioBackend` trait + `NullBackend` + negotiation types | DONE | `audio/` |
@@ -49,6 +50,7 @@ and `cargo test --workspace --no-default-features`.
 | Platform audio backends (PipeWire/WASAPI/AUHAL) | Not coded (Phase 5, hardware-gated) |
 | Subtitle rendering | DESIGNED (`10-subtitle-design.md`, libass via FFI); not implemented (Phase 5) |
 | Write-side property API, command dispatch | DONE (ABI 0.5) |
+| Typed property values, string properties | DONE (ABI 0.6) |
 | macOS/Metal + Windows/D3D | Skeletons (Phases 3–4) |
 | Tier-1 fallback (HW→readback→upload arm per interop row) | DESIGNED (`docs/14-tier1-fallback-design.md`); no code yet |
 | Tier-2 path (SW decode→upload) | PARTIAL (`HwFrame::Software` + `render_software` exist, never executed) |
@@ -107,3 +109,8 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
 7. Interim audible `CpalBackend` (cpal 0.18 + rubato 5, `agent/audio-cpal`):
    `cpal-output` feature default-off, 21+1 tests green headless; ALSA env
    folded into `setup-cargo-config.sh`; native backends still Phase 5.
+8. ABI 0.6: typed property values + string properties (`engine_format_t`,
+   `engine_get_property_string` / `format` / `set_property_string` /
+   `engine_free`; `filename`/`path`/`media-title`/`format`/`video-codec`/
+   `audio-codec`; `MediaInfo` filled by `engine_load_file`; `ENGINE_API_VERSION`
+   0.5→0.6; `prop_str_test` (ephemeral `/tmp` harness) PASS).

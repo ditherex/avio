@@ -414,6 +414,7 @@ dependencies = [
  "engine-interop",
  "engine-present",
  "engine-render",
+ "libc",
  "once_cell",
  "parking_lot",
  "thiserror 2.0.19",
