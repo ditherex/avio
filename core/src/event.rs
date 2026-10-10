@@ -3,10 +3,34 @@
 //! The design mirrors `mpv_wait_event` but uses a typed Rust enum internally.
 //! The C ABI (`ffi/`) converts [`EngineEvent`] into the stable C struct before
 //! crossing the boundary.
+//!
+//! S7 wakeup + enable-mask model (mpv `client.h:1671-1902`, verified
+//! 2026-10-10):
+//!
+//! * The enable mask (`request_event`) filters at **push** time (mpv
+//!   `send_event`, `client.c:730-750`): a disabled event is dropped silently —
+//!   no queue entry, no callback, no pipe byte. Events queued while enabled
+//!   stay deliverable after a later disable (they are already in the queue).
+//! * A wake (`wakeup`) is **not** an event: it posts a coalesced token on a
+//!   side channel that unblocks a single `wait` with `None` (never a fake
+//!   event). A pending wake never suppresses a queued event — after any
+//!   wakeup the event queue is re-checked first (mpv `wait_event`
+//!   `queued_wakeup` handling, `client.c:913-954`).
+//! * The wakeup callback fires on every queued push and every wake, from a
+//!   non-reentrant notifier (mpv `:1773` restrictions apply verbatim — see the
+//!   FFI docs; no ABI calls from the callback).
+//! * The wakeup pipe is a Unix `pipe` (non-blocking + cloexec), created lazily
+//!   like mpv (`osdep/io.c:141`, `client.c:1934-1942`); one byte per notify,
+//!   errors ignored so a full pipe coalesces instead of blocking.
 
-use crossbeam_channel::{bounded, Receiver, Sender, TryRecvError};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use crossbeam_channel::{Select, bounded, Receiver, Sender, TryRecvError};
+use parking_lot::Mutex;
+use std::os::fd::RawFd;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::node::event_node_id;
 
 /// Every observable engine event.
 ///
@@ -93,6 +117,31 @@ pub fn event_name(event_type: u32) -> Option<&'static str> {
     }
 }
 
+/// Failure modes for [`EventBus::set_enabled`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaskError {
+    /// No event has this code (checked against [`event_name`]).
+    UnknownEvent,
+}
+
+impl std::fmt::Display for MaskError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownEvent => write!(f, "unknown event code"),
+        }
+    }
+}
+
+impl std::error::Error for MaskError {}
+
+/// Lazily-created wakeup pipe fds (Unix only; both `None` until the first
+/// `wake_pipe` call, `None` forever on non-Unix).
+#[derive(Default)]
+struct PipeState {
+    read: Option<RawFd>,
+    write: Option<RawFd>,
+}
+
 /// Thread-safe event bus backed by a bounded MPSC channel.
 pub struct EventBus {
     tx: Sender<EngineEvent>,
@@ -100,16 +149,41 @@ pub struct EventBus {
     /// Set when a push was dropped because the queue was full. Cleared when the
     /// consumer surfaces the overflow (mpv's `choked` flag, `client.c`).
     overflowed: AtomicBool,
+    /// Per-event enable mask, bit `1 << code` (mpv `event_mask`). Default
+    /// all-ON for every code [`event_name`] knows (S8's new events are born
+    /// gated the same way).
+    mask: AtomicU64,
+    /// Wake side channel (mpv `queued_wakeup`): bounded(1), coalesced.
+    wake_tx: Sender<()>,
+    wake_rx: Receiver<()>,
+    /// Wakeup callback, fired on every queued push and every wake. Typeless
+    /// (`Arc<dyn Fn>`) so this crate stays C-free; the FFI layer installs a
+    /// closure around the C function pointer.
+    callback: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Wakeup pipe endpoints (Unix; see [`PipeState`]).
+    pipe: Mutex<PipeState>,
 }
 
 impl EventBus {
     /// Create a new event bus with the given queue depth.
     pub fn new(capacity: usize) -> Self {
         let (tx, rx) = bounded(capacity);
+        let (wake_tx, wake_rx) = bounded(1);
+        let mut mask = 0u64;
+        for code in 0..64 {
+            if event_name(code).is_some() {
+                mask |= 1u64 << code;
+            }
+        }
         Self {
             tx,
             rx,
             overflowed: AtomicBool::new(false),
+            mask: AtomicU64::new(mask),
+            wake_tx,
+            wake_rx,
+            callback: Mutex::new(None),
+            pipe: Mutex::new(PipeState::default()),
         }
     }
 
@@ -118,15 +192,68 @@ impl EventBus {
         self.tx.clone()
     }
 
-    /// Block until an event arrives or `timeout` elapses.
+    /// Block until an event arrives, a wake is posted, or `timeout` elapses.
     ///
-    /// Returns `None` on timeout. If the queue overflowed since the last call,
-    /// an [`EngineEvent::EventQueueOverflow`] is returned as soon as the queue
+    /// Returns `None` on timeout **and** on wake (a wake is not an event —
+    /// mpv surfaces `MPV_EVENT_NONE` for both). A pending wake never
+    /// suppresses a queued event: after any wakeup the queue is re-checked
+    /// first, and a consumed wake is discarded when an event is returned
+    /// (mpv clears `queued_wakeup` even when returning an event,
+    /// `client.c:954`). If the queue overflowed since the last call, an
+    /// [`EngineEvent::EventQueueOverflow`] is returned as soon as the queue
     /// drains (mpv surfaces `MPV_EVENT_QUEUE_OVERFLOW` the same way).
     pub fn wait(&self, timeout: Duration) -> Option<EngineEvent> {
-        match self.rx.recv_timeout(timeout) {
-            Ok(ev) => Some(ev),
-            Err(_) => self.take_overflow(),
+        // Fast path: an event (or a latent overflow marker) is already here.
+        if let Some(ev) = self.try_recv() {
+            self.drain_wake();
+            return Some(ev);
+        }
+        // A wake with nothing behind it ends the wait immediately.
+        if self.take_wake() {
+            return None;
+        }
+        // Block on either channel with the timeout.
+        let mut sel = Select::new();
+        let ev_idx = sel.recv(&self.rx);
+        let wake_idx = sel.recv(&self.wake_rx);
+        let deadline = Instant::now() + timeout;
+        let wait_for = deadline.saturating_duration_since(Instant::now());
+        match sel.select_timeout(wait_for) {
+            Ok(oper) => {
+                let is_ev = oper.index() == ev_idx;
+                if is_ev {
+                    match oper.recv(&self.rx) {
+                        Ok(ev) => {
+                            // A delivered event consumes any co-pending wake.
+                            self.drain_wake();
+                            return Some(ev);
+                        }
+                        // Selected but gone (disconnect race) — fall through.
+                        Err(_) => {}
+                    }
+                } else {
+                    let _ = oper.recv(&self.wake_rx);
+                    self.drain_wake();
+                }
+                // Re-check the queue first: a wake must never suppress a
+                // queued event that raced the wakeup.
+                if let Some(ev) = self.try_recv() {
+                    return Some(ev);
+                }
+                if !is_ev {
+                    // Wake with nothing behind it.
+                    return None;
+                }
+                self.take_overflow()
+            }
+            Err(_) => {
+                // Timeout — but a racing event still wins over the expiry.
+                if let Some(ev) = self.try_recv() {
+                    self.drain_wake();
+                    return Some(ev);
+                }
+                self.take_overflow()
+            }
         }
     }
 
@@ -143,9 +270,153 @@ impl EventBus {
     /// Push an event onto the bus. Drops the event if the queue is full and
     /// remembers that an overflow happened (mpv `send_event` → `choked`,
     /// `client.c:720-735`); critical events are therefore never silently lost.
+    ///
+    /// Events whose code is masked OFF via [`EventBus::set_enabled`] are
+    /// dropped silently — no queue entry, no callback, no pipe byte (mpv
+    /// `send_event` mask check, `client.c:737-739`).
     pub fn push(&self, event: EngineEvent) {
+        let code = event_node_id(&event) as u32;
+        if !self.is_enabled(code) {
+            return;
+        }
         if self.tx.try_send(event).is_err() {
             self.overflowed.store(true, Ordering::Relaxed);
+        }
+        self.notify();
+    }
+
+    /// Post a wake: unblock one `wait` with `None` (never an event). Tokens
+    /// coalesce (bounded-1, like mpv's `need_wakeup` flag) and a token posted
+    /// with no waiter pends until the next `wait` (no lost wakeups, mpv
+    /// `mpv_wakeup` `:1735` parity).
+    pub fn wake(&self) {
+        let _ = self.wake_tx.try_send(());
+        self.notify();
+    }
+
+    /// Whether `code` is currently enabled for delivery (see
+    /// [`EventBus::set_enabled`]). Unknown codes (≥ 64 or unnamed) read as
+    /// disabled.
+    pub fn is_enabled(&self, code: u32) -> bool {
+        if code >= 64 {
+            return false;
+        }
+        self.mask.load(Ordering::Relaxed) & (1u64 << code) != 0
+    }
+
+    /// Enable (`true`) or disable (`false`) delivery of `code` (mpv
+    /// `mpv_request_event`, `client.h:1671` analog). The mask filters at push
+    /// time; already-queued events stay deliverable. `SHUTDOWN`-style
+    /// always-on policy lives one layer up (the FFI maps it to its error
+    /// code); this layer only rejects codes [`event_name`] does not know.
+    pub fn set_enabled(&self, code: u32, enable: bool) -> Result<(), MaskError> {
+        if event_name(code).is_none() {
+            return Err(MaskError::UnknownEvent);
+        }
+        // `code < 64` holds: every named code is < 64 (today 0–8; S8 adds
+        // 9–13 — still far below the shift limit).
+        let bit = 1u64 << code;
+        if enable {
+            self.mask.fetch_or(bit, Ordering::Relaxed);
+        } else {
+            self.mask.fetch_and(!bit, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Install (`Some`) or clear (`None`) the wakeup callback. A newly
+    /// installed callback is invoked once immediately (mpv
+    /// `mpv_set_wakeup_callback` parity, `client.c:375-379`). Afterwards it
+    /// fires on every queued push and every wake, from a non-reentrant
+    /// notifier — the callback must not call back into the bus (mpv `:1773`
+    /// restrictions, repeated in the FFI docs).
+    pub fn set_callback(&self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.callback.lock() = cb.clone();
+        if let Some(f) = cb {
+            f();
+        }
+    }
+
+    /// Read end of the wakeup pipe (mpv `mpv_get_wakeup_pipe`, `client.h:1902`
+    /// analog), created lazily on first call like mpv (`client.c:1934-1942`).
+    /// Unix `pipe` + non-blocking + cloexec (`osdep/io.c:141` parity — the §4
+    /// Q6 resolution: pipe, not `eventfd`, for portability and mpv parity;
+    /// Windows named-pipe equivalent is a documented follow-up, the extern
+    /// signature is fixed). Returns `-1` on non-Unix, on null/invalid state,
+    /// or when creation fails (mpv returns `-1` on error too).
+    ///
+    /// After creation a byte is already pending (mpv writes one post-create),
+    /// and every later queued push/wake appends one byte (errors ignored, so
+    /// a full pipe coalesces instead of blocking). Consumers drain with
+    /// `read` + `wait(Duration::ZERO)` until `None`, per the mpv example.
+    pub fn wake_pipe(&self) -> i32 {
+        #[cfg(unix)]
+        {
+            let mut pipe = self.pipe.lock();
+            if pipe.read.is_none() {
+                let mut fds = [-1; 2];
+                // SAFETY: `pipe` writes two fds on success; both are set
+                // non-blocking + cloexec below before any other use.
+                let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+                if rc != 0 {
+                    return -1;
+                }
+                for fd in fds {
+                    // SAFETY: `fd` is an owned pipe end from the call above.
+                    unsafe {
+                        let flags = libc::fcntl(fd, libc::F_GETFL);
+                        libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                        let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+                        libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+                    }
+                }
+                pipe.read = Some(fds[0]);
+                pipe.write = Some(fds[1]);
+                // Post-create byte so a poller that just appeared observes
+                // readiness for anything already queued (mpv parity).
+                let _ = unsafe { libc::write(fds[1], [0u8].as_ptr() as *const _, 1) };
+            }
+            pipe.read.unwrap_or(-1)
+        }
+        #[cfg(not(unix))]
+        {
+            -1
+        }
+    }
+
+    /// Consume one pending wake token, if any.
+    fn take_wake(&self) -> bool {
+        self.wake_rx.try_recv().is_ok()
+    }
+
+    /// Discard all pending wake tokens (a delivered event consumes the wake
+    /// that raced it, mpv `queued_wakeup = false`).
+    fn drain_wake(&self) {
+        while self.wake_rx.try_recv().is_ok() {}
+    }
+
+    /// Fire the wakeup callback (outside the slot lock — reentrancy-safe) and
+    /// append one pipe byte (ignored when there is no pipe yet or it is full).
+    fn notify(&self) {
+        let cb = self.callback.lock().clone();
+        if let Some(f) = cb {
+            f();
+        }
+        self.write_pipe_byte();
+    }
+
+    /// Append one byte to the wakeup pipe, if created. Errors (full pipe,
+    /// closed reader) are ignored — coalescing, like mpv (`client.c:352`
+    /// non-blocking write cast to void).
+    fn write_pipe_byte(&self) {
+        #[cfg(unix)]
+        {
+            let pipe = self.pipe.lock();
+            if let Some(fd) = pipe.write {
+                // SAFETY: `fd` is an owned non-blocking pipe end; the write
+                // is 1 byte and its result is intentionally ignored.
+                let _ = unsafe { libc::write(fd, [0u8].as_ptr() as *const _, 1) };
+            }
         }
     }
 
@@ -156,6 +427,30 @@ impl EventBus {
             Some(EngineEvent::EventQueueOverflow)
         } else {
             None
+        }
+    }
+}
+
+impl Drop for EventBus {
+    /// Close the wakeup pipe endpoints, if created (mpv closes its pipe pair
+    /// on handle destroy, `client.c:476-479`).
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            let pipe = self.pipe.lock();
+            // SAFETY: each fd was created by `wake_pipe`'s `libc::pipe`,
+            // closed exactly once here; no thread uses the bus past drop
+            // (sessions join before the context drops).
+            if let Some(fd) = pipe.read {
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+            if let Some(fd) = pipe.write {
+                unsafe {
+                    libc::close(fd);
+                }
+            }
         }
     }
 }
@@ -225,5 +520,165 @@ mod tests {
         assert_eq!(event_name(9), None);
         assert_eq!(event_name(100), None);
         assert_eq!(event_name(u32::MAX), None);
+    }
+
+    // ── S7: enable mask ────────────────────────────────────────────────
+
+    #[test]
+    fn mask_defaults_all_on_and_filters_at_push() {
+        let bus = EventBus::new(8);
+        for code in 0..9 {
+            assert!(bus.is_enabled(code), "code {code} on by default");
+        }
+        assert!(!bus.is_enabled(9));
+        assert!(!bus.is_enabled(100));
+        // Disable file-loaded: pushes are dropped silently (no queue entry,
+        // no overflow marker).
+        bus.set_enabled(3, false).unwrap();
+        assert!(!bus.is_enabled(3));
+        bus.push(EngineEvent::FileLoaded {
+            duration: None,
+            video_streams: 0,
+            audio_streams: 0,
+        });
+        assert!(bus.try_recv().is_none());
+        // Re-enable: delivery resumes.
+        bus.set_enabled(3, true).unwrap();
+        bus.push(EngineEvent::Shutdown);
+        assert!(matches!(bus.try_recv(), Some(EngineEvent::Shutdown)));
+        // Already-queued events stay deliverable after a later disable (mpv
+        // push-time filter parity): queue while on, disable, still delivered.
+        bus.push(EngineEvent::Shutdown);
+        bus.set_enabled(2, false).unwrap();
+        assert!(matches!(bus.try_recv(), Some(EngineEvent::Shutdown)));
+        bus.set_enabled(2, true).unwrap();
+    }
+
+    #[test]
+    fn mask_rejects_unknown_codes() {
+        let bus = EventBus::new(8);
+        assert_eq!(bus.set_enabled(9, false), Err(MaskError::UnknownEvent));
+        assert_eq!(bus.set_enabled(100, true), Err(MaskError::UnknownEvent));
+        assert_eq!(bus.set_enabled(u32::MAX, true), Err(MaskError::UnknownEvent));
+        assert!(bus.set_enabled(0, false).is_ok());
+    }
+
+    // ── S7: wake slot ──────────────────────────────────────────────────
+
+    #[test]
+    fn wake_is_not_an_event_and_returns_none_fast() {
+        let bus = EventBus::new(8);
+        bus.wake();
+        let start = Instant::now();
+        assert!(bus.wait(Duration::from_secs(5)).is_none());
+        // Timing-tolerant: the wait ended via the wake, not the 5 s timeout.
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "wake must interrupt the wait, took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn wake_interrupts_a_blocked_wait_on_another_thread() {
+        let bus = Arc::new(EventBus::new(8));
+        let waiter = Arc::clone(&bus);
+        let start = Instant::now();
+        let handle =
+            std::thread::spawn(move || waiter.wait(Duration::from_secs(10)));
+        std::thread::sleep(Duration::from_millis(50));
+        bus.wake();
+        assert!(handle.join().expect("waiter thread").is_none());
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "blocked wait must return on wake, took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn queued_event_wins_over_a_racing_wake() {
+        let bus = EventBus::new(8);
+        bus.push(EngineEvent::Shutdown);
+        bus.wake();
+        // The event is returned (never suppressed by the wake)…
+        assert!(matches!(
+            bus.wait(Duration::from_secs(1)),
+            Some(EngineEvent::Shutdown)
+        ));
+        // …and the racing wake token was consumed with it (no stuck token:
+        // the next wait times out instead of returning instantly — both are
+        // `None`, but a stuck token would spin this loop hot; the 50 ms bound
+        // below fails loudly on a spin).
+        let start = Instant::now();
+        assert!(bus.wait(Duration::from_millis(50)).is_none());
+        assert!(start.elapsed() >= Duration::from_millis(40));
+    }
+
+    #[test]
+    fn wake_tokens_coalesce() {
+        let bus = EventBus::new(8);
+        bus.wake();
+        bus.wake();
+        bus.wake();
+        assert!(bus.wait(Duration::from_secs(1)).is_none());
+        // One token total: the next wait has nothing pending and times out.
+        assert!(bus.wait(Duration::from_millis(20)).is_none());
+    }
+
+    // ── S7: callback + pipe ────────────────────────────────────────────
+
+    #[test]
+    fn callback_fires_on_push_and_wake_not_on_masked_push() {
+        use std::sync::atomic::AtomicUsize;
+        let bus = EventBus::new(8);
+        let count = Arc::new(AtomicUsize::new(0));
+        let bump = Arc::clone(&count);
+        bus.set_callback(Some(Arc::new(move || {
+            bump.fetch_add(1, Ordering::Relaxed);
+        })));
+        // Installing invokes once immediately (mpv parity).
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        bus.push(EngineEvent::Shutdown);
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+        bus.wake();
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+        // Masked-off pushes fire nothing.
+        bus.set_enabled(3, false).unwrap();
+        bus.push(EngineEvent::FileLoaded {
+            duration: None,
+            video_streams: 0,
+            audio_streams: 0,
+        });
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+        // Clearing stops delivery.
+        bus.set_callback(None);
+        bus.push(EngineEvent::Shutdown);
+        bus.wake();
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pipe_created_lazily_and_signalled() {
+        // SAFETY: fds come from `wake_pipe`; reads are 1-byte, non-blocking.
+        unsafe {
+            let bus = EventBus::new(8);
+            let fd = bus.wake_pipe();
+            assert!(fd >= 0, "pipe fd must be valid, got {fd}");
+            assert_eq!(bus.wake_pipe(), fd, "same fd on repeat calls");
+            let mut byte = [0u8; 1];
+            // The post-create byte is already pending (mpv parity).
+            assert_eq!(libc::read(fd, byte.as_mut_ptr() as *mut _, 1), 1);
+            // One push ⇒ one byte.
+            bus.push(EngineEvent::Shutdown);
+            assert_eq!(libc::read(fd, byte.as_mut_ptr() as *mut _, 1), 1);
+            // Drained: non-blocking read reports empty.
+            assert_eq!(libc::read(fd, byte.as_mut_ptr() as *mut _, 1), -1);
+            // Wake ⇒ one byte.
+            bus.wake();
+            assert_eq!(libc::read(fd, byte.as_mut_ptr() as *mut _, 1), 1);
+            assert_eq!(libc::read(fd, byte.as_mut_ptr() as *mut _, 1), -1);
+        }
     }
 }

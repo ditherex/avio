@@ -34,7 +34,7 @@ pub mod sync;
 
 pub use clock::{monotonic_ns, monotonic_us, MediaClock};
 pub use error::EngineError;
-pub use event::{EngineEvent, EventBus, event_name};
+pub use event::{EngineEvent, EventBus, MaskError, event_name};
 pub use node::{
     chapters_to_node, event_node_id, event_node_name, event_to_node, media_info_to_node,
     node_map_overlay, property_node_name, tracks_to_node, ChapterInfo, EngineNode, NodeError,

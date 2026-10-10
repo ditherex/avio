@@ -999,6 +999,99 @@ int engine_command_ret(struct engine_ctx *ctx,
                        int argc,
                        struct EngineNodeC *result);
 
+/**
+ * Enable or disable delivery of one event (mpv `mpv_request_event`,
+ * `client.h:1671` analog).
+ *
+ * The mask filters at push time: disabling drops the event silently (no
+ * queue entry, no callback, no pipe byte); events queued while enabled stay
+ * deliverable. The mask defaults all-ON for every `ENGINE_EVENT_*` code, so
+ * behaviour is unchanged until a consumer opts out (S8's new events are born
+ * gated the same way — default ON, maskable OFF).
+ *
+ * Returns 0 on success, or a negative error code: `-100` on null ctx or
+ * `enable` not 0/1 (mpv `MPV_ERROR_INVALID_PARAMETER`); `-6` on unknown
+ * `event_type` (no `engine_event_name`); `-5` when disabling `SHUTDOWN`
+ * (mpv forbids it too — `MPV_ERROR_INVALID_PARAMETER` there; `-5` here so
+ * the always-on policy is distinguishable from a generic parameter error).
+ *
+ * mpv reference: `mpv_request_event`, `client.h:1660-1671` (+ mask check
+ * `client.c:737-739`, default mask `client.c:294`).
+ */
+int engine_request_event(struct engine_ctx *ctx, uint32_t event_type, int enable);
+
+/**
+ * Interrupt the blocking `engine_wait_event` (mpv `mpv_wakeup`,
+ * `client.h:1735` analog).
+ *
+ * Wakes the thread currently waiting in `engine_wait_event`, which then
+ * returns 0 (never a fake event — a queued event still wins the race). If no
+ * thread is waiting, the token pends and the next `wait_event` returns
+ * immediately (no lost wakeups). Fires the wakeup callback and appends one
+ * pipe byte, like every other wake source.
+ *
+ * NULL-safe no-op (mpv would fault on a null handle; teardown races wake a
+ * possibly-dead context, so hardening beats parity here — documented).
+ *
+ * One threading model: no new threads — the waiter is already blocked in
+ * `wait_event`; this only posts a coalesced token.
+ *
+ * mpv reference: `mpv_wakeup`, `client.h:1735-1750` + `client.c:956-961`.
+ */
+void engine_wakeup(struct engine_ctx *ctx);
+
+/**
+ * Set the wakeup callback (mpv `mpv_set_wakeup_callback`, `client.h:1773`
+ * analog).
+ *
+ * The callback fires on every queued event push and every wake. Only one
+ * callback can be set (setting replaces). `cb == NULL` clears. Installing a
+ * non-NULL callback invokes it once immediately (mpv parity,
+ * `client.c:375-379`).
+ *
+ * Restrictions, mpv `:1773` verbatim as they apply to us: the callback is
+ * invoked from the pushing/waking thread (including the render thread) —
+ * make no assumptions about the environment and return as soon as possible
+ * (no long blocking waits; no unwinding out of the callback; do not change
+ * thread-local state such as the floating-point environment). **You are not
+ * allowed to call any engine API function inside the callback** — in
+ * particular, do no processing in it; wake another thread that drains
+ * `engine_wait_event` with no timeout until it returns 0. The callback is
+ * strictly for notification. Note at most one invocation may cover multiple
+ * queued events.
+ *
+ * NULL ctx is a no-op (same hardening as [`engine_wakeup`]).
+ *
+ * mpv reference: `mpv_set_wakeup_callback`, `client.h:1753-1773` +
+ * `client.c:369-380`.
+ */
+void engine_set_wakeup_callback(struct engine_ctx *ctx, void (*cb)(void*), void *userdata);
+
+/**
+ * Read end of the wakeup pipe (mpv `mpv_get_wakeup_pipe`, `client.h:1902`
+ * analog).
+ *
+ * Unix `pipe` created lazily on first call (non-blocking + cloexec, mpv
+ * `osdep/io.c:141` parity); the same fd on every later call; closed when the
+ * context is destroyed. Every queued push/wake appends one byte (a full pipe
+ * coalesces instead of blocking). Poll for `POLLIN`, then drain with `read`
+ * and call `engine_wait_event(ctx, &ev, 0)` until it returns 0 — the pipe
+ * contents are meaningless single bytes, and there is not necessarily one
+ * byte per event (mpv example pattern, `:1902` docs).
+ *
+ * Returns the fd, or `-1` on null ctx, on creation failure, or on non-Unix
+ * platforms (Windows named-pipe equivalent is a documented follow-up; mpv
+ * marks this deprecated upstream in favour of the callback — we keep it for
+ * foreign-loop interop and say so).
+ *
+ * Headless-test seam (no fd needed in unit tests): `engine_wakeup` then
+ * `engine_wait_event(ctx, &ev, 0)` returns 0.
+ *
+ * mpv reference: `mpv_get_wakeup_pipe`, `client.h:1786-1902` (deprecated
+ * upstream) + `client.c:1934-1942`.
+ */
+int engine_get_wakeup_pipe(const struct engine_ctx *ctx);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus

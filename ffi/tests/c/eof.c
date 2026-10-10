@@ -15,6 +15,21 @@
  */
 #include "common.h"
 
+#ifdef __unix__
+#include <poll.h>
+#include <unistd.h>
+#endif
+
+/* Wakeup-callback counter (S7): the engine fires it on every queued push
+ * and every wake. Installing a non-NULL callback also invokes it once
+ * immediately (mpv parity). */
+static int g_wakeups = 0;
+static void on_wakeup(void *d)
+{
+    (void)d;
+    ++g_wakeups;
+}
+
 int main(int argc, char **argv)
 {
     const char *path = argc > 1 ? argv[1] : "smoke.mp4";
@@ -22,6 +37,22 @@ int main(int argc, char **argv)
     CHECK(ctx != NULL, "engine_create returned non-NULL");
     if (ctx == NULL)
         return 1;
+
+    /* ── S7 wakeup + request_event mask ── */
+    engine_set_wakeup_callback(ctx, on_wakeup, NULL);
+    CHECK(g_wakeups == 1, "callback invoked once on install (got %d)", g_wakeups);
+    CHECK(engine_request_event(ctx, 9999, 1) == -6,
+          "request_event(unknown) -> -6");
+    CHECK(engine_request_event(ctx, ENGINE_EVENT_FILE_LOADED, 7) == -100,
+          "request_event(enable=7) -> -100");
+    CHECK(engine_request_event(ctx, ENGINE_EVENT_SHUTDOWN, 0) == -5,
+          "request_event(disable SHUTDOWN) -> -5");
+    CHECK(engine_request_event(ctx, ENGINE_EVENT_SHUTDOWN, 1) == 0,
+          "request_event(enable SHUTDOWN) rc=0");
+    CHECK(engine_request_event(NULL, ENGINE_EVENT_FILE_LOADED, 1) == -100,
+          "request_event(null ctx) -> -100");
+    engine_wakeup(NULL); /* no crash */
+    CHECK(g_wakeups >= 1, "callback fired (count=%d)", g_wakeups);
 
     CHECK(engine_load_file(ctx, path) == 0, "load %s rc=0", path);
 
@@ -110,6 +141,85 @@ int main(int argc, char **argv)
         CHECK(p >= 0.4, "resumed frame pts=%.3f >= 0.4", p);
         engine_release_frame(ctx, f);
     }
+
+    /* ── S7 mask round-trip on a live observable + pipe seam ── */
+    CHECK(engine_observe_property(ctx, 500u, "volume") == 0,
+          "observe volume rc=0");
+    {
+        /* Drain the initial event for id 500. */
+        double deadline = mono_now() + 5.0;
+        int got_init = 0;
+        while (mono_now() < deadline && !got_init) {
+            struct engine_event_t ev;
+            int r = engine_wait_event(ctx, &ev, 0.25);
+            if (r == 1 && ev.event_type == ENGINE_EVENT_PROPERTY_CHANGED &&
+                ev.data.property.property_id == 500u)
+                got_init = 1;
+        }
+        CHECK(got_init == 1, "initial volume event arrived");
+    }
+    CHECK(engine_request_event(ctx, ENGINE_EVENT_PROPERTY_CHANGED, 0) == 0,
+          "mask PROPERTY_CHANGED off rc=0");
+    CHECK(engine_set_property(ctx, "volume", 75.0) == 0, "set volume=75 rc=0");
+    {
+        /* Masked: no id-500 event within 1 s (other traffic is skipped). */
+        double deadline = mono_now() + 1.0;
+        int saw = 0;
+        while (mono_now() < deadline) {
+            struct engine_event_t ev;
+            int r = engine_wait_event(ctx, &ev, 0.1);
+            if (r == 1 && ev.event_type == ENGINE_EVENT_PROPERTY_CHANGED &&
+                ev.data.property.property_id == 500u)
+                saw = 1;
+        }
+        CHECK(saw == 0, "masked-off property change not delivered");
+    }
+    CHECK(engine_request_event(ctx, ENGINE_EVENT_PROPERTY_CHANGED, 1) == 0,
+          "mask PROPERTY_CHANGED on rc=0");
+    CHECK(engine_set_property(ctx, "volume", 76.0) == 0, "set volume=76 rc=0");
+    {
+        double deadline = mono_now() + 5.0;
+        int got = 0;
+        double v = -1.0;
+        while (mono_now() < deadline && !got) {
+            struct engine_event_t ev;
+            int r = engine_wait_event(ctx, &ev, 0.25);
+            if (r == 1 && ev.event_type == ENGINE_EVENT_PROPERTY_CHANGED &&
+                ev.data.property.property_id == 500u) {
+                got = 1;
+                v = ev.data.property.property_value;
+            }
+        }
+        CHECK(got == 1 && v == 76.0, "re-enabled property change arrives (v=%.1f)", v);
+    }
+    CHECK(g_wakeups > 1, "callback fired on pushes throughout (count=%d)",
+          g_wakeups);
+#ifdef __unix__
+    {
+        /* Pipe seam (mpv example pattern): wake -> POLLIN -> drain ->
+         * zero-timeout wait is empty. */
+        int fd = engine_get_wakeup_pipe(ctx);
+        CHECK(fd >= 0, "wakeup pipe fd valid (got %d)", fd);
+        engine_wakeup(ctx);
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int n = poll(&pfd, 1, 2000);
+        CHECK(n > 0 && (pfd.revents & POLLIN),
+              "pipe readable after wake (poll=%d revents=%d)", n, pfd.revents);
+        char buf[256];
+        ssize_t r;
+        do {
+            r = read(fd, buf, sizeof(buf));
+        } while (r > 0);
+        struct engine_event_t ev;
+        CHECK(engine_wait_event(ctx, &ev, 0.0) == 0,
+              "zero-timeout wait empty after drain");
+    }
+#else
+    CHECK(engine_get_wakeup_pipe(ctx) == -1, "non-Unix pipe -> -1");
+#endif
 
     return finish(ctx, "eof");
 }

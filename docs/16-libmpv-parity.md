@@ -479,7 +479,7 @@ this is the only item in the doc that is closed without a reopen hook.
 - [ ] S4 time (clock read + 2 externs + `smoke.c` asserts).
 - [x] S5 NODE core (`core/src/node.rs` + free + event_to_node + NEW `node.c`).
 - [x] S6 command_node/ret (`node.c` extension).
-- [ ] S7 wakeup + mask (`event.rs` slot + 4 externs + `eof.c` extension).
+- [x] S7 wakeup + mask (`event.rs` slot + 4 externs + `eof.c` extension).
 - [ ] S8 lifecycle/reconfig + OSD (`playback.rs` push sites + `playlist.c` extension).
 - [ ] §3 decision entries for S9/S10/S12a before any post-1.0 code.
 - [ ] S9/S10/S12 on their own tracks when gated entries land; S11 when (a)–(d) hold.
