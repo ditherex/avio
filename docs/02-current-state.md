@@ -49,7 +49,7 @@ and `cargo test --workspace --no-default-features`.
 | Subtitle rendering | DESIGNED (`10-subtitle-design.md`, libass via FFI); not implemented (Phase 5) |
 | Write-side property API, command dispatch | ABI 0.5 plan → `11-next-feature-plan.md` |
 | macOS/Metal + Windows/D3D | Skeletons (Phases 3–4) |
-| Tier-1 fallback (HW→readback→upload arm per interop row) | NOT STARTED (design pending, headless-doable) |
+| Tier-1 fallback (HW→readback→upload arm per interop row) | DESIGNED (`docs/14-tier1-fallback-design.md`); no code yet |
 | Tier-2 path (SW decode→upload) | PARTIAL (`HwFrame::Software` + `render_software` exist, never executed) |
 
 ## Known debt
