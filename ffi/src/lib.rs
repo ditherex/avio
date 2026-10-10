@@ -450,6 +450,43 @@ impl EngineCtx {
         }
     }
 
+    /// Reset a writable property to its default (mpv `mpv_del_property`,
+    /// `client.h:1096` analog — "equivalent to running the command
+    /// `del [name]`"). Writable DOUBLE/FLAG kinds reset to
+    /// [`PlaybackParams::default`] (`volume → 100`, `speed → 1` with the
+    /// clock rate re-applied, `mute → false`); every other name — read-only
+    /// kinds, the `"pause"` alias (no stored value to reset), unknown names —
+    /// reports `NotFound` (`-6`), like the setter does for read-only
+    /// properties. Flushes observers on success. Returns the ABI error code.
+    fn del_property(&mut self, name: &str) -> c_int {
+        let defaults = PlaybackParams::default();
+        match name {
+            "volume" => {
+                self.params.lock().volume = defaults.volume;
+                self.flush_properties();
+                0
+            }
+            "speed" | "playback-speed" => {
+                self.params.lock().speed = defaults.speed;
+                self.clock.set_rate(defaults.speed);
+                self.flush_properties();
+                0
+            }
+            "mute" => {
+                self.params.lock().mute = defaults.mute;
+                self.flush_properties();
+                0
+            }
+            _ => {
+                let e = EngineError::NotFound(format!(
+                    "property '{name}' is read-only or unknown"
+                ));
+                self.set_error(&e);
+                e.c_code()
+            }
+        }
+    }
+
     /// Parse and run a command string (no FFI). Returns the ABI error code.
     fn command(&mut self, cmd: &str) -> c_int {
         // Tokenise: split on ASCII whitespace, same as mpv's `bstr_split_tok`.
@@ -1603,6 +1640,43 @@ pub unsafe extern "C" fn engine_set_property(
     ctx.set_property(&name, value)
 }
 
+/// Reset a writable property to its default (mpv `mpv_del_property`,
+/// `client.h:1096` analog).
+///
+/// Writable DOUBLE/FLAG properties reset to defaults (`volume → 100`,
+/// `speed → 1`, `mute → false`); read-only kinds (position/duration/state,
+/// all STRING properties), the `"pause"` alias, and unknown names ⇒ `-6`
+/// `ENGINE_ERR_NOT_FOUND`; null ctx ⇒ `-100`.
+///
+/// mpv reference: `mpv_del_property`, `client.h:1096` ("equivalent to running
+/// the command `del [name]`").
+#[no_mangle]
+pub unsafe extern "C" fn engine_del_property(
+    ctx: *mut EngineCtx,
+    property_name: *const c_char,
+) -> c_int {
+    // A null ctx cannot be reported through `set_error`; return the code.
+    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+        return -100;
+    };
+    if property_name.is_null() {
+        let e = EngineError::Other(anyhow::anyhow!("null property name"));
+        ctx.set_error(&e);
+        return e.c_code();
+    }
+
+    let name = match unsafe { CStr::from_ptr(property_name) }.to_str() {
+        Ok(n) => n.to_owned(),
+        Err(_) => {
+            let e = EngineError::InvalidState("property name not UTF-8".into());
+            ctx.set_error(&e);
+            return e.c_code();
+        }
+    };
+
+    ctx.del_property(&name)
+}
+
 /// Execute a command from a string (mpv `mpv_command_string` analog).
 ///
 /// Supported commands (same spelling as mpv):
@@ -2397,6 +2471,77 @@ mod tests {
         assert_eq!(ctx.set_property("position", 1.0), -6);
         assert_eq!(ctx.set_property("duration", 1.0), -6);
         assert_eq!(ctx.set_property("state", 1.0), -6);
+    }
+
+    // ── libmpv parity S2: del_property ───────────────────────────────────
+
+    #[test]
+    fn del_property_resets_writable_to_defaults() {
+        let mut ctx = bare_ctx();
+        // Volume round-trip.
+        assert_eq!(ctx.set_property("volume", 25.0), 0);
+        assert_eq!(ctx.property("volume"), Some(25.0));
+        assert_eq!(ctx.del_property("volume"), 0);
+        assert_eq!(ctx.property("volume"), Some(PlaybackParams::default().volume));
+        assert_eq!(ctx.property("volume"), Some(100.0));
+        // Speed round-trip (params and clock rate both restored).
+        assert_eq!(ctx.set_property("speed", 2.0), 0);
+        assert_eq!(ctx.del_property("speed"), 0);
+        assert_eq!(ctx.property("speed"), Some(1.0));
+        assert_eq!(ctx.del_property("playback-speed"), 0);
+        // Mute round-trip.
+        assert_eq!(ctx.set_property("mute", 1.0), 0);
+        assert_eq!(ctx.property("mute"), Some(1.0));
+        assert_eq!(ctx.del_property("mute"), 0);
+        assert_eq!(ctx.property("mute"), Some(0.0));
+        // Deleting a default is still success (idempotent).
+        assert_eq!(ctx.del_property("volume"), 0);
+    }
+
+    #[test]
+    fn del_property_rejects_readonly_and_unknown() {
+        let mut ctx = bare_ctx();
+        for name in [
+            "position",
+            "duration",
+            "state",
+            "filename",
+            "path",
+            "media-title",
+            "format",
+            "video-codec",
+            "audio-codec",
+            "playlist-pos",
+            "playlist-count",
+            "pause", // alias: no stored value to reset
+            "nonexistent",
+        ] {
+            assert_eq!(ctx.del_property(name), -6, "del {name}");
+        }
+    }
+
+    #[test]
+    fn del_property_extern_is_null_safe() {
+        let volume = CString::new("volume").unwrap();
+        unsafe {
+            assert_eq!(engine_del_property(std::ptr::null_mut(), volume.as_ptr()), -100);
+        }
+        let mut ctx = bare_ctx();
+        let ctx_ptr: *mut EngineCtx = &mut ctx;
+        unsafe {
+            assert_eq!(engine_del_property(ctx_ptr, std::ptr::null()), -100);
+            // Round-trip through the real extern surface.
+            assert_eq!(engine_set_property(ctx_ptr, volume.as_ptr(), 25.0), 0);
+            assert_eq!(engine_del_property(ctx_ptr, volume.as_ptr()), 0);
+            assert_eq!(engine_get_property(ctx_ptr, volume.as_ptr()), 100.0);
+            let readonly = CString::new("duration").unwrap();
+            assert_eq!(engine_del_property(ctx_ptr, readonly.as_ptr()), -6);
+            // last_error is populated on the rejection path.
+            let err = CStr::from_ptr(engine_last_error(ctx_ptr))
+                .to_string_lossy()
+                .into_owned();
+            assert!(err.contains("duration"), "last_error names the property: {err}");
+        }
     }
 
     #[test]

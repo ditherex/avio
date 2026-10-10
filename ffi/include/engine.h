@@ -488,6 +488,20 @@ int engine_unobserve_property(struct engine_ctx *ctx, uint64_t id);
 int engine_set_property(struct engine_ctx *ctx, const char *property_name, double value);
 
 /**
+ * Reset a writable property to its default (mpv `mpv_del_property`,
+ * `client.h:1096` analog).
+ *
+ * Writable DOUBLE/FLAG properties reset to defaults (`volume → 100`,
+ * `speed → 1`, `mute → false`); read-only kinds (position/duration/state,
+ * all STRING properties), the `"pause"` alias, and unknown names ⇒ `-6`
+ * `ENGINE_ERR_NOT_FOUND`; null ctx ⇒ `-100`.
+ *
+ * mpv reference: `mpv_del_property`, `client.h:1096` ("equivalent to running
+ * the command `del [name]`").
+ */
+int engine_del_property(struct engine_ctx *ctx, const char *property_name);
+
+/**
  * Execute a command from a string (mpv `mpv_command_string` analog).
  *
  * Supported commands (same spelling as mpv):

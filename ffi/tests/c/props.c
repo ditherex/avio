@@ -1,4 +1,4 @@
-/* props.c — 32 checks over the pollable-property + observe API.
+/* props.c — 37 checks over the pollable-property + observe API.
  *
  * Covers: pre-load sentinels (position/duration -1, state IDLE, play/seek
  * rejected, unknown property -6); post-load polls (PAUSED, pos 0, duration);
@@ -7,8 +7,9 @@
  * reports the target, play-while-seeking accepted, second seek coalesces and
  * the completion settles at the LAST target); unobserve incl. mpv semantics
  * that events queued before unobserve are KEPT (drain in-flight first, then
- * assert quiet); unobserve-unknown (0) and unobserve-all; position reset on
- * reload.
+ * assert quiet); unobserve-unknown (0) and unobserve-all; del_property
+ * set -> del -> get round-trip to defaults + read-only/unknown rejection;
+ * position reset on reload.
  *
  * Usage: props <fixture.mp4>
  */
@@ -171,13 +172,24 @@ int main(int argc, char **argv)
     CHECK(engine_unobserve_property(ctx, 999u) == 0, "30 unobserve unknown id -> 0");
     CHECK(engine_unobserve_property(ctx, 0u) == 2, "31 unobserve-all removed 2 (102,103)");
 
-    /* ── reload resets position (32) ── */
+    /* ── del_property (32-36, libmpv parity S2): set -> del -> get
+     * round-trip back to defaults; read-only + unknown rejection. */
+    CHECK(engine_set_property(ctx, "volume", 25.0) == 0, "32 set volume=25 rc=0");
+    CHECK(engine_del_property(ctx, "volume") == 0, "33 del volume rc=0");
+    CHECK(engine_get_property(ctx, "volume") == 100.0,
+          "34 volume back to default 100 (got %.3f)", engine_get_property(ctx, "volume"));
+    CHECK(engine_del_property(ctx, "duration") == -6,
+          "35 del read-only duration -> -6");
+    CHECK(engine_del_property(ctx, "no-such-property") == -6,
+          "36 del unknown property -> -6");
+
+    /* ── reload resets position (37) ── */
     int rc = engine_load_file(ctx, path);
     double dur2 = -1.0;
     int got2 = (rc == 0) ? wait_file_loaded(ctx, &dur2, 15.0) : 0;
     CHECK(rc == 0 && got2 == 1 && engine_state(ctx) == ENGINE_STATE_PAUSED &&
           engine_position(ctx) == 0.0,
-          "32 reload: rc=%d loaded=%d state=%d pos=%.3f (reset to 0)",
+          "37 reload: rc=%d loaded=%d state=%d pos=%.3f (reset to 0)",
           rc, got2, engine_state(ctx), engine_position(ctx));
 
     return finish(ctx, "props");
