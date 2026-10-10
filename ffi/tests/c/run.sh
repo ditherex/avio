@@ -61,6 +61,17 @@ ffmpeg -hide_banner -loglevel error -y \
 [ -s "$FIX/playA.mp4" ] || fail "fixture $FIX/playA.mp4 missing/empty"
 [ -s "$FIX/playB.mp4" ] || fail "fixture $FIX/playB.mp4 missing/empty"
 echo "run.sh: fixtures $FIX/playA.mp4 + $FIX/playB.mp4"
+# mpv-integration pair: 2 s, 64x48 mpeg4 video + sine aac audio (same lavfi
+# generator family as mpv's own lavfi test inputs). Used by mpv_lavfi_complex
+# (composite A/V input) and mpv_track_selection (track-count semantics).
+ffmpeg -hide_banner -loglevel error -y \
+    -f lavfi -i "testsrc2=size=64x48:rate=25:duration=2" \
+    -f lavfi -i "sine=frequency=440:duration=2" \
+    -c:v mpeg4 -pix_fmt yuv420p -g 12 -sc_threshold 0 \
+    -c:a aac -shortest \
+    "$FIX/trackAV.mp4" || fail "fixture trackAV regen failed"
+[ -s "$FIX/trackAV.mp4" ] || fail "fixture $FIX/trackAV.mp4 missing/empty"
+echo "run.sh: fixture $FIX/trackAV.mp4 ($(stat -c%s "$FIX/trackAV.mp4") bytes)"
 
 # 4. LD_LIBRARY_PATH discovery — rediscovered every run, hardcoded nothing.
 #
@@ -202,7 +213,7 @@ done < <(cat "$ROOT"/target/debug/build/*/output 2>/dev/null)
 echo "run.sh: native link flags: ${NATIVE_LINK[*]:-<none found>}"
 
 # 5. Compile the harnesses against the generated header + fresh cdylib.
-for t in smoke props eof playlist node; do
+for t in smoke props eof playlist node mpv_lifetime mpv_file_loading mpv_lavfi_complex mpv_options mpv_track_selection; do
     "$CC_BIN" -std=c11 -Wall -Wextra -pthread -I"$ROOT/ffi/include" \
         "$HERE/$t.c" -o "$BIN/$t" \
         -L"$ROOT/target/debug" -lengine_ffi "${NATIVE_LINK[@]}" \
@@ -231,5 +242,24 @@ else
     LD_LIBRARY_PATH="$RUN_LP" timeout 120 \
         "$BIN/playlist" "$FIX/playA.mp4" "$FIX/playB.mp4" || fail "playlist exited $?"
 fi
+# mpv-integration ports (agent/portinteg): lifetime + file_loading take the
+# video-only fixture; lavfi_complex takes the A/V fixture; options takes the
+# video-only fixture (pause-alias row); track_selection takes both.
+run_one mpv_lifetime || fail "mpv_lifetime exited $?"
+run_one mpv_file_loading || fail "mpv_file_loading exited $?"
+if command -v stdbuf >/dev/null 2>&1; then
+    LD_LIBRARY_PATH="$RUN_LP" timeout 120 stdbuf -oL -eL \
+        "$BIN/mpv_lavfi_complex" "$FIX/trackAV.mp4" || fail "mpv_lavfi_complex exited $?"
+    LD_LIBRARY_PATH="$RUN_LP" timeout 120 stdbuf -oL -eL \
+        "$BIN/mpv_track_selection" "$FIX/smoke.mp4" "$FIX/trackAV.mp4" \
+        || fail "mpv_track_selection exited $?"
+else
+    LD_LIBRARY_PATH="$RUN_LP" timeout 120 \
+        "$BIN/mpv_lavfi_complex" "$FIX/trackAV.mp4" || fail "mpv_lavfi_complex exited $?"
+    LD_LIBRARY_PATH="$RUN_LP" timeout 120 \
+        "$BIN/mpv_track_selection" "$FIX/smoke.mp4" "$FIX/trackAV.mp4" \
+        || fail "mpv_track_selection exited $?"
+fi
+run_one mpv_options || fail "mpv_options exited $?"
 
-echo "run.sh: ALL C HARNESSES GREEN (smoke, props, eof, playlist, node)"
+echo "run.sh: ALL C HARNESSES GREEN (smoke, props, eof, playlist, node, mpv_lifetime, mpv_file_loading, mpv_lavfi_complex, mpv_options, mpv_track_selection)"
