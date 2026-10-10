@@ -125,9 +125,13 @@ int main(int argc, char **argv)
     }
 
     /* S4 wall clock (libmpv parity rows 13-14): global monotonic clock, not
-     * playback position. Two reads ordered; ns ~= us*1000; null ctx -> -1
-     * (documented divergence: mpv answers regardless of handle). */
+     * playback position. Warm up the process epoch first (the first read
+     * anchors it, so it can legitimately be 0), sleep past microsecond
+     * granularity, then assert ordered positive reads with ns ~= us*1000;
+     * null ctx -> -1 (documented divergence: mpv answers regardless). */
     {
+        engine_get_time_us(ctx);
+        sleep_ms(2);
         int64_t t_us = engine_get_time_us(ctx);
         int64_t t_ns = engine_get_time_ns(ctx);
         CHECK(t_us > 0 && t_ns > 0, "wall clock positive (us=%" PRId64 " ns=%" PRId64 ")",

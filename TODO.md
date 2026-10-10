@@ -14,6 +14,7 @@
 - [x] Committed C harnesses (`ffi/tests/c/run.sh`: smoke + props + eof ALL GREEN) — one-agent-sized, landed.
 - [x] ABI 0.7 blueprint (playlist + EOF auto-advance) — plan doc `docs/15-playlist-0-7.md` landed (mpv refs verified in-branch: `command.c:4722–4728`, `loadfile.c:2281–2294`).
 - [x] ABI 0.7 implementation (`agent/0-7-impl`): `PlaylistQueue` + kinds 13–14 + 5 externs + 4 commands + wait_event advance; `ENGINE_API_VERSION` 0.7; `ffi/tests/c/playlist.c` 33/33 + full §7 matrix green — sequenced hotspots, landed.
+- [x] libmpv parity S1–S4 (`agent/s1s4`, `docs/16-libmpv-parity.md` §2): introspection names + `del_property` + `command_argv` + wall clock (`core/src/event.rs` table, `core/src/clock.rs` epoch, 8 `engine-ffi` externs; Rust unit per slice + `smoke.c`/`props.c` extensions; full §7 matrix green) — sequenced hotspots, landed; S5+ open.
 - [x] CI workflow (`.github/workflows/ci.yml` + `cargo xtask ci-matrix`; not yet run on a runner) — one-agent-sized, landed.
 - [x] Design docs: audio (`08`), subtitles (`10`), Tier-1 fallback (`14`), ecosystem verdicts (`04-decisions.md` 2026-10) — landed, no code.
 

@@ -32,6 +32,7 @@ and `cargo test --workspace --no-default-features`.
 | Property write + unified getter + commands (`engine_set_property`, `engine_get_property`, `engine_command`; volume/speed/mute) | DONE (ABI 0.5, headless-verified) | `core/src/params.rs`, `ffi/src/lib.rs` (`do_play`/`do_pause`/`do_seek` internals, no extern re-entry) |
 | Typed property values + string properties (`engine_get_property_string` / `format` / `set_property_string` / `free`; `filename`/`path`/`media-title`/`format`/`video-codec`/`audio-codec`) | DONE (ABI 0.6, headless-verified) | `core/src/property.rs` (`PropertyValue`/`PropertyFormat`/`MediaInfo`), `ffi/src/lib.rs` (`engine_format_t`, `libc::malloc` strings, `MediaInfo` filled by `engine_load_file`) |
 | Playlist queue + EOF auto-advance (`engine_playlist_append/next/prev/clear/get`; `playlist-pos`/`playlist-count`; `playlist-next/prev/clear`, `loadfile` commands; advance inside `engine_wait_event`) | DONE (ABI 0.7, headless-verified) | `core/src/playlist.rs` (`PlaylistQueue`), `core/src/property.rs` (kinds 13–14, DOUBLE), `ffi/src/lib.rs` (`load_path` refactor, five externs, four command arms, stale-EOF guard), `ffi/tests/c/playlist.c` 33/33 |
+| libmpv parity S1–S4, 0.8-candidate (`engine_client_name/id`, `engine_event_name`; `engine_del_property`; `engine_command_argv`; `engine_get_time_us/ns`) | DONE (additive, headless-verified; `ENGINE_API_VERSION` stays 0.7 — minor bump at the 0.8 cut) | `core/src/event.rs` (`event_name` table), `core/src/clock.rs` (`monotonic_us/ns` epoch), `ffi/src/lib.rs` (8 externs, no new threads), `ffi/tests/c/smoke.c` + `props.c` extensions |
 | Event bus with overflow surfacing (`ENGINE_EVENT_QUEUE_OVERFLOW`) | DONE | `core/src/event.rs` |
 | Audio decode (`AudioDecoder`) | DONE | `decode/src/audio.rs` |
 | `AudioBackend` trait + `NullBackend` + negotiation types | DONE | `audio/` |
@@ -134,3 +135,15 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     (no behaviour change — smoke/props/eof still green), advance inside
     `engine_wait_event` with stale-EOF guard, `ENGINE_API_VERSION` 0.6→0.7;
     `ffi/tests/c/playlist.c` 33/33, full §7 matrix green.
+11. libmpv parity S1–S4 (`agent/s1s4`, `docs/16-libmpv-parity.md` §2): S1
+    introspection names (`engine_client_name` static `"avio-engine"`,
+    `engine_client_id` constant 1, `engine_event_name` kebab-case table over
+    the 9 `ENGINE_EVENT_*` codes in `core/src/event.rs`, unknown ⇒ NULL);
+    S2 `engine_del_property` (writable DOUBLE/FLAG reset to
+    `PlaybackParams` defaults, read-only/unknown/`pause` ⇒ `-6`, null
+    ctx ⇒ `-100`); S3 `engine_command_argv` (space-join + delegate to
+    `command` internals, null/empty/null-element ⇒ `-100`, Q1 pinned);
+    S4 `engine_get_time_us/ns` (process-wide `OnceLock<Instant>` epoch in
+    `core/src/clock.rs`, null ctx ⇒ `-1` divergence documented). Additive
+    only — no struct breaks, no new threads, no version bump (0.8 cut owns
+    it); `smoke.c` + `props.c` extensions, full §7 matrix green.
