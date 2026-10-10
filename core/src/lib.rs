@@ -23,10 +23,12 @@
 pub mod clock;
 pub mod error;
 pub mod event;
+pub mod log;
 pub mod node;
 pub mod params;
 pub mod playlist;
 pub mod property;
+pub mod protocols;
 pub mod state;
 pub mod sync;
 
@@ -35,6 +37,7 @@ pub mod sync;
 pub use clock::{monotonic_ns, monotonic_us, MediaClock};
 pub use error::EngineError;
 pub use event::{EngineEvent, EventBus, MaskError, event_name};
+pub use log::{DrainedLogs, LogEntry, LogLevel, LogMessage, LogRegistry, LogRequestError};
 pub use node::{
     chapters_to_node, event_node_id, event_node_name, event_to_node, media_info_to_node,
     node_map_overlay, property_node_name, tracks_to_node, ChapterInfo, EngineNode, NodeError,
@@ -45,6 +48,9 @@ pub use playlist::{PlaylistEntry, PlaylistQueue};
 pub use property::{
     value_for, value_for_typed, MediaInfo, PropertyChange, PropertyFormat, PropertyKind,
     PropertyRegistry, PropertyValue,
+};
+pub use protocols::{
+    ByteSource, ProtocolError, ProtocolHandler, ProtocolRegistry, split_scheme, validate_scheme,
 };
 pub use state::PlaybackState;
 pub use sync::{AudioSync, AvSync, ClockMaster, PtsQueue, TimedChunk};
