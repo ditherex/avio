@@ -2064,6 +2064,71 @@ pub extern "C" fn engine_backend_name(backend: engine_backend_t) -> *const c_cha
     s.as_ptr()
 }
 
+// ── Introspection names (libmpv parity S1) ───────────────────────────────────
+
+/// Static client name (mpv `mpv_client_name`, `client.h:408` analog).
+///
+/// Single-ctx model: every context reports the same static `"avio-engine"`
+/// (mpv gives each client a unique name; we have exactly one client per
+/// context, so the name is a constant). `ctx` is accepted for mpv call-shape
+/// parity and ignored — NULL-safe, still returns the static. The pointer is
+/// valid forever; never free it.
+#[no_mangle]
+pub extern "C" fn engine_client_name(_ctx: *const EngineCtx) -> *const c_char {
+    static NAME: Lazy<CString> = Lazy::new(|| CString::new("avio-engine").unwrap());
+    NAME.as_ptr()
+}
+
+/// Static client id (mpv `mpv_client_id`, `client.h:425` analog).
+///
+/// Single-ctx model: the id is the constant 1 (mpv ids are never 0 or
+/// negative, and never reused; with one client per context a constant
+/// satisfies both). `ctx` is accepted for mpv call-shape parity and ignored —
+/// NULL-safe, still returns 1.
+#[no_mangle]
+pub extern "C" fn engine_client_id(_ctx: *const EngineCtx) -> i64 {
+    1
+}
+
+/// Static symbolic name for an `ENGINE_EVENT_*` code (mpv `mpv_event_name`,
+/// `client.h:1392` analog).
+///
+/// Kebab-case names (`"file-loaded"`, `"seek-done"`, `"property-change"`,
+/// …); see [`engine_core::event_name`] for the full table. Returns NULL for
+/// unknown codes (mpv parity — never a placeholder). The pointer is valid
+/// forever; never free it.
+#[no_mangle]
+pub extern "C" fn engine_event_name(event_type: u32) -> *const c_char {
+    // One static per code: the table is fixed (9 events), so every returned
+    // pointer is stable forever. Keyed by the ENGINE_EVENT_* constants (not
+    // by the core table's strings) so a mistyped name fails the
+    // `event_name_matches_core_table` test rather than drifting silently.
+    static NONE: Lazy<CString> = Lazy::new(|| CString::new("none").unwrap());
+    static EOF: Lazy<CString> = Lazy::new(|| CString::new("end-of-file").unwrap());
+    static SHUTDOWN: Lazy<CString> = Lazy::new(|| CString::new("shutdown").unwrap());
+    static LOADED: Lazy<CString> = Lazy::new(|| CString::new("file-loaded").unwrap());
+    static SEEK: Lazy<CString> = Lazy::new(|| CString::new("seek-done").unwrap());
+    static WARNING: Lazy<CString> = Lazy::new(|| CString::new("warning").unwrap());
+    static ERROR: Lazy<CString> = Lazy::new(|| CString::new("error").unwrap());
+    static OVERFLOW: Lazy<CString> =
+        Lazy::new(|| CString::new("queue-overflow").unwrap());
+    static PROP: Lazy<CString> =
+        Lazy::new(|| CString::new("property-change").unwrap());
+    let s = match event_type {
+        ENGINE_EVENT_NONE => &*NONE,
+        ENGINE_EVENT_END_OF_FILE => &*EOF,
+        ENGINE_EVENT_SHUTDOWN => &*SHUTDOWN,
+        ENGINE_EVENT_FILE_LOADED => &*LOADED,
+        ENGINE_EVENT_SEEK_DONE => &*SEEK,
+        ENGINE_EVENT_WARNING => &*WARNING,
+        ENGINE_EVENT_ERROR => &*ERROR,
+        ENGINE_EVENT_QUEUE_OVERFLOW => &*OVERFLOW,
+        ENGINE_EVENT_PROPERTY_CHANGED => &*PROP,
+        _ => return std::ptr::null(),
+    };
+    s.as_ptr()
+}
+
 // ── ABI 0.5 tests ────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -2358,6 +2423,57 @@ mod tests {
             assert_eq!(engine_command(ctx_ptr, cmd.as_ptr()), 0);
             assert_eq!(engine_get_property(ctx_ptr, CString::new("mute").unwrap().as_ptr()), 1.0);
         }
+    }
+
+    // ── libmpv parity S1: introspection names ──────────────────────────────
+
+    #[test]
+    fn event_name_matches_core_table() {
+        // Every ENGINE_EVENT_* constant resolves to the core table's string;
+        // unknown codes give NULL (mpv `mpv_event_name` parity).
+        let codes = [
+            ENGINE_EVENT_NONE,
+            ENGINE_EVENT_END_OF_FILE,
+            ENGINE_EVENT_SHUTDOWN,
+            ENGINE_EVENT_FILE_LOADED,
+            ENGINE_EVENT_SEEK_DONE,
+            ENGINE_EVENT_WARNING,
+            ENGINE_EVENT_ERROR,
+            ENGINE_EVENT_QUEUE_OVERFLOW,
+            ENGINE_EVENT_PROPERTY_CHANGED,
+        ];
+        for code in codes {
+            let ptr = engine_event_name(code);
+            assert!(!ptr.is_null(), "code {code} must resolve");
+            let got = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+            assert_eq!(
+                Some(got.as_str()),
+                engine_core::event_name(code),
+                "FFI/core table drift at code {code}"
+            );
+            // Pointers are static: repeated calls return the same address.
+            assert_eq!(engine_event_name(code), ptr);
+        }
+        assert!(engine_event_name(9).is_null());
+        assert!(engine_event_name(999).is_null());
+        assert!(engine_event_name(u32::MAX).is_null());
+    }
+
+    #[test]
+    fn client_name_and_id_are_static() {
+        let ctx = bare_ctx();
+        let ptr: *const EngineCtx = &ctx;
+        let name = unsafe { CStr::from_ptr(engine_client_name(ptr)) }
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(name, "avio-engine");
+        // NULL-safe: no per-client state, the static answers anyway.
+        let null_name = unsafe { CStr::from_ptr(engine_client_name(std::ptr::null())) }
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(null_name, "avio-engine");
+        assert_eq!(engine_client_id(ptr), 1);
+        assert_eq!(engine_client_id(std::ptr::null()), 1);
     }
 
     // ── ABI 0.6 tests ────────────────────────────────────────────────────

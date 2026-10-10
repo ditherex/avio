@@ -33,7 +33,7 @@ pub mod sync;
 
 pub use clock::MediaClock;
 pub use error::EngineError;
-pub use event::{EngineEvent, EventBus};
+pub use event::{EngineEvent, EventBus, event_name};
 pub use params::PlaybackParams;
 pub use playlist::{PlaylistEntry, PlaylistQueue};
 pub use property::{

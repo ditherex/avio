@@ -67,6 +67,32 @@ pub enum EngineEvent {
     Shutdown,
 }
 
+/// Static introspection name for an `ENGINE_EVENT_*` code (mpv
+/// `mpv_event_name`, `client.h:1392` analog).
+///
+/// Codes are the `ENGINE_EVENT_*` discriminants declared alongside the C
+/// event struct in `engine-ffi` (`ffi/src/lib.rs`: 0 `NONE`, 1
+/// `END_OF_FILE`, 2 `SHUTDOWN`, 3 `FILE_LOADED`, 4 `SEEK_DONE`, 5 `WARNING`,
+/// 6 `ERROR`, 7 `QUEUE_OVERFLOW`, 8 `PROPERTY_CHANGED`). Names are kebab-case
+/// of our constant suffixes (note `seek-done`: mpv's deprecated-adjacent
+/// `SEEK` is `"seek"`, but our event reports completion only). Returns `None`
+/// for unknown codes; the FFI layer maps that to NULL (mpv `:1392` parity:
+/// unknown ⇒ NULL, never a placeholder).
+pub fn event_name(event_type: u32) -> Option<&'static str> {
+    match event_type {
+        0 => Some("none"),
+        1 => Some("end-of-file"),
+        2 => Some("shutdown"),
+        3 => Some("file-loaded"),
+        4 => Some("seek-done"),
+        5 => Some("warning"),
+        6 => Some("error"),
+        7 => Some("queue-overflow"),
+        8 => Some("property-change"),
+        _ => None,
+    }
+}
+
 /// Thread-safe event bus backed by a bounded MPSC channel.
 pub struct EventBus {
     tx: Sender<EngineEvent>,
@@ -176,5 +202,28 @@ mod tests {
     fn empty_bus_returns_none() {
         let bus = EventBus::new(4);
         assert!(bus.try_recv().is_none());
+    }
+
+    #[test]
+    fn event_name_covers_all_current_events() {
+        // Table must cover every ENGINE_EVENT_* code (ffi/src/lib.rs) and
+        // return None (FFI NULL) for anything else.
+        let table = [
+            (0, "none"),
+            (1, "end-of-file"),
+            (2, "shutdown"),
+            (3, "file-loaded"),
+            (4, "seek-done"),
+            (5, "warning"),
+            (6, "error"),
+            (7, "queue-overflow"),
+            (8, "property-change"),
+        ];
+        for (code, want) in table {
+            assert_eq!(event_name(code), Some(want), "code {code}");
+        }
+        assert_eq!(event_name(9), None);
+        assert_eq!(event_name(100), None);
+        assert_eq!(event_name(u32::MAX), None);
     }
 }

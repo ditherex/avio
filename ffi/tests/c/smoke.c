@@ -23,6 +23,23 @@ int main(int argc, char **argv)
     if (ctx == NULL)
         return 1;
 
+    /* S1 introspection names (libmpv parity rows 4/5/35): statics, no file
+     * needed. client_name/id are single-ctx constants; event_name covers the
+     * 9 ENGINE_EVENT_* codes and is NULL for anything else. */
+    const char *cname = engine_client_name(ctx);
+    CHECK(cname != NULL && strcmp(cname, "avio-engine") == 0,
+          "client_name=\"%s\" (want \"avio-engine\")", cname ? cname : "(null)");
+    CHECK(engine_client_id(ctx) == 1, "client_id==1 (got %" PRId64 ")",
+          engine_client_id(ctx));
+    const char *ename = engine_event_name(ENGINE_EVENT_FILE_LOADED);
+    CHECK(ename != NULL && strcmp(ename, "file-loaded") == 0,
+          "event_name(FILE_LOADED)=\"%s\"", ename ? ename : "(null)");
+    CHECK(engine_event_name(ENGINE_EVENT_PROPERTY_CHANGED) != NULL &&
+          strcmp(engine_event_name(ENGINE_EVENT_PROPERTY_CHANGED),
+                 "property-change") == 0,
+          "event_name(PROPERTY_CHANGED)=\"property-change\"");
+    CHECK(engine_event_name(9999) == NULL, "event_name(9999)==NULL");
+
     CHECK(engine_load_file(ctx, path) == 0, "load %s rc=0", path);
 
     double dur = -1.0;

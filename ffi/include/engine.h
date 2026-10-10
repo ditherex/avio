@@ -668,6 +668,38 @@ const char *engine_last_error(const struct engine_ctx *ctx);
  */
 const char *engine_backend_name(engine_backend_t backend);
 
+/**
+ * Static client name (mpv `mpv_client_name`, `client.h:408` analog).
+ *
+ * Single-ctx model: every context reports the same static `"avio-engine"`
+ * (mpv gives each client a unique name; we have exactly one client per
+ * context, so the name is a constant). `ctx` is accepted for mpv call-shape
+ * parity and ignored — NULL-safe, still returns the static. The pointer is
+ * valid forever; never free it.
+ */
+const char *engine_client_name(const struct engine_ctx *_ctx);
+
+/**
+ * Static client id (mpv `mpv_client_id`, `client.h:425` analog).
+ *
+ * Single-ctx model: the id is the constant 1 (mpv ids are never 0 or
+ * negative, and never reused; with one client per context a constant
+ * satisfies both). `ctx` is accepted for mpv call-shape parity and ignored —
+ * NULL-safe, still returns 1.
+ */
+int64_t engine_client_id(const struct engine_ctx *_ctx);
+
+/**
+ * Static symbolic name for an `ENGINE_EVENT_*` code (mpv `mpv_event_name`,
+ * `client.h:1392` analog).
+ *
+ * Kebab-case names (`"file-loaded"`, `"seek-done"`, `"property-change"`,
+ * …); see [`engine_core::event_name`] for the full table. Returns NULL for
+ * unknown codes (mpv parity — never a placeholder). The pointer is valid
+ * forever; never free it.
+ */
+const char *engine_event_name(uint32_t event_type);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus
