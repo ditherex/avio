@@ -10,11 +10,9 @@
 > Run it first. If it fails, the environment drifted — diagnose before writing code.
 >
 > **mpv reference location:** `../mpv/` (sibling of the repo, shared by all
-> worktrees). **This draft was written with `../mpv` absent** (env
-> re-provision in progress) — every mpv citation below is marked
-> **[TODO-verify]** and must be confirmed against the cited file/line before
-> the implementing PR merges. Line numbers come from the 0.6 roadmap
-> (`12-master-plan-0-6.md` Part 1) and prior docs, not from a fresh read.
+> worktrees). Citations below were **verified** against the sibling checkout
+> on 2026-10-10 (implementing branch `agent/0-7-impl`); corrected line
+> numbers replace the stale 0.6-roadmap numbers from the first draft.
 >
 > **Scope discipline:** docs ONLY in the plan's own branch
 > (`agent/0-7-plan`); the implementing agent owns the sequenced hotspots
@@ -56,12 +54,12 @@ All of this is **headless-testable** — no GPU or display server needed.
 
 ## Step 1 — Survey: the mpv model (verify each line when `../mpv` lands)
 
-| mpv piece | location **[TODO-verify]** | what it tells us |
+| mpv piece | location (verified 2026-10-10) | what it tells us |
 |---|---|---|
-| EOF → next file | `playloop.c:912` (`STATUS_EOF` handling) | EOF is a *drained* signal (final frame presented first — our `handle_eof_marker` already mirrors this via `video.c:1092-1121`), and the core — not the video driver — decides what plays next |
-| Playlist property table | `player/command.c:4682–4686` | `playlist-pos` / `playlist-count` scalar properties and their exact spellings/edge values (`-1` when empty — confirm) |
-| Playlist-change events | `player/command.c:4874–4888` | what mpv emits on playlist mutation (`MP_EVENT_CHANGE_PLAYLIST` family) — **assigned to 0.8**, see §9 |
-| Client event surface | `player/client.c` (`mpv_event`, `mpv_wait_event`) | `wait_event` stays a pure dequeue in mpv; our advance-inside-`wait_event` (§4) is a *documented divergence* forced by the no-new-threads rule, not mpv parity |
+| EOF → next file | `player/loadfile.c:2281–2294` (`run_playloop`: `stop_play == AT_END_OF_FILE` → `mp_next_file(+1)` → `play_current_file`); `STATUS_EOF` sites `player/playloop.c:144/848/927` (drained-signal plumbing) | EOF is a *drained* signal (final frame presented first — our `handle_eof_marker` already mirrors this), and the core — not the video driver — decides what plays next |
+| Playlist property table | `player/command.c:4722–4728` | `playlist-pos` / `playlist-pos-1` / `playlist-current-pos` / `playlist-playing-pos` scalar properties; `playlist-count` is an alias of `playlist/count` (line 4728). Empty-pos is `-1`: `mp_property_playlist_pos_x` returns `pos < 0 ? -1 : pos + base` (`command.c:3655–3660`), and `playlist_entry_to_index` returns `-1` for NULL/not-on-list (`common/playlist.c:378–383`) — confirmed |
+| Playlist-change events | `player/command.c:4929–4931` (notify table; event enum `player/command.h:111`) | what mpv emits on playlist mutation (`MP_EVENT_CHANGE_PLAYLIST` family) — **assigned to 0.8**, see §9 |
+| Client event surface | `player/client.c` (`append_event`/`send_event` ringbuffer, `mpv_wait_event`) | `wait_event` stays a pure dequeue in mpv; our advance-inside-`wait_event` (§4) is a *documented divergence* forced by the no-new-threads rule, not mpv parity |
 
 Design consequences taken from this survey:
 
@@ -85,7 +83,7 @@ Design consequences taken from this survey:
 //!
 //! Control-plane only: owned by `EngineCtx` (`ffi/src/lib.rs`), never shared
 //! with the decode/render threads. mpv reference: playlist core behind
-//! `player/command.c:4682-4686` **[TODO-verify]**.
+//! `player/command.c:4722-4728` (verified 2026-10-10).
 
 /// One playlist entry: the path exactly as handed to append/load.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,10 +174,12 @@ exactly like `volume`/`speed`/`mute` do (plan 11, Step 7a).
 pub enum PropertyKind {
     // … 1–12 unchanged …
     /// Current playlist index as f64, -1.0 when the queue is empty
-    /// (mpv `playlist-pos`, `command.c:4682-4686` **[TODO-verify]**).
+    /// (mpv `playlist-pos`, `command.c:4722-4728`; empty → -1 confirmed at
+    /// `command.c:3655-3660`).
     PlaylistPos = 13,
     /// Number of playlist entries as f64, 0.0 when empty
-    /// (mpv `playlist-count` **[TODO-verify]**).
+    /// (mpv `playlist-count`, alias of `playlist/count`,
+    /// `command.c:4728` — verified).
     PlaylistCount = 14,
 }
 ```
@@ -682,7 +682,7 @@ ships a complete playlist:
 |---|---|---|
 | current index / length | `playlist-pos` / `playlist-count` (DOUBLE, observe-able) | unchanged |
 | entry paths | `engine_playlist_get(i, out)` (0.6 malloc contract) | plus `playlist` list property (NODE) |
-| boundary signalling | `EndOfFile` → `FileLoaded` composition (§4b) | plus dedicated playlist-changed event (`command.c:4874–4888` analog **[TODO-verify]**) |
+| boundary signalling | `EndOfFile` → `FileLoaded` composition (§4b) | plus dedicated playlist-changed event (`MP_EVENT_CHANGE_PLAYLIST`, `command.c:4929–4931` analog) |
 | metadata map | — (0.6 scalar strings only) | `metadata` property (needs NODE/list) |
 | chapters / track-list | — | chapter/track properties + seek-to-chapter |
 | shuffle / loop | — (`playlist-shuffle`, `loop-playlist` deferred) | decide per mpv semantics then |
@@ -699,7 +699,7 @@ layout, it has crossed into 0.8 — split the PR.
 |---|---|
 | `ENGINE_FORMAT_NODE` + `playlist` list property | 0.8 |
 | `metadata` key-value map property | 0.8 (needs NODE/list) |
-| Dedicated playlist-changed event | 0.8 (`command.c:4874–4888` **[TODO-verify]**) |
+| Dedicated playlist-changed event | 0.8 (`MP_EVENT_CHANGE_PLAYLIST`, `command.c:4929–4931` / `command.h:111`) |
 | `playlist-shuffle`, `loop-playlist` | 0.8 (needs shuffle RNG + loop-mode semantics) |
 | Skip-broken-entry on advance failure (0.7 stops in `Error`, §6) | 0.8 or NEVER — decide in `04-decisions.md` with mpv evidence |
 | Frame-generation guard for cross-session release (§4e) | hardening pass (pre-existing class, not 0.7's to fix) |
@@ -712,15 +712,17 @@ layout, it has crossed into 0.8 — split the PR.
 
 ## Step 10 — Open questions (resolve before / during implementation)
 
-1. **[TODO-verify mpv]** Exact `playlist-pos`/`playlist-count` spellings and
-   empty-queue values (`command.c:4682–4686`): is empty-pos really `-1`, and
-   are there sibling scalars in that range (e.g. a current-path property)
-   that 0.7 should mirror for free?
-2. **[TODO-verify mpv]** `STATUS_EOF` advance site (`playloop.c:912`): does
-   mpv advance on the same drained-EOF signal our `handle_eof_marker`
-   implements, or does it keep a separate keep-playing window (gapless
-   pre-roll)? If the latter, file it as a 0.8 gap — 0.7 accepts a
-   demux-open gap between entries.
+1. **[Verified 2026-10-10]** `playlist-pos`/`playlist-count` spellings and
+   empty-queue values (`command.c:4722–4728`): empty-pos is `-1`
+   (`mp_property_playlist_pos_x`, `command.c:3655–3660`; `playlist-count` is
+   an alias of `playlist/count`). Sibling scalars in range (`playlist-pos-1`,
+   `playlist-current-pos`, `playlist-playing-pos`) are 0.8 candidates, not
+   mirrored in 0.7.
+2. **[Verified 2026-10-10]** `STATUS_EOF` advance site: mpv advances in
+   `run_playloop` (`player/loadfile.c:2281–2294`), on the drained-EOF signal
+   our `handle_eof_marker` implements — no separate keep-playing window, so
+   no gapless pre-roll gap to file. 0.7 still accepts a demux-open gap
+   between entries (synchronous open inside `wait_event`, §4b).
 3. `next`/`prev` while `Seeking`: `load_path` shuts down the session
    mid-seek (same as `engine_load_file` today — `can_load` includes
    `Seeking`). Keep, or return `-5` until `SEEK_DONE`? Recommend keep
@@ -737,8 +739,8 @@ layout, it has crossed into 0.8 — split the PR.
 
 ## Implementation order (checklist for the implementing agent)
 
-- [ ] Baseline green + `../mpv` present; verify every **[TODO-verify]** above,
-      correct the doc first if a citation is wrong.
+- [x] Baseline green + `../mpv` present; every draft **[TODO-verify]**
+      corrected in-branch (2026-10-10; see header note).
 - [ ] `core/src/playlist.rs` + unit tests (`cargo test -p engine-core`).
 - [ ] `core/src/property.rs`: kinds 13–14, `from_name`, threaded-through
       `value_for`/`value_for_typed` (+ test updates).
