@@ -9,9 +9,20 @@ Cursor, Copilot, Jules, Gemini CLI). Keep this file short; details live in
 From-scratch media engine in Rust, **stable C ABI (`ffi/include/engine.h`) is
 the product** (see the Philosophy section of `README.md`, `docs/01-master-plan.md`). Rust is an
 implementation detail. Product shape = libmpv-only library; player frontends
-are out of scope (`docs/04-decisions.md:20-29`).
+are out of scope (the "Product shape = libmpv-style library" entry in `docs/04-decisions.md`).
 
 ## First thing on a fresh box / after env reset
+
+0. Clone (private repo — token first; skip if already checked out):
+
+```sh
+git config --global credential.https://git.bangersys.xyz.helper store
+printf 'protocol=https\nhost=git.bangersys.xyz\nusername=bangersys\npassword=%s\n\n' \
+  "$GITEA_TOKEN" | git credential approve   # token from your forge account; never commit/print it
+git clone https://git.bangersys.xyz/bangersys/avio.git && cd avio
+```
+
+1. Provision:
 
 ```sh
 ./scripts/bootstrap.sh
@@ -19,8 +30,18 @@ are out of scope (`docs/04-decisions.md:20-29`).
 
 This installs the Rust toolchain (rustup stable), native libs (nix),
 writes the machine-specific `.cargo/config.toml` (gitignored), clones the
-mpv reference to `../mpv`, and runs the baseline check. ~5–15 min first run,
-idempotent — safe to re-run. Details: `scripts/README.md`.
+mpv reference to `../mpv`, and runs the baseline check. ~5–15 min first run
+(longer with cold compile cache), idempotent — safe to re-run.
+Details: `scripts/README.md`.
+
+Every new shell needs the env: `source /tmp/avio-env.sh`
+(regenerate with `./scripts/setup-cargo-config.sh` if it is missing).
+
+Supported environment: Replit/NixOS Linux x86_64 with nix + network.
+Elsewhere (macOS/Windows/local Linux) `bootstrap.sh` fails at `nix-env` —
+install the native libs by hand (`docs/03-environment.md` versions; Windows
+plan: `docs/archive/11-windows-workstation.md`), then run
+`setup-cargo-config.sh`, `setup-mpv.sh`, `verify.sh` individually.
 
 If `bootstrap.sh` just ran green, **do not reinstall anything**
 (see `docs/03-environment.md:3-7`).
@@ -36,7 +57,7 @@ If `bootstrap.sh` just ran green, **do not reinstall anything**
   must too.
 - Headless VM: no GPU, no display, no lavapipe ICD. Validate at
   **compile/link + headless-test level only**. Never attempt on-screen
-  presentation or VAAPI decode here (`docs/03-environment.md:43-46`).
+  presentation or VAAPI decode here (the "Hardware reality" section of `docs/03-environment.md`).
 - mpv reference source is at `../mpv/` (sibling of this repo, cloned by
   `scripts/setup-mpv.sh`). Headers say what is *legal*; mpv usage says what
   is *correct*. Never re-derive color/interop logic from headers alone.
@@ -63,8 +84,9 @@ cargo xtask check-header  # must be green before stopping
 2. `docs/02-current-state.md` — what is real vs not real right now
 3. `docs/09-master-plan-status.md` — authoritative gap list
 4. `docs/04-decisions.md` — why (newest first)
-5. `docs/05-next-steps.md` — ordered work plan; executable blueprints:
-   `docs/11-next-feature-plan.md` (ABI 0.5), `docs/12-master-plan-0-6.md` (0.6)
+5. `docs/05-next-steps.md` — ordered work plan. `docs/11-next-feature-plan.md`
+   (0.5) and `docs/12-master-plan-0-6.md` (0.6) are DONE — read as history;
+   next is ABI 0.7 playlist (no blueprint yet — write it first).
 6. `docs/03-environment.md` + `docs/08-audio-design.md` +
    `docs/10-subtitle-design.md` as needed
 
@@ -76,7 +98,8 @@ cargo xtask check-header  # must be green before stopping
    + `docs/09-master-plan-status.md`. Half-written uncompiled files with no
    note are the most expensive thing to inherit.
 3. Keep changes focused; one threading model (`ffi/src/playback.rs`); error
-   convention = return codes + `engine_last_error` (`docs/04-decisions.md:35-37`).
+   convention = return codes + `engine_last_error` (the "§8 open decisions
+   ratified" entry in `docs/04-decisions.md`).
 
 ## Parallel agents (many agents, one repo)
 
