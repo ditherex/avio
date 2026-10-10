@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 
 use crate::clock::MediaClock;
+use crate::params::PlaybackParams;
 use crate::state::PlaybackState;
 
 /// A property that can be observed. Discriminants are stable C codes
@@ -25,15 +26,24 @@ pub enum PropertyKind {
     /// Playback state as an `ENGINE_STATE_*` code (`engine_state`, mpv
     /// `pause` / `core-idle`).
     State = 3,
+    /// Soft-volume level 0.0–200.0, default 100.0 (mpv `volume`).
+    Volume = 4,
+    /// Playback speed multiplier (mpv `speed`).
+    Speed = 5,
+    /// Mute flag as 0.0/1.0 (mpv `mute`).
+    Mute = 6,
 }
 
 impl PropertyKind {
     /// Resolve a property name (mpv property strings like `"time-pos"`).
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
-            "position" => Some(Self::Position),
+            "position" | "time-pos" => Some(Self::Position),
             "duration" => Some(Self::Duration),
             "state" => Some(Self::State),
+            "volume" => Some(Self::Volume),
+            "speed" | "playback-speed" => Some(Self::Speed),
+            "mute" => Some(Self::Mute),
             _ => None,
         }
     }
@@ -54,6 +64,7 @@ pub fn value_for(
     clock: &MediaClock,
     state: &PlaybackState,
     duration_us: Option<i64>,
+    params: &PlaybackParams,
 ) -> f64 {
     match kind {
         PropertyKind::Position => {
@@ -74,6 +85,15 @@ pub fn value_for(
             _ => -1.0,
         },
         PropertyKind::State => state.to_c_code() as f64,
+        PropertyKind::Volume => params.volume,
+        PropertyKind::Speed => params.speed,
+        PropertyKind::Mute => {
+            if params.mute {
+                1.0
+            } else {
+                0.0
+            }
+        }
     }
 }
 
@@ -141,10 +161,11 @@ impl PropertyRegistry {
         clock: &MediaClock,
         state: &PlaybackState,
         duration_us: Option<i64>,
+        params: &PlaybackParams,
     ) -> Vec<PropertyChange> {
         let mut changes = Vec::new();
         for (id, (kind, last)) in self.observers.iter_mut() {
-            let value = value_for(*kind, clock, state, duration_us);
+            let value = value_for(*kind, clock, state, duration_us, params);
             // A fresh observer (`last` is NaN) always emits; afterwards, emit
             // only on an actual bit-wise change. `value` is never NaN itself
             // (`value_for` returns finite values), so comparing bits is exact.
@@ -182,13 +203,15 @@ mod tests {
         let (clock, state, duration_us) = fresh();
         let mut reg = PropertyRegistry::new();
         assert!(reg.observe(1, PropertyKind::State));
-        let changes = reg.pump(&clock, &state, duration_us);
+        let changes = reg.pump(&clock, &state, duration_us, &PlaybackParams::default());
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].id, 1);
         assert_eq!(changes[0].kind, PropertyKind::State);
         assert_eq!(changes[0].value, PlaybackState::Idle.to_c_code() as f64);
         // Second pump: value unchanged -> no duplicate event.
-        assert!(reg.pump(&clock, &state, duration_us).is_empty());
+        assert!(reg
+            .pump(&clock, &state, duration_us, &PlaybackParams::default())
+            .is_empty());
     }
 
     #[test]
@@ -196,12 +219,22 @@ mod tests {
         let (clock, mut state, duration_us) = fresh();
         let mut reg = PropertyRegistry::new();
         reg.observe(1, PropertyKind::State);
-        assert_eq!(reg.pump(&clock, &state, duration_us).len(), 1);
+        assert_eq!(
+            reg.pump(&clock, &state, duration_us, &PlaybackParams::default())
+                .len(),
+            1
+        );
         state = PlaybackState::Paused;
         // Changed -> event.
-        assert_eq!(reg.pump(&clock, &state, duration_us).len(), 1);
+        assert_eq!(
+            reg.pump(&clock, &state, duration_us, &PlaybackParams::default())
+                .len(),
+            1
+        );
         // Unchanged -> no event.
-        assert!(reg.pump(&clock, &state, duration_us).is_empty());
+        assert!(reg
+            .pump(&clock, &state, duration_us, &PlaybackParams::default())
+            .is_empty());
     }
 
     #[test]
@@ -213,11 +246,11 @@ mod tests {
         let state = PlaybackState::Playing;
         let mut reg = PropertyRegistry::new();
         reg.observe(1, PropertyKind::Position);
-        let changes = reg.pump(&clock, &state, Some(10_000_000));
+        let changes = reg.pump(&clock, &state, Some(10_000_000), &PlaybackParams::default());
         assert_eq!(changes[0].value, 3.0);
         // Clamped to duration.
         clock.seek(Duration::from_secs(99));
-        let changes = reg.pump(&clock, &state, Some(10_000_000));
+        let changes = reg.pump(&clock, &state, Some(10_000_000), &PlaybackParams::default());
         assert_eq!(changes[0].value, 10.0);
     }
 
@@ -226,9 +259,9 @@ mod tests {
         let (clock, state, _) = fresh();
         let mut reg = PropertyRegistry::new();
         reg.observe(1, PropertyKind::Duration);
-        let changes = reg.pump(&clock, &state, None);
+        let changes = reg.pump(&clock, &state, None, &PlaybackParams::default());
         assert_eq!(changes[0].value, -1.0);
-        let changes = reg.pump(&clock, &state, Some(5_500_000));
+        let changes = reg.pump(&clock, &state, Some(5_500_000), &PlaybackParams::default());
         assert_eq!(changes[0].value, 5.5);
     }
 
@@ -240,12 +273,14 @@ mod tests {
         reg.observe(2, PropertyKind::State);
         assert_eq!(reg.unobserve(1), 1);
         state = PlaybackState::Playing;
-        let changes = reg.pump(&clock, &state, duration_us);
+        let changes = reg.pump(&clock, &state, duration_us, &PlaybackParams::default());
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].id, 2);
         // Id 0 removes all.
         assert_eq!(reg.unobserve(0), 1);
-        assert!(reg.pump(&clock, &state, duration_us).is_empty());
+        assert!(reg
+            .pump(&clock, &state, duration_us, &PlaybackParams::default())
+            .is_empty());
     }
 
     #[test]
@@ -259,8 +294,47 @@ mod tests {
     #[test]
     fn from_name_recognises_supported_properties() {
         assert_eq!(PropertyKind::from_name("position"), Some(PropertyKind::Position));
+        assert_eq!(PropertyKind::from_name("time-pos"), Some(PropertyKind::Position));
         assert_eq!(PropertyKind::from_name("duration"), Some(PropertyKind::Duration));
         assert_eq!(PropertyKind::from_name("state"), Some(PropertyKind::State));
-        assert_eq!(PropertyKind::from_name("volume"), None);
+        assert_eq!(PropertyKind::from_name("volume"), Some(PropertyKind::Volume));
+        assert_eq!(PropertyKind::from_name("speed"), Some(PropertyKind::Speed));
+        assert_eq!(
+            PropertyKind::from_name("playback-speed"),
+            Some(PropertyKind::Speed)
+        );
+        assert_eq!(PropertyKind::from_name("mute"), Some(PropertyKind::Mute));
+        assert_eq!(PropertyKind::from_name("nonexistent"), None);
+    }
+
+    #[test]
+    fn volume_speed_mute_values_come_from_params() {
+        let (clock, state, duration_us) = fresh();
+        let params = PlaybackParams {
+            volume: 75.0,
+            speed: 2.0,
+            mute: true,
+        };
+        assert_eq!(
+            value_for(PropertyKind::Volume, &clock, &state, duration_us, &params),
+            75.0
+        );
+        assert_eq!(
+            value_for(PropertyKind::Speed, &clock, &state, duration_us, &params),
+            2.0
+        );
+        assert_eq!(
+            value_for(PropertyKind::Mute, &clock, &state, duration_us, &params),
+            1.0
+        );
+        let unmuted = PlaybackParams::default();
+        assert_eq!(
+            value_for(PropertyKind::Volume, &clock, &state, duration_us, &unmuted),
+            100.0
+        );
+        assert_eq!(
+            value_for(PropertyKind::Mute, &clock, &state, duration_us, &unmuted),
+            0.0
+        );
     }
 }

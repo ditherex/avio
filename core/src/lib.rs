@@ -23,6 +23,7 @@
 pub mod clock;
 pub mod error;
 pub mod event;
+pub mod params;
 pub mod property;
 pub mod state;
 pub mod sync;
@@ -32,6 +33,7 @@ pub mod sync;
 pub use clock::MediaClock;
 pub use error::EngineError;
 pub use event::{EngineEvent, EventBus};
+pub use params::PlaybackParams;
 pub use property::{value_for, PropertyChange, PropertyKind, PropertyRegistry};
 pub use state::PlaybackState;
 pub use sync::{AudioSync, AvSync, ClockMaster, PtsQueue, TimedChunk};
