@@ -44,7 +44,7 @@ plan: `docs/archive/11-windows-workstation.md`), then run
 `setup-cargo-config.sh`, `setup-mpv.sh`, `verify.sh` individually.
 
 If `bootstrap.sh` just ran green, **do not reinstall anything**
-(see `docs/03-environment.md:3-7`).
+(see "Current status" in `docs/03-environment.md`).
 
 ## Environment facts (do not re-derive)
 
