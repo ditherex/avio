@@ -23,6 +23,7 @@
 pub mod clock;
 pub mod error;
 pub mod event;
+pub mod node;
 pub mod params;
 pub mod playlist;
 pub mod property;
@@ -34,6 +35,11 @@ pub mod sync;
 pub use clock::MediaClock;
 pub use error::EngineError;
 pub use event::{EngineEvent, EventBus};
+pub use node::{
+    chapters_to_node, event_node_id, event_node_name, event_to_node, media_info_to_node,
+    node_map_overlay, property_node_name, tracks_to_node, ChapterInfo, EngineNode, NodeError,
+    TrackInfo, TrackKind, MAX_NODE_DEPTH, NODE_KEY_EVENT, NODE_KEY_EVENT_ID,
+};
 pub use params::PlaybackParams;
 pub use playlist::{PlaylistEntry, PlaylistQueue};
 pub use property::{
