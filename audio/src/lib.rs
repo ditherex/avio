@@ -24,11 +24,19 @@
 //! # Status
 //!
 //! The trait, negotiation types, and the headless [`NullBackend`] are implemented
-//! and unit-tested here. The platform backends (PipeWire/WASAPI/AUHAL) are Phase 5
-//! and hardware-gated; their lifetime lives in the C ABI layer (`engine_audio_*`,
-//! sketched in `docs/08-audio-design.md` §5).
+//! and unit-tested here. The interim audible backend ([`CpalBackend`], behind
+//! the `cpal-output` cargo feature, default OFF) drives the default output
+//! device via cpal with rubato device-rate resampling. The per-platform native
+//! backends (PipeWire/WASAPI/AUHAL) are Phase 5 and hardware-gated; their
+//! lifetime lives in the C ABI layer (`engine_audio_*`, sketched in
+//! `docs/08-audio-design.md` §5).
 
 #![deny(unsafe_op_in_unsafe_fn)]
+
+#[cfg(feature = "cpal-output")]
+mod cpal_backend;
+#[cfg(feature = "cpal-output")]
+pub use cpal_backend::{probe_output_devices, CpalBackend};
 
 use engine_core::EngineError;
 use engine_decode::AudioFrame;
@@ -52,6 +60,12 @@ pub enum AudioError {
     /// The requested format cannot be produced by this backend.
     #[error("unsupported audio format {0}")]
     UnsupportedFormat(String),
+
+    /// A device control operation failed (pause/resume on a live stream).
+    /// Push backends whose hardware cannot pause surface it here so the
+    /// caller can emulate pause via `reset`; see `AudioBackend::set_pause`.
+    #[error("audio control failed: {0}")]
+    Control(String),
 }
 
 impl From<AudioError> for EngineError {
