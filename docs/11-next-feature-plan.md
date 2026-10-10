@@ -465,7 +465,7 @@ fn set_property(&mut self, name: &str, value: f64) -> c_int {
     match name {
         "volume" => {
             if !(0.0..=200.0).contains(&value) {
-                let e = EngineError::Other("volume out of range [0, 200]".into());
+                let e = EngineError::Other(anyhow::anyhow!("volume out of range [0, 200]"));
                 self.set_error(&e); return e.c_code();
             }
             self.params.lock().volume = value;
@@ -474,7 +474,7 @@ fn set_property(&mut self, name: &str, value: f64) -> c_int {
         }
         "speed" | "playback-speed" => {
             if !(0.01..=100.0).contains(&value) {
-                let e = EngineError::Other("speed out of range [0.01, 100]".into());
+                let e = EngineError::Other(anyhow::anyhow!("speed out of range [0.01, 100]"));
                 self.set_error(&e); return e.c_code();
             }
             self.params.lock().speed = value;
@@ -533,7 +533,7 @@ pub unsafe extern "C" fn engine_set_property(
     // A null ctx cannot be reported through `set_error`; return the code.
     let Some(ctx) = (unsafe { ctx.as_mut() }) else { return -100; };
     if property_name.is_null() {
-        let e = EngineError::Other("null property name".into());
+        let e = EngineError::Other(anyhow::anyhow!("null property name"));
         ctx.set_error(&e); return e.c_code();
     }
 
@@ -593,7 +593,7 @@ pub unsafe extern "C" fn engine_command(
 ) -> c_int {
     let Some(ctx) = (unsafe { ctx.as_mut() }) else { return -100; };
     if command.is_null() {
-        let e = EngineError::Other("null command string".into());
+        let e = EngineError::Other(anyhow::anyhow!("null command string"));
         ctx.set_error(&e); return e.c_code();
     }
 

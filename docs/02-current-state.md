@@ -29,6 +29,7 @@ and `cargo test --workspace --no-default-features`.
 | Two-thread model (decode + render), paced presentation, EOF deferral | DONE | `ffi/src/playback.rs` |
 | acquire / release frame (bounded evict-oldest output queue + recycle) | DONE | `ffi/src/playback.rs` |
 | Property poll + observe (`engine_position/duration/state`, `engine_observe_property`) | DONE | `ffi/src/lib.rs`, `core/src/property.rs` |
+| Property write + unified getter + commands (`engine_set_property`, `engine_get_property`, `engine_command`; volume/speed/mute) | DONE (ABI 0.5, headless-verified) | `core/src/params.rs`, `ffi/src/lib.rs` (`do_play`/`do_pause`/`do_seek` internals, no extern re-entry) |
 | Event bus with overflow surfacing (`ENGINE_EVENT_QUEUE_OVERFLOW`) | DONE | `core/src/event.rs` |
 | Audio decode (`AudioDecoder`) | DONE | `decode/src/audio.rs` |
 | `AudioBackend` trait + `NullBackend` + negotiation types | DONE | `audio/` |
@@ -47,7 +48,7 @@ and `cargo test --workspace --no-default-features`.
 | On-screen playback / present loop | Impossible in this VM |
 | Platform audio backends (PipeWire/WASAPI/AUHAL) | Not coded (Phase 5, hardware-gated) |
 | Subtitle rendering | DESIGNED (`10-subtitle-design.md`, libass via FFI); not implemented (Phase 5) |
-| Write-side property API, command dispatch | ABI 0.5 plan → `11-next-feature-plan.md` |
+| Write-side property API, command dispatch | DONE (ABI 0.5) |
 | macOS/Metal + Windows/D3D | Skeletons (Phases 3–4) |
 | Tier-1 fallback (HW→readback→upload arm per interop row) | NOT STARTED (design pending, headless-doable) |
 | Tier-2 path (SW decode→upload) | PARTIAL (`HwFrame::Software` + `render_software` exist, never executed) |
@@ -61,10 +62,14 @@ and `cargo test --workspace --no-default-features`.
   command-by-command in this VM, but no runner has executed it yet.
 - **Null-ctx handling is inconsistent across the ABI.** Most functions
   `.expect()` on a null `ctx` (panics across FFI); `engine_state` and the
-  frame/event getters guard null gracefully. The planned unified
-  `engine_get_property` (ABI 0.5, `11-next-feature-plan.md` Step 6) must be
-  null-safe from the start. Tighten
-  in a future hardening pass (mpv returns `MPV_ERROR_INVALID_PARAMETER`).
+  frame/event getters guard null gracefully. The unified
+  `engine_get_property` (ABI 0.5) is null-safe from the start, and the ABI 0.5
+  work also made `engine_play`/`engine_pause`/`engine_seek`,
+  `engine_set_property`, and `engine_command` return `-100` on null ctx
+  instead of panicking (mpv returns `MPV_ERROR_INVALID_PARAMETER`).
+  `engine_load_file` / `engine_observe_property` / `engine_wait_event` and the
+  frame getters still `.expect()`. Tighten the rest
+  in a future hardening pass.
 - **Doc-layout drift:** the workspace was flattened (crates live at the repo
   root, not under `engine/`); older archive docs still use the `engine/`
   prefix and `attached_assets/mpv` — treat `../mpv/` as the reference path.
@@ -94,3 +99,6 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
    libplacebo-shim confirmed, cpal+rubato interim, study list.
 4. Docs hygiene sweep: fixed stale prefixes/paths/versions/scopes across
    `README.md` + `docs/` (see `04-decisions.md` process note below).
+5. ABI 0.5: write-side properties + command dispatch (`engine_set_property`,
+   `engine_get_property`, `engine_command`; volume/speed/mute;
+   `core/src/params.rs`; `do_play`/`do_pause`/`do_seek` internals).

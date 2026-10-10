@@ -21,7 +21,7 @@ code, compile/link-verified only · **DESIGNED** = architecture fixed, not coded
 | `engine_wait_event(ctx, out, timeout)` | DONE | blocking-wait with timeout + poll; overflow-surfaced |
 | Property getters (`engine_position` / `duration` / `state`) | DONE | ABI 0.3 (additive) |
 | Property observe (mpv `mpv_observe_property` analog) | DONE | ABI 0.4; `props_test.c` 32/32 PASS (harness lived in `/tmp/opencode/`, wiped on reset; fixture recipe in `archive/07-session-summary-2026-08.md`) |
-| Write-side properties + command dispatch (`engine_set_property` / `get_property` / `command`) | **NEXT** | ABI 0.5 blueprint → `docs/11-next-feature-plan.md` |
+| Write-side properties + command dispatch (`engine_set_property` / `get_property` / `command`) | DONE | ABI 0.5: `core/src/params.rs` (`PlaybackParams`), `PropertyKind::Volume/Speed/Mute` + mpv aliases, `ENGINE_PROPERTY_* 4–6`, `prop_set_test.c` PASS (ephemeral `/tmp` harness; fixture recipe in `archive/07-session-summary-2026-08.md`) |
 | Typed values + string properties (`engine_get_property_string` / `format` / `free`) | **PLANNED** | ABI 0.6 blueprint → `docs/12-master-plan-0-6.md` |
 | Header generated via cbindgen; `ENGINE_API_VERSION` | DONE | `engine.h` regenerated, `check-header` green |
 | Error convention (return codes + `engine_last_error`) | DONE | ratified in `04-decisions.md` |
@@ -59,7 +59,7 @@ code, compile/link-verified only · **DESIGNED** = architecture fixed, not coded
 | 5 — Audio pipeline | **PARTIAL** | `audio/` crate landed: `AudioBackend` trait + `NullBackend` + negotiation types (headless-tested); A/V sync core (`core/sync.rs`: PTS-ordered FIFO + delay→clock correction) headless-tested; platform backends (WASAPI/AUHAL/PipeWire) not coded — `docs/08-audio-design.md`; interim 2026-10: `cpal` + `rubato` first, then native |
 | 5 — Seeking edge cases | MOSTLY DONE | clamp, coalesce, clock-freeze, EOF deferral, post-EOF resume |
 | 5 — Format coverage | **DONE (headless)** | `decode/tests/format_coverage.rs`: h264/mpeg4/vp8/vp9/av1 decode+seek matrix (3 tests, 6 codecs) |
-| 6 — API stabilization (freeze 1.0) | NOT STARTED | currently 0.4; roadmap 0.5→1.0 in `docs/12-master-plan-0-6.md` (Part 1) |
+| 6 — API stabilization (freeze 1.0) | NOT STARTED | currently 0.5; roadmap 0.5→1.0 in `docs/12-master-plan-0-6.md` (Part 1) |
 
 ## §8 — Open decisions (master plan said *don't defer*)
 
@@ -68,7 +68,7 @@ code, compile/link-verified only · **DESIGNED** = architecture fixed, not coded
 | Audio backend abstraction | **DECIDED** — `docs/08-audio-design.md` |
 | Subtitle rendering | **DECIDED 2026-08** — libass via FFI (recorded in `04-decisions.md`) |
 | Threading model for `engine_wait_event` | **DECIDED 2026-08** — blocking-wait + poll over a bounded typed channel (ratified in `04-decisions.md`) |
-| Versioning strategy for `engine.h` | DECIDED — opaque pointers + `ENGINE_API_VERSION`, additive bumps 0.1→0.2→0.3→0.4 |
+| Versioning strategy for `engine.h` | DECIDED — opaque pointers + `ENGINE_API_VERSION`, additive bumps 0.1→0.2→0.3→0.4→0.5 |
 | Error-handling convention across C boundary | **DECIDED 2026-08** — return codes + `engine_last_error`, no out-params (ratified in `04-decisions.md`) |
 
 ## §9 — Reuse vs. rewrite
@@ -100,7 +100,7 @@ code, compile/link-verified only · **DESIGNED** = architecture fixed, not coded
 ## What is left out (consolidated), and the plan to close it
 
 ### VM-doable now (no GPU needed)
-0. **ABI 0.5 — write-side properties + command dispatch** (`engine_set_property`, unified `engine_get_property`, `engine_command`; volume/speed/mute). → blueprint: `docs/11-next-feature-plan.md` (headless-testable, next code work).
+0. **ABI 0.5 — write-side properties + command dispatch** (`engine_set_property`, unified `engine_get_property`, `engine_command`; volume/speed/mute). → **DONE**: blueprint was `docs/11-next-feature-plan.md`; `prop_set_test.c` PASS + 15 new `engine-ffi` unit tests green.
 0. **ABI 0.6 — typed values + string properties** (`engine_get_property_string` / `format` / `engine_free`; `filename`/`path`/`media-title`/`format`/`video-codec`/`audio-codec`; decode-layer metadata plumbing). → blueprint: `docs/12-master-plan-0-6.md` (headless-testable).
 1. **Ratify the remaining §8 decisions** — subtitles (libass), threading model, error convention → recorded in `04-decisions.md` (done 2026-08).
 2. **Property observe/subscribe** (mpv `mpv_observe_property` analog): additive ABI — subscribe to a property, receive `ENGINE_EVENT_PROPERTY_CHANGED` on change (position ticks, state, duration). Reuses the event bus; fully headless-testable. → **DONE (2026-08, Step 2G-1)**: `engine_observe_property`/`engine_unobserve_property`, ABI 0.4, `props_test.c` 32/32 PASS (ephemeral `/tmp` harness, wiped on reset); also fixed a pre-existing seek/pacing deadlock (`seek_in_flight` gate, regression-tested).
