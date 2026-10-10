@@ -44,6 +44,14 @@ for p in "${PKGS[@]}"; do
     fi
 done
 
+# Extra outputs whose .pc files must link into the profile (base installs do
+# NOT link them; interop/build.rs probes libva-drm). Observed 2026-10: these
+# links can roll back across a server restart, so re-ensure them every run.
+for p in libva.dev; do
+    echo "[setup-native] nix-env -f $CHANNEL -iA $p (extra output)"
+    nix-env -f "$CHANNEL" -iA "$p" || echo "[setup-native] WARN: extra output $p failed (only needed for its .pc files)"
+done
+
 echo "[setup-native] versions:"
 export PKG_CONFIG_PATH="$HOME/.nix-profile/lib/pkgconfig:$HOME/.nix-profile/share/pkgconfig"
 pkg-config --modversion libavcodec libva vulkan libplacebo || true
