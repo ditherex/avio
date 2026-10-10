@@ -416,15 +416,23 @@ we already have the recommended replacement (`state` observe, position
 poll/observe). No decision entry can justify mirroring a deprecated API;
 this is the only item in the doc that is closed without a reopen hook.
 
-### 3d. Post-1.0 gates (GAP-planned, but code waits for decisions)
+### 3d. Post-1.0 gates (GAP-planned; S9/S10/S12a now APPROVED WITH CONDITIONS)
 
-- **S10 async family:** 2026-10 async entry keeps it post-1.0 (sync bus by
-  design). Reopen: consumer proof that sync dispatch is insufficient.
-- **S12a log stream:** same entry (tracing internally; `WARNING`/`ERROR` +
-  `last_error` cover the embedder-visible subset). Reopen: consumer-proved
-  log-stream need.
-- **S9 hooks:** no explicit entry yet — the slice PR writes one (hook-point
-  list + timeout-divergence rationale) before code.
+- **S10 async family:** APPROVED WITH CONDITIONS — `04-decisions.md`
+  2026-10-10 async gate (wake-slot dispatch, no new threads, reserve-first,
+  command-only abort, no ordering). Code still waits for slice sequencing
+  (hotspot rule: `lib.rs` + new `core/src/async_req.rs`), not for design.
+- **S12a log stream:** APPROVED WITH CONDITIONS — `04-decisions.md`
+  2026-10-10 log gate (wire levels, 1000/10000 bound, existing-overflow
+  reuse, default-off, non-blocking bridge). Same sequencing caveat.
+- **S9 hooks:** APPROVED WITH CONDITIONS — `04-decisions.md` 2026-10-10 hooks
+  gate (`on_load`/`on_preloaded`/`on_loaded` v1, caller-thread block, 5 s
+  auto-continue, property-drain-first, no invented hook points).
+- **S12b custom protocols:** APPROVED WITH CONDITIONS — `04-decisions.md`
+  2026-10-10 stream-protocols gate (read-only table, no in-tree network
+  code, no colliding schemes, decode-thread callback contract with flat
+  no-ABI-reentry rule, URL redaction). Last in merge order: the S5–S10
+  alloc/thread discipline it builds on must be proven first (§1e stands).
 - **S11 render parity:** the pull-model divergence stands until conditions
   (a)–(d) all hold; the retiring entry cites measured evidence, not intent.
 
@@ -460,10 +468,18 @@ this is the only item in the doc that is closed without a reopen hook.
    the calling thread's next `wait_event` via the S7 wake slot (no new
    thread), with documented synchronous dispatch. If that fails review, S10
    stays post-1.0 indefinitely — the sync path is complete without it.
+   → **RESOLVED (gate, 2026-10-10): candidate APPROVED WITH CONDITIONS**
+   (`04-decisions.md` 2026-10-10 async gate — reserve-first, command-only
+   abort, no ordering, sync stays fast path). S10 proceeds to slice
+   sequencing; the "stays post-1.0" fallback is retired.
 4. **Q4 — `HOOK` timeout value (S9, mpv `:1821–1840`).** mpv blocks the hook
    point until `mpv_hook_continue`; we bound it. Candidate: 5 s (matches our
    C-harness `wait_event` timeout idiom), then auto-continue + `WARNING`.
    Confirm in the S9 decision entry; the soak test pins whatever is chosen.
+   → **RESOLVED (gate, 2026-10-10): 5 s bound confirmed**
+   (`04-decisions.md` 2026-10-10 hooks gate — with a correction: the harness
+   polls at 0.05/0.25 s, so 5 s is a liveness bound of its own, below the
+   30 s `ENTRY_TIMEOUT`, not an idiom copy). Soak test pins it.
 5. **Q5 — `END_FILE` reason payload (S8, mpv `:1286–1290` + `mpv_event_end_file`
    `:1505–1530`).** Our `END_OF_FILE` carries no reason. If S8 finds a
    consumer distinguishing EOF vs error-stop vs redirect, add a reason code to

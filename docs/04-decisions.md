@@ -2,6 +2,257 @@
 
 Recorded decisions with rationale. New entries go on top. Dates are approximate (session dates).
 
+## 2026-10-10 — Gate: hooks S9 APPROVED WITH CONDITIONS (hook list + timeout + protocol)
+
+Context: S9 was the only post-1.0 slice with no decision entry at all
+(`16-libmpv-parity.md` §3d: "the slice PR writes one before code"). This entry
+is that gate: it unblocks S9 design, subject to the conditions below. All mpv
+lines verified 2026-10-10 against `../mpv`.
+
+mpv evidence:
+
+- The hook set is **load-lifecycle only**. Call sites in `loadfile.c`:
+  `on_load` (`:1884`, before anything is done), `on_load_fail` (`:1896`),
+  `on_preloaded` (`:1938`, after open, before track selection),
+  `on_loaded` (`:1986`, after load, before playback start),
+  `on_unload` (`:2109`), `on_before_start_file` (`:1795`),
+  `on_after_end_file` (`:2201`). Documented in `DOCS/man/input.rst:2040-2093`.
+  There are **no** seek hooks and **no** demux-read hooks upstream.
+- C API: `mpv_hook_add` (`client.h:1821`), `mpv_hook_continue` (`client.h:1840`).
+  Unknown names never fire but registration succeeds (`client.h:1814-1818`);
+  hooks cannot be removed, only auto-removed with the handle
+  (`client.h:1792-1796`); a handle destroyed mid-hook auto-continues
+  (`command.c:206-217`); double/unknown-id continue is
+  `MPV_ERROR_INVALID_PARAMETER` (`command.c:273-298`); there is no
+  cancel/stop (`client.h:1826-1830`). Priority: lower runs first, ties in
+  registration order (`client.h:1800-1808`, `command.c:compare_hook`).
+- Blocking model: `process_hooks` idles the load path until every handler
+  continues (`loadfile.c:1201-1212`); mpv blocks **indefinitely**.
+- Property drain: pending observed-property values are flushed before the hook
+  is delivered (`client.c:922-940` `hook_pending` path;
+  `input.rst:2034-2039`). During `on_load`, property *sets* are legal and
+  expected (stream-URL redirect, `input.rst` `on_load` section) — the
+  no-ABI-calls restriction (`client.h:1741-1756`) applies to the S7 wakeup C
+  callback, **not** to hook handling.
+
+Decision: S9 is approved with this shape:
+
+- **v1 hook points (max 3):** `on_load`, `on_preloaded`, `on_loaded`, mapped
+  onto `load_path` (`ffi/src/lib.rs:1265`): `on_load` before the demux open
+  (pre-`open_video_decoder`), `on_preloaded` after stream/codec probing before
+  session spawn, `on_loaded` after the session is built before first play.
+  Follow-ups needing **no new gate** (separate PRs, hotspot-sequenced):
+  `on_load_fail` (demux retry only if the handler rewrote the path/URI),
+  `on_unload` (session-shutdown path), `on_before_start_file` /
+  `on_after_end_file` (around the `START_FILE` / `END_OF_FILE` pushes).
+- **Blocking thread:** the thread driving `load_path` (the caller's extern
+  thread) blocks on a continuation latch — never the decode/render threads.
+  Emit `HOOK` with `(name, continuation id, hook_add reply_userdata)`, wait,
+  resume. Flush pending property-change events **before** emitting `HOOK`.
+- **Timeout: 5 s, then auto-continue + `WARNING`.** mpv blocks indefinitely;
+  we do not (a dead embedder must not wedge a load forever). 5 s is far above
+  normal sub-second continue latency and below the 30 s `ENTRY_TIMEOUT`
+  harness bound (`ffi/tests/c/playlist.c:26`); the soak test
+  (registered-never-continued ⇒ bounded stall, no deadlock) pins the value.
+  (Correction to `16` Q4's phrasing: the harness polls at 0.05/0.25 s — 5 s
+  is its own bound justified by liveness, not a copy of a harness idiom.)
+- **Continue semantics:** `engine_hook_continue(id)` resumes exactly once;
+  double/unknown-id/wrong-ctx ⇒ error; no cancel. `engine_hook_add(
+  reply_userdata, name, priority)` mirrors the priority/ordering rules above.
+
+Consequences — code agents MUST: push `HOOK` through the S7 enable mask (born
+gated, default ON); extend `engine_event_to_node` to the new variant (S5 rule:
+every event is node-serialisable); implement continue as id-lookup + unblock
+only, holding no lock the hook-point wait needs (plan-11 Step 6½ rule:
+externs delegate to internals, never re-enter externs — S3 precedent).
+Code agents MUST NOT: block decode/render threads on a hook; invent
+seek/demux-read/other non-upstream hook points (bind-don't-roll); mirror
+mpv's indefinite block; call `engine_hook_add`/`engine_hook_continue` from
+inside the S7 wakeup C callback.
+
+## 2026-10-10 — Gate: async family S10 APPROVED WITH CONDITIONS (wake-slot dispatch, no new threads)
+
+Context: `16` Q3 asked whether async replies can fit the one-threading-model
+rule (`playback.rs` owns all threads; no background notify thread — plan-15
+§4a precedent). This entry answers yes and unblocks S10, with conditions. mpv
+lines verified 2026-10-10 against `../mpv`.
+
+mpv evidence:
+
+- Async = validate + reserve + enqueue + reply-as-event: `run_async`
+  (`client.c:1074-1084`) reserves a reply slot (`reserve_reply`,
+  `client.c:704-712` — fails `MPV_ERROR_EVENT_QUEUE_FULL` when full/choked)
+  then `mp_dispatch_enqueue`s the work onto the core thread. Our core thread
+  is not an API-serving thread (decode/render only; loads run on the caller
+  thread), so the enqueue target differs — see decision.
+- Abort is command-only: `mpv_abort_async_command` filters on
+  `MPV_EVENT_COMMAND_REPLY` (`client.c:1253-1255`); property asyncs register
+  no abort entries, so aborting them is a silent no-op. Abort is itself
+  asynchronous: in-flight work runs to completion, the reply is suppressed
+  (`client.h:1019-1045`); effective only between issue-return and reply
+  (`client.h:1038-1042` race note — quote it in the extern docs).
+- No ordering: "asynchronous calls may be reordered arbitrarily"
+  (`client.h:127-129`); order needs explicit reply-waiting.
+- Reply shapes (`client.h:1595-1617` data table + `mpv_event_command`
+  `client.h:1574-1586`): `COMMAND_REPLY` carries a result node,
+  `GET_PROPERTY_REPLY` carries `mpv_event_property`, `SET_PROPERTY_REPLY`
+  carries nothing (absent from the table ⇒ NULL); `error` carries status
+  (`client.h:1589-1594`). `reply_userdata` echoes the request value; 0 is
+  legal but non-replies also carry 0, so consumers must check the event id
+  first (`client.h:117-125`).
+- `mpv_wait_async_requests` drains pending replies without emptying the queue
+  (`client.c:392-397`) — the headless test seam.
+
+Decision: the Q3 wake-slot dispatch candidate is **approved**:
+
+- `engine_command_async` / `_node_async` / `set_property_async` /
+  `get_property_async` validate + reserve a reply slot immediately (fail
+  closed with the queue-full code when choked — `client.h:1697` precedent),
+  enqueue onto a pending-request table keyed by `reply_userdata`
+  (new `core/src/async_req.rs`, parallel-safe), and the work executes
+  **synchronously inside the next `engine_wait_event` pump on the waiting
+  thread**, posting the reply event and firing the S7 wake slot. Divergence
+  from mpv (core-thread-concurrent dispatch) is documented on the externs:
+  dispatch is synchronous-in-wait. **No new threads, ever.**
+- Sync externs stay the fast path; async is a wrapper that posts a reply
+  event, never a second implementation of the operation (S10 slice design
+  stands). `engine_wait_async_requests` pumps synchronously without emptying
+  the queue. `engine_abort_async_command(id)` mirrors upstream exactly:
+  pending command ops marked cancelled, in-flight runs to completion with the
+  reply suppressed, property/async-unknown ids are silent no-ops.
+
+Consequences — code agents MUST: reserve-before-enqueue; route replies
+through `EventBus` under the S7 mask (reply events born gated, default ON);
+keep the `reply_userdata = 0` caveat in user docs. Code agents MUST NOT:
+spawn threads for dispatch; reimplement operation logic in the async path;
+destroy or interrupt in-flight work on abort; promise any completion order.
+
+## 2026-10-10 — Gate: log subscription S12a APPROVED WITH CONDITIONS (levels, bound, default-off)
+
+Context: the 2026-10 async entry kept `LOG_MESSAGE` out ("tracing internally,
+`WARNING`/`ERROR` + `last_error` cover the embedder-visible subset") pending
+consumer-proved need. That need is now stipulated for post-1.0 embedder
+debuggability (a library without a log tap leaves hosts blind to demux/
+filter warnings `last_error` never surfaces). This entry sets the terms so
+S12a needs no further design. mpv lines verified 2026-10-10.
+
+mpv evidence:
+
+- Wire vocabulary (`client.h:1680-1683`): `no fatal error warn info v debug
+  trace`, default `no` (off), plus `terminal-default`; unknown string ⇒
+  `MPV_ERROR_INVALID_PARAMETER` (`client.c:1871-1889`). Backing tables
+  `mp_log_levels` / `mp_mpv_log_levels` (`msg.c:1198-1221`); `status`/`stats`
+  map to numeric 0, never emitted. Numeric ids
+  `NONE/FATAL/ERROR/WARN/INFO/V/DEBUG/TRACE` (`client.h:1459-1474`).
+- Bounded buffer with level-dependent sizing: 1000 entries, 10000 when the
+  level is `V` or noisier (`client.c:1894-1897`); delivery through the same
+  bounded per-client queue with the `choked` overflow protocol
+  (`client.c:141`, `:718-747`, `:916-919`). Overflow re-tags the prefix as
+  `"overflow"` with an informative text (`client.h:1442-1445`).
+- Payload shape: single line + trailing newline, `prefix`/`level`/`text` +
+  numeric level (`client.h:1447-1456`, `client.c:1911-1934`).
+
+Decision: S12a approved with:
+
+- **Levels:** same wire strings (minus `terminal-default` — we have no
+  terminal/options layer; requesting it ⇒ invalid-parameter). `tracing`
+  mapping, documented on the extern: `fatal`/`error`→ERROR, `warn`→WARN,
+  `info`→INFO, `v`/`debug`→DEBUG, `trace`→TRACE. Default `no` (off); today's
+  `WARNING`/`ERROR` + `last_error` coverage is unchanged, and enabling the
+  stream never re-routes internal logging — it only adds the event tap.
+- **Bound + overflow:** bounded log channel sized per the 1000/10000
+  precedent; overflow drops and surfaces through the **existing** `EventBus`
+  overflow flag + single `QUEUE_OVERFLOW` (`core/src/event.rs:203-204`) — no
+  second overflow mechanism. Overflow marker reuses prefix `"overflow"`.
+  Level filter applies at **push** time (S7 mask precedent).
+- **Performance note (binding):** the bridge push is `try_send`-only —
+  render/decode threads never block on a full log buffer. Verbose levels on
+  hot paths can choke the bus and fail async reservations with queue-full
+  (`client.h:287-294`, `:1697`); user docs must say: enable `debug`/`trace`
+  only while draining.
+
+Consequences — code agents MUST: filter at push; payload = owned
+`prefix`/`level`/`text` strings under the `engine_free` contract; keep the
+bridge off the decode/render hot-path locks. Code agents MUST NOT: change
+`tracing` routing when disabled; emit multi-line payloads; log URLs with
+credentials (see S12b entry); block any producer on the log channel.
+
+## 2026-10-10 — Gate: custom stream protocols S12b APPROVED WITH CONDITIONS (read-only registry, contracts)
+
+Context: `mpv_stream_cb_add_ro` (`stream_cb.h:233`) is the last extensibility
+frontier (`16` §1e) — it touches the demux hot path, so it waits until the
+S5–S10 alloc discipline is proven. This entry approves the shape and states
+the thread-safety contract the future FFI agent inherits. Header lines
+verified 2026-10-10 against `../mpv/include/mpv/stream_cb.h`.
+
+mpv evidence:
+
+- Callback table `mpv_stream_cb_info` (`:158-180`): `read_fn` + `close_fn`
+  mandatory; `seek_fn` / `size_fn` / `cancel_fn` (since API 1.106) optional
+  with defined absent-behaviour (seek/size ⇒ `UNSUPPORTED`). `read` has
+  blocking-`read(2)` semantics, short reads allowed, 0 = EOF (`:96-111`).
+- `open_fn` fills the info struct during the call only (`:196-214`); duplicate
+  protocol ⇒ `MPV_ERROR_INVALID_PARAMETER` (`:225-231`); read-only only
+  (`:216-218`).
+- Lifetime: stream valid until **we** call close; the consumer cannot close
+  directly; a dead backing store means error-returns until we give up
+  (lifetime section, `:53-71`). Protocols outlive the registering handle,
+  dying with the core (`:73-95` — ours: dying with the `EngineCtx` destroy).
+- Re-entrancy: callbacks **must not invoke libmpv APIs** (deadlock) except
+  across different instances (`:38-45`) — with our single-ctx model the
+  exception cannot occur, so the prohibition is flat. `cancel_fn` runs on a
+  separate thread and must not block (`:166-179`). A seek-to-0 probe after
+  open tests seekability (`:114-128`) — the demux agent must issue it.
+
+Decision: S12b approved with:
+
+- **Registry scope:** a read-only protocol table owned by `decode/` mapping
+  scheme → `(user_data, open_fn)`; per-open cookie + callback set exactly
+  like `mpv_stream_cb_info`. **No network code in-tree** — transports live
+  in FFmpeg lavf or the consumer's callbacks; our code is AVIO-style glue
+  (open/read/seek/size/close/cancel) plus the registry. No scheme allow-list:
+  open registration, but any scheme colliding with built-in handling
+  (`file`, FFmpeg-native `http(s)`, …) is rejected with invalid-parameter
+  (duplicate rule, `:225-231`); the consumer owns its scheme namespace.
+- **Thread-safety contract (binding on the FFI agent):** callbacks run on the
+  decode thread; they must not call any `engine_*` function (flat, no
+  cross-instance exception); `cancel_fn` must be non-blocking and callable
+  from any thread; cookie lifetime ends at our `close_fn` call — refcount or
+  cancellation semantics per the header's guidance if the provider can
+  outlive its resources.
+- **Security notes (binding):** never log full URLs — any error/`last_error`
+  text redacts to scheme+host (no userinfo/query credentials); document that
+  custom schemes receive no sandboxing from us (a malicious `open_fn` runs
+  with host privileges — the embedder vets providers).
+
+Consequences — code agents MUST: keep the table read-only-shaped (no write
+callbacks — upstream `ro` only); issue the seek-to-0 probe; route the opened
+stream through the normal demux path so EOF/seek semantics stay mpv-faithful.
+Code agents MUST NOT: add socket/TLS/HTTP code to the tree; accept colliding
+schemes; call back into the ABI from any stream callback; log raw URLs.
+
+## 2026-10-10 — Scope fence: what the S9/S10/S12 gates do NOT reopen (S11, plugins, config)
+
+These gates approve three parity slices. They change nothing about NEVER-scope;
+code agents must not read approval as creep:
+
+- **S11 render parity stays hardware-gated and DIVERGED.** No `mpv_render_*`
+  analogs, no render-param knobs, until all four `16` §S11 conditions hold
+  (real-GPU Tier-0/1 execution, demonstrated FBO-model need, validation-layers
+  + profiler evidence, retiring decision entry). Software-target inputs may
+  arrive as a Tier-3 input struct only, never named `mpv_render_*`.
+- **`open_cplugin` stays NEVER.** The plugin entry (`mpv_open_cplugin`,
+  `scripting.c:308-309` `MPV_DLOPEN_FN` via `dlsym`) exists to load scripting
+  plugins — inside the scripting/IPC NEVER cut (2026-08 product-shape +
+  2026-10 correction entries). No `dlopen` host in-tree.
+- **`load_config_file` (`client.h:602`) and `set_option*` (rows 16–17) stay
+  NEVER** under the same entries; their reopen hooks (prove an embedder need
+  explicit args cannot carry) are unmet by anything here.
+- **Multi-client (`create_client`/`create_weak_client`, `client.h:568/582`),
+  `CLIENT_MESSAGE`, deprecated `IDLE`/`TICK`:** unchanged — §3a/3b closed,
+  §3c closed without a reopen hook. A second `EngineCtx` remains the answer
+  to "two players in one process".
+
 ## 2026-10 — Bind, don't hand-roll: scope of the reuse rule (+ test-against policy)
 
 Affirmed (verified 2026-10: every reuse binding is both declared AND used —
