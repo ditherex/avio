@@ -513,6 +513,95 @@ typedef struct EngineNodeC {
 } EngineNodeC;
 
 /**
+ * Read callback for a custom-protocol stream instance (mpv
+ * `mpv_stream_cb_read_fn`, `stream_cb.h:106`).
+ *
+ * Semantics match `read(2)` in blocking mode: short reads allowed (fewer
+ * bytes than requested — the demuxer retries for the rest); return 0 for
+ * final EOF (the demuxer may retry or seek); negative for an error.
+ * Runs on the decode thread. Must not call any `engine_*` function (flat
+ * prohibition — with our single-ctx model mpv's cross-instance exception
+ * cannot occur), must not unwind, must not block indefinitely.
+ */
+typedef int64_t (*engine_stream_read_fn)(void *cookie, char *buf, uint64_t nbytes);
+
+/**
+ * Seek callback (mpv `mpv_stream_cb_seek_fn`, `stream_cb.h:121-126`).
+ * Absolute byte offset in, resulting offset out, negative on failure.
+ * NULL ⇒ unseekable (the demuxer probes seek-to-0 right after open to
+ * test seekability). Same thread/ABI rules as `read_fn`.
+ */
+typedef int64_t (*engine_stream_seek_fn)(void *cookie, int64_t offset);
+
+/**
+ * Size callback (mpv `mpv_stream_cb_size_fn`, `stream_cb.h:131-140`).
+ * Total size in bytes, negative when unknown (a normal case, not an
+ * error). NULL ⇒ unknown. Same thread/ABI rules as `read_fn`.
+ */
+typedef int64_t (*engine_stream_size_fn)(void *cookie);
+
+/**
+ * Close callback (mpv `mpv_stream_cb_close_fn`, `stream_cb.h:146-148`).
+ * Mandatory — *"the close callback will terminate the stream instance"*.
+ * Runs when the demuxer drops the stream (never call it yourself); the
+ * cookie is dead afterwards. Same thread/ABI rules as `read_fn`.
+ */
+typedef void (*engine_stream_close_fn)(void *cookie);
+
+/**
+ * Cancel callback (mpv `mpv_stream_cb_cancel_fn`, `stream_cb.h:153-155`,
+ * since API 1.106). Invoked when shutdown is observed before a read;
+ * may run on any thread; must not block. NULL ⇒ nothing to cancel
+ * (in-memory sources need nothing). Same ABI rules as `read_fn`.
+ */
+typedef void (*engine_stream_cancel_fn)(void *cookie);
+
+/**
+ * Per-stream callback table (mpv `mpv_stream_cb_info`, `stream_cb.h:169-190`
+ * analog). Filled by `open_fn` during the open call; `read_fn` + `close_fn`
+ * are mandatory (missing either refuses the URL).
+ */
+typedef struct EngineStreamInfo {
+  /**
+   * Opaque cookie passed to every other callback (mpv: *"doesn't even
+   * need to be a valid pointer"* — never interpreted by us). Valid until
+   * *we* call `close_fn` (`stream_cb.h:56-57`).
+   */
+  void *cookie;
+  /**
+   * Mandatory read callback (see [`engine_stream_read_fn`]).
+   */
+  engine_stream_read_fn read_fn;
+  /**
+   * Optional seek callback (NULL ⇒ unseekable).
+   */
+  engine_stream_seek_fn seek_fn;
+  /**
+   * Optional size callback (NULL ⇒ unknown size).
+   */
+  engine_stream_size_fn size_fn;
+  /**
+   * Mandatory close callback (see [`engine_stream_close_fn`]).
+   */
+  engine_stream_close_fn close_fn;
+  /**
+   * Optional cancel callback (NULL ⇒ nothing to cancel).
+   */
+  engine_stream_cancel_fn cancel_fn;
+} EngineStreamInfo;
+
+/**
+ * Open callback for a read-only custom protocol (mpv
+ * `mpv_stream_cb_open_ro_fn`, `stream_cb.h:208-215`).
+ *
+ * Receives the full URI *with* protocol prefix and fills `info` (cookie +
+ * callback table) during the call only. Return 0 on success, negative
+ * (`MPV_ERROR_LOADING_FAILED` analog) to refuse the URL. Each stream
+ * instance may carry different callbacks. Same ABI rules as `read_fn`.
+ */
+typedef int (*engine_stream_open_fn)(void *user_data, const char *uri, struct EngineStreamInfo *info);
+
+/**
  * Stable C ABI name for the format selector.
  *
  * cbindgen emits this as `typedef EngineFormat engine_format_t;` while the
@@ -534,6 +623,11 @@ typedef struct EngineNodeList engine_node_list_t;
  * Stable C ABI name for the node payload union.
  */
 typedef union EngineNodeData engine_node_data_t;
+
+/**
+ * Stable C ABI name for the stream callback table.
+ */
+typedef struct EngineStreamInfo engine_stream_info_t;
 
 #ifdef __cplusplus
 extern "C" {
@@ -1269,6 +1363,53 @@ int engine_hook_continue(struct engine_ctx *ctx, uint64_t id);
  * `player/client.c:1871-1936`, levels `common/msg.c:1198-1221`).
  */
 int engine_request_log_messages(struct engine_ctx *ctx, const char *min_level);
+
+/**
+ * Register a custom read-only stream protocol (mpv `mpv_stream_cb_add_ro`,
+ * `stream_cb.h:233` analog).
+ *
+ * After this call, loads of `protocol://…` URLs open through `open_fn`
+ * (which receives the full URI *with* prefix and fills the per-stream
+ * callback table during the call) instead of the file path, and decode
+ * through the normal demux path (custom `AVIOContext`) — EOF/seek semantics
+ * stay mpv-faithful. The seek-to-0 probe runs right after open (mpv
+ * `stream_cb.h:114-128`): unseekable is a normal outcome, never open
+ * failure.
+ *
+ * Rules (mpv parity): `protocol` is a URI scheme (lowercase
+ * `a–z` first, then `a–z 0–9 + - .` — uppercase is rejected, not folded,
+ * because mpv matches with `strcmp`); duplicates keep the previous handler
+ * and fail; any scheme FFmpeg already serves (`file`, `http(s)`, … —
+ * asked of lavf itself, not a hardcoded list) is rejected; `open_fn` is
+ * mandatory. There is no removal API (registrations die with the context —
+ * `stream_cb.h:224-226`); there are no writable protocols (`ro` only —
+ * `:216-218`).
+ *
+ * Thread-safety contract (binding): callbacks run on the decode thread;
+ * they must not call any `engine_*` function (flat — no cross-instance
+ * exception under our single-ctx model), must not unwind, and must not
+ * block indefinitely. `cancel_fn` (when set) is non-blocking and may run on
+ * any thread. The cookie lives until *we* call `close_fn` — never close it
+ * yourself (`:56-57`).
+ *
+ * Security notes (binding): no network code lives in-tree — transports are
+ * FFmpeg lavf or the consumer's callbacks; custom schemes receive no
+ * sandboxing (a malicious `open_fn` runs with host privileges — vet
+ * providers); loads and errors redact URLs to scheme+host (never userinfo,
+ * query, or fragment).
+ *
+ * Returns 0 on success, or a negative error code: `-100` on null ctx /
+ * null protocol / null `open_fn` / ill-formed scheme / duplicate protocol /
+ * built-in collision (the reason is in `engine_last_error`); `-5` on
+ * non-UTF-8 protocol.
+ *
+ * mpv reference: `mpv_stream_cb_add_ro`, `stream_cb.h:216-233` (+ registry
+ * `player/client.c:2201-2260`, built-in check `stream/stream.c:953-965`).
+ */
+int engine_stream_cb_add_ro(struct engine_ctx *ctx,
+                            const char *protocol,
+                            void *user_data,
+                            engine_stream_open_fn open_fn);
 
 /**
  * Enable or disable delivery of one event (mpv `mpv_request_event`,

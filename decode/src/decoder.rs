@@ -26,6 +26,7 @@ use crate::{
     hw_frame::{HwFrame, HwSurfaceHandle},
     DecodeError, HwAccelKind,
 };
+use engine_core::protocols::ByteSource;
 #[cfg(feature = "ffmpeg")]
 use crate::hw_frame::color_metadata_from_av_frame;
 use std::sync::atomic::AtomicBool;
@@ -242,10 +243,49 @@ impl VideoDecoder {
 
         #[cfg(feature = "ffmpeg")]
         {
-            use ffmpeg_sys_next::*;
-
             // ── 1. Open the container ────────────────────────────────────────
             let demuxer = Demuxer::open(path, hw_kind, interrupt)?;
+            return Self::from_demuxer(demuxer, path, hw_kind, device_path);
+        }
+    }
+
+    /// Open a custom-protocol stream through a registered handler source
+    /// (S12b demux entry point — see [`Demuxer::open_custom`]).
+    ///
+    /// `display_name` (usually the full URL) is metadata only; credentials
+    /// must already be redacted (see `ffi::redact_url`).
+    pub fn open_custom(
+        display_name: &str,
+        source: Box<dyn ByteSource>,
+        hw_kind: HwAccelKind,
+        device_path: Option<&str>,
+        interrupt: Arc<AtomicBool>,
+    ) -> Result<Self, DecodeError> {
+        #[cfg(not(feature = "ffmpeg"))]
+        {
+            let _ = (display_name, source, hw_kind, device_path, interrupt);
+            return Err(DecodeError::NotBuilt);
+        }
+
+        #[cfg(feature = "ffmpeg")]
+        {
+            // ── 1. Open the container through the custom-IO bridge ──────────
+            let demuxer = Demuxer::open_custom(display_name, source, interrupt)?;
+            return Self::from_demuxer(demuxer, display_name, hw_kind, device_path);
+        }
+    }
+
+    /// Steps 2–4 of [`VideoDecoder::open`], shared with [`VideoDecoder::open_custom`]:
+    /// codec setup for the first video stream of an already-opened demuxer.
+    #[cfg(feature = "ffmpeg")]
+    fn from_demuxer(
+        demuxer: Demuxer,
+        path: &str,
+        hw_kind: HwAccelKind,
+        device_path: Option<&str>,
+    ) -> Result<Self, DecodeError> {
+        {
+            use ffmpeg_sys_next::*;
 
             // Find the first video stream.
             let (video_stream_idx, codec_id, time_base) = demuxer

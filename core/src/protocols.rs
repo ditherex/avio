@@ -170,6 +170,19 @@ pub trait ByteSource: Send {
     fn size(&self) -> Option<u64> {
         None
     }
+
+    /// Interrupt any current or future `read`/`seek` (the `cancel_fn` analog,
+    /// `stream_cb.h:153-155`, since API 1.106).
+    ///
+    /// mpv calls this from a separate thread and it must not block; here the
+    /// demux layer calls it (on the demux thread) when shutdown is observed
+    /// *before* issuing a read, then aborts the read with `AVERROR_EXIT`.
+    /// A provider blocked *inside* a read cannot be preempted without a
+    /// helper thread (which the one-threading-model rule forbids), so
+    /// providers must keep reads short or self-interrupting — `cancel` is
+    /// best-effort, exactly like mpv's. Defaults to a no-op (pure in-memory
+    /// sources need nothing).
+    fn cancel(&self) {}
 }
 
 /// A custom-protocol handler factory: the `open_fn` side of

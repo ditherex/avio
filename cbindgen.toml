@@ -100,6 +100,14 @@ include = [
     "ENGINE_NODE_DOUBLE",
     "ENGINE_NODE_ARRAY",
     "ENGINE_NODE_MAP",
+    "EngineStreamInfo",
+    "engine_stream_info_t",
+    "engine_stream_read_fn",
+    "engine_stream_seek_fn",
+    "engine_stream_size_fn",
+    "engine_stream_close_fn",
+    "engine_stream_cancel_fn",
+    "engine_stream_open_fn",
 ]
 exclude = []
 

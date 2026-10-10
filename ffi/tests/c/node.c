@@ -72,6 +72,66 @@ static void *hook_loader(void *p)
     return NULL;
 }
 
+/* S12b in-memory provider: serves a fixture file's bytes through the custom
+ * protocol callbacks (open/read/seek/size/close). One malloc'd cursor per
+ * stream; the backing bytes are read once from disk. */
+static unsigned char *g_prov_data = NULL;
+static size_t g_prov_len = 0;
+static int g_prov_closed = 0;
+
+struct prov_stream {
+    size_t pos;
+};
+
+static int64_t prov_read(void *cookie, char *buf, uint64_t n)
+{
+    struct prov_stream *s = (struct prov_stream *)cookie;
+    size_t rest = (s->pos < g_prov_len) ? g_prov_len - s->pos : 0;
+    size_t want = (n < rest) ? (size_t)n : rest;
+    if (want > 0)
+        memcpy(buf, g_prov_data + s->pos, want);
+    s->pos += want;
+    return (int64_t)want;
+}
+
+static int64_t prov_seek(void *cookie, int64_t off)
+{
+    if (off < 0 || (uint64_t)off > g_prov_len)
+        return -1;
+    ((struct prov_stream *)cookie)->pos = (size_t)off;
+    return off;
+}
+
+static int64_t prov_size(void *cookie)
+{
+    (void)cookie;
+    return (int64_t)g_prov_len;
+}
+
+static void prov_close(void *cookie)
+{
+    free(cookie);
+    g_prov_closed = 1;
+}
+
+static int prov_open(void *user_data, const char *uri,
+                     engine_stream_info_t *info)
+{
+    (void)user_data;
+    (void)uri;
+    struct prov_stream *s = malloc(sizeof(*s));
+    if (s == NULL)
+        return -1;
+    s->pos = 0;
+    info->cookie = s;
+    info->read_fn = prov_read;
+    info->seek_fn = prov_seek;
+    info->size_fn = prov_size;
+    info->close_fn = prov_close;
+    info->cancel_fn = NULL;
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const char *fixture = (argc > 1) ? argv[1] : NULL;
@@ -525,6 +585,72 @@ int main(int argc, char **argv)
             }
             CHECK(saw_hook_log, "hook timeout surfaces LOG_MESSAGE (hook/warn)");
             engine_destroy(g);
+        }
+
+        /* ── S12b: custom protocol end-to-end (fixture via callbacks) ── */
+        {
+            FILE *f = fopen(fixture, "rb");
+            CHECK(f != NULL, "fixture opens for provider read");
+            if (f != NULL) {
+                fseek(f, 0, SEEK_END);
+                long len = ftell(f);
+                fseek(f, 0, SEEK_SET);
+                CHECK(len > 1024, "fixture is a real container (%ld bytes)", len);
+                g_prov_data = malloc((size_t)len > 0 ? (size_t)len : 1);
+                CHECK(g_prov_data != NULL, "provider buffer allocates");
+                if (g_prov_data != NULL &&
+                    fread(g_prov_data, 1, (size_t)len, f) == (size_t)len)
+                    g_prov_len = (size_t)len;
+                fclose(f);
+            }
+            CHECK(g_prov_len > 1024, "provider holds the fixture bytes");
+        }
+        struct engine_ctx *c = engine_create(ENGINE_BACKEND_VULKAN, NULL);
+        CHECK(c != NULL, "engine_create for custom-protocol ctx");
+        if (c != NULL && g_prov_len > 0) {
+            CHECK(engine_stream_cb_add_ro(NULL, "aviotest", NULL, prov_open) == -100,
+                  "stream add null ctx -> -100");
+            CHECK(engine_stream_cb_add_ro(c, NULL, NULL, prov_open) == -100,
+                  "stream add null protocol -> -100");
+            CHECK(engine_stream_cb_add_ro(c, "aviotest", NULL, NULL) == -100,
+                  "stream add null open_fn -> -100");
+            CHECK(engine_stream_cb_add_ro(c, "1bad", NULL, prov_open) == -100,
+                  "stream add ill-formed scheme -> -100");
+            CHECK(engine_stream_cb_add_ro(c, "FILE", NULL, prov_open) == -100,
+                  "stream add uppercase scheme -> -100 (no folding)");
+            CHECK(engine_stream_cb_add_ro(c, "file", NULL, prov_open) == -100,
+                  "stream add collides with built-in file -> -100");
+            CHECK(engine_stream_cb_add_ro(c, "http", NULL, prov_open) == -100,
+                  "stream add collides with built-in http -> -100");
+            CHECK(engine_stream_cb_add_ro(c, "aviotest", NULL, prov_open) == 0,
+                  "stream add aviotest rc=0");
+            CHECK(engine_stream_cb_add_ro(c, "aviotest", NULL, prov_open) == -100,
+                  "stream add duplicate -> -100");
+            /* Unknown scheme: no handler, FFmpeg cannot open it either. */
+            CHECK(engine_load_file(c, "nosuchproto://x") != 0,
+                  "load of an unregistered scheme fails");
+            /* Registered scheme decodes end to end through the callbacks. */
+            g_prov_closed = 0;
+            CHECK(engine_load_file(c, "aviotest://smoke.mp4") == 0,
+                  "load through the custom protocol rc=0");
+            double dur = -1.0;
+            CHECK(wait_file_loaded(c, &dur, 10.0) == 1,
+                  "FILE_LOADED arrives via custom protocol");
+            CHECK(dur > 1.0, "custom-protocol duration sane (%.2fs)", dur);
+            CHECK(engine_play(c) == 0, "play rc=0 on custom stream");
+            struct engine_frame *fr = poll_frame(c, 10.0);
+            CHECK(fr != NULL, "frame decodes through custom IO");
+            if (fr != NULL) {
+                CHECK(engine_frame_width(fr) == 64 && engine_frame_height(fr) == 48,
+                      "custom-IO frame is 64x48 (got %ux%u)",
+                      engine_frame_width(fr), engine_frame_height(fr));
+                engine_release_frame(c, fr);
+            }
+            engine_destroy(c);
+            CHECK(g_prov_closed, "provider close ran at demux teardown");
+            free(g_prov_data);
+            g_prov_data = NULL;
+            g_prov_len = 0;
         }
     }
 

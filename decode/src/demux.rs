@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::{DecodeError, HwAccelKind};
+use engine_core::protocols::ByteSource;
 
 // ── 0.6 metadata plumbing (docs/12-master-plan-0-6.md §2.5) ────────────────
 
@@ -314,6 +315,13 @@ pub struct Demuxer {
 
     #[cfg(feature = "ffmpeg")]
     fmt_ctx: *mut ffmpeg_sys_next::AVFormatContext,
+    /// Custom-IO pair (S12b): `(AVIOContext, opaque state)`, released in
+    /// `Drop` after the format context closes. `None` for file opens.
+    #[cfg(feature = "ffmpeg")]
+    custom_io: Option<(
+        *mut ffmpeg_sys_next::AVIOContext,
+        *mut CustomIoState,
+    )>,
 }
 
 /// FFmpeg `AVIOInterruptCB` callback: return non-zero to abort blocking I/O.
@@ -342,11 +350,16 @@ impl Drop for Demuxer {
     fn drop(&mut self) {
         #[cfg(feature = "ffmpeg")]
         // SAFETY: fmt_ctx was allocated by avformat_open_input (or is null on
-        // error paths); avformat_close_input sets the pointer to null.
+        // error paths); avformat_close_input sets the pointer to null. With
+        // AVFMT_FLAG_CUSTOM_IO the call leaves our AVIOContext alone (the
+        // official avio_reading pattern frees it after close, same as here).
         unsafe {
             if !self.fmt_ctx.is_null() {
                 ffmpeg_sys_next::avformat_close_input(&mut self.fmt_ctx);
             }
+            // S12b: release the custom-IO pair after the format context
+            // closes (dropping the state Box runs the provider close).
+            free_custom_io(self.custom_io.take());
         }
         // `interrupt` is read through the raw `Arc::as_ptr` passed to the
         // AVIOInterruptCB, so Rust sees no direct read. Its only job is to keep
@@ -357,75 +370,217 @@ impl Drop for Demuxer {
     }
 }
 
-impl Demuxer {
-    /// Open a media file at `path` and probe stream information.
-    ///
-    /// `interrupt` is a shared cancellation flag installed as an
-    /// `AVIOInterruptCB`; set it to abort blocking demux I/O.
-    ///
-    /// `hw_accel` is informational at this stage (used to set options on the
-    /// format context in future) but does not affect what streams are opened.
-    pub fn open(
-        path: &str,
-        _hw_accel: HwAccelKind,
-        interrupt: Arc<AtomicBool>,
-    ) -> Result<Self, DecodeError> {
-        #[cfg(not(feature = "ffmpeg"))]
-        {
-            let _ = (path, interrupt);
-            return Err(DecodeError::NotBuilt);
+// ── S12b custom-protocol sources ────────────────────────────────────────────
+// mpv precedent (`mpv_stream_cb_add_ro`, `../mpv/include/mpv/stream_cb.h:233`,
+// verified 2026-10-10): callback table `mpv_stream_cb_info` (`:169-190`),
+// registration rejecting duplicates + built-in-served protocols
+// (`player/client.c:2201-2240` via `stream_has_proto`,
+// `stream/stream.c:953-965`), lifetime until close (`:56-57`), decode-thread
+// callback contract + flat no-ABI-reentry rule. The registry itself lives in
+// `engine-core` (`ProtocolRegistry`); this module owns the demux hot-path
+// half: the built-in check, the custom-IO bridge, and the open entry point.
+
+/// Whether FFmpeg natively serves `scheme` (mpv `stream_has_proto`,
+/// `stream/stream.c:953-965`).
+///
+/// With `ffmpeg`: asked of lavf itself (`avio_enum_protocols`, input side) —
+/// no hardcoded list to drift. Without it: a static floor list covering the
+/// transports any build could route (`file`/`http(s)` + the common streaming
+/// schemes). The FFI registrar rejects custom registrations for these
+/// (duplicate rule, `stream_cb.h:225-231`); `open_custom` never consults this
+/// (dispatch already resolved the handler in `ffi`).
+pub fn is_builtin_scheme(scheme: &str) -> bool {
+    #[cfg(feature = "ffmpeg")]
+    {
+        use ffmpeg_sys_next::*;
+        let mut opaque: *mut std::ffi::c_void = std::ptr::null_mut();
+        loop {
+            // SAFETY: `opaque` starts NULL and is only written by
+            // `avio_enum_protocols`; returned names are static strings.
+            let name = unsafe { avio_enum_protocols(&mut opaque, 0) };
+            if name.is_null() {
+                return false;
+            }
+            let proto = unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy();
+            if proto == scheme {
+                return true;
+            }
         }
+    }
+    #[cfg(not(feature = "ffmpeg"))]
+    {
+        matches!(
+            scheme,
+            "file"
+                | "http"
+                | "https"
+                | "ftp"
+                | "ftps"
+                | "rtmp"
+                | "rtmps"
+                | "rtsp"
+                | "rtp"
+                | "udp"
+                | "tcp"
+                | "tls"
+                | "data"
+                | "pipe"
+                | "fd"
+                | "concat"
+                | "subfile"
+                | "cache"
+                | "crypto"
+                | "sftp"
+                | "smb"
+        )
+    }
+}
 
-        #[cfg(feature = "ffmpeg")]
-        {
-            use ffmpeg_sys_next::*;
+/// Opaque state behind a custom-IO `AVIOContext` (S12b).
+///
+/// Heap-allocated (`Box::into_raw`); the demux thread is its only user.
+/// Freed in `Drop` after `avformat_close_input` — dropping the `Box` runs
+/// the provider close (a stream stays valid until *we* close it,
+/// `stream_cb.h:56-57`; dropping the source **is** close, core `ByteSource`
+/// contract).
+#[cfg(feature = "ffmpeg")]
+struct CustomIoState {
+    source: Box<dyn ByteSource>,
+    interrupt: Arc<AtomicBool>,
+    cancelled: bool,
+}
 
-            let c_path = CString::new(path).map_err(|_| DecodeError::OpenFailed {
-                path: path.to_owned(),
-                code: -1,
-            })?;
+/// `read_packet` callback: `read(2)`-in-blocking-mode semantics, short reads
+/// allowed, 0 = EOF (`stream_cb.h:96-111`). Never panics across FFmpeg
+/// (panics become `AVERROR_EXIT`); never wedges the shutdown path (an
+/// observed interrupt cancels once, then aborts with `AVERROR_EXIT`, which
+/// the packet pump maps to `DecodeError::Interrupted`).
+#[cfg(feature = "ffmpeg")]
+unsafe extern "C" fn custom_io_read(
+    opaque: *mut std::ffi::c_void,
+    buf: *mut u8,
+    buf_size: std::ffi::c_int,
+) -> std::ffi::c_int {
+    use ffmpeg_sys_next::*;
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if opaque.is_null() || buf.is_null() || buf_size <= 0 {
+            return -libc::EIO;
+        }
+        // SAFETY: `opaque` is our `CustomIoState`, alive until `Drop`; the
+        // demux thread is its only accessor.
+        let state = unsafe { &mut *(opaque as *mut CustomIoState) };
+        if state.interrupt.load(Ordering::Acquire) {
+            // Shutdown observed before the read: give the provider its
+            // cancel (non-blocking by contract), once, then abort. A read
+            // already blocked *inside* the provider cannot be preempted
+            // without a helper thread (forbidden by the threading model) —
+            // providers must keep reads short or self-interrupting
+            // (documented on `ByteSource::cancel`).
+            if !state.cancelled {
+                state.cancelled = true;
+                state.source.cancel();
+            }
+            return AVERROR_EXIT;
+        }
+        // SAFETY: `buf`/`buf_size` come from the AVIO layer (positive —
+        // checked above; bounded by our own buffer size).
+        let out = unsafe { std::slice::from_raw_parts_mut(buf, buf_size as usize) };
+        match state.source.read(out) {
+            Ok(0) => 0, // EOF (ByteSource contract)
+            Ok(n) => n as std::ffi::c_int,
+            Err(_) => -libc::EIO,
+        }
+    }));
+    run.unwrap_or(AVERROR_EXIT)
+}
 
-            let mut fmt_ctx: *mut AVFormatContext = std::ptr::null_mut();
-
-            // SAFETY: all pointers are either null (let FFmpeg choose defaults)
-            // or freshly allocated; avformat_open_input frees fmt_ctx on error.
-            let ret = unsafe {
-                avformat_open_input(
-                    &mut fmt_ctx,
-                    c_path.as_ptr(),
-                    std::ptr::null_mut(), // auto-detect format
-                    std::ptr::null_mut(), // no extra options
-                )
+/// `seek` callback: absolute offsets (`seek_fn`, `stream_cb.h:121-126`) +
+/// size probe (`size_fn`, `:131-140`).
+///
+/// `AVSEEK_SIZE` answers the total size (`-1` when unknown — normal, not an
+/// error); `SEEK_SET` seeks absolutely (unseekable ⇒ `-1`, never fatal —
+/// the mpv post-open seekability probe lands here too); `SEEK_CUR`/`END`
+/// and negative targets ⇒ `-1` (our `ByteSource` is absolute-only, matching
+/// the `seek_fn` shape). Never panics across FFmpeg.
+#[cfg(feature = "ffmpeg")]
+unsafe extern "C" fn custom_io_seek(
+    opaque: *mut std::ffi::c_void,
+    offset: i64,
+    whence: std::ffi::c_int,
+) -> i64 {
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if opaque.is_null() {
+            return -1;
+        }
+        // SAFETY: same ownership as `custom_io_read`.
+        let state = unsafe { &mut *(opaque as *mut CustomIoState) };
+        if whence == ffmpeg_sys_next::AVSEEK_SIZE {
+            return state.source.size().map(|n| n as i64).unwrap_or(-1);
+        }
+        if whence == libc::SEEK_SET {
+            if offset < 0 {
+                return -1;
+            }
+            return match state.source.seek(offset as u64) {
+                Ok(()) => offset,
+                Err(_) => -1,
             };
-            if ret < 0 {
-                return Err(DecodeError::OpenFailed {
-                    path: path.to_owned(),
-                    code: ret,
-                });
-            }
+        }
+        -1
+    }));
+    run.unwrap_or(-1)
+}
 
-            // Install the interrupt callback BEFORE any blocking I/O. The
-            // `opaque` pointer comes from `Arc::as_ptr` and stays valid while
-            // the Demuxer (which owns a strong ref) is alive; the demuxer's
-            // Drop closes fmt_ctx before the Arc field is dropped.
-            unsafe {
-                (*fmt_ctx).interrupt_callback = AVIOInterruptCB {
-                    callback: Some(interrupt_cb),
-                    opaque: Arc::as_ptr(&interrupt) as *const AtomicBool as *mut std::ffi::c_void,
-                };
-            }
+/// Release a custom-IO pair AFTER `avformat_close_input` (S12b).
+///
+/// `avio_context_free` releases the buffer + context (never the opaque);
+/// dropping the state `Box` runs the provider close (`ByteSource` Drop).
+#[cfg(feature = "ffmpeg")]
+unsafe fn free_custom_io(
+    custom: Option<(
+        *mut ffmpeg_sys_next::AVIOContext,
+        *mut CustomIoState,
+    )>,
+) {
+    let Some((avio, state)) = custom else {
+        return;
+    };
+    // SAFETY: both came from `open_custom` (av_malloc'd buffer via
+    // `avio_alloc_context`, `Box::into_raw` state); the format context is
+    // already closed so nothing references them.
+    unsafe {
+        let mut a = avio;
+        ffmpeg_sys_next::avio_context_free(&mut a);
+        drop(Box::from_raw(state));
+    }
+}
 
-            // SAFETY: fmt_ctx is valid and non-null after avformat_open_input succeeded.
-            let ret = unsafe { avformat_find_stream_info(fmt_ctx, std::ptr::null_mut()) };
-            if ret < 0 {
-                // SAFETY: avformat_close_input sets the pointer to null.
-                unsafe { avformat_close_input(&mut fmt_ctx) };
-                return Err(DecodeError::OpenFailed {
-                    path: path.to_owned(),
-                    code: ret,
-                });
-            }
-
+/// Shared post-open: probe stream info + collect metadata (used by `open`
+/// and the S12b `open_custom`; `custom` carries the AVIO/state pair `Drop`
+/// must release after `avformat_close_input`).
+#[cfg(feature = "ffmpeg")]
+unsafe fn finish_open(
+    path: String,
+    mut fmt_ctx: *mut ffmpeg_sys_next::AVFormatContext,
+    interrupt: Arc<AtomicBool>,
+    custom: Option<(
+        *mut ffmpeg_sys_next::AVIOContext,
+        *mut CustomIoState,
+    )>,
+) -> Result<Demuxer, DecodeError> {
+    use ffmpeg_sys_next::*;
+    // SAFETY: fmt_ctx is valid and non-null (both openers succeeded).
+    let ret = unsafe { avformat_find_stream_info(fmt_ctx, std::ptr::null_mut()) };
+    if ret < 0 {
+        // SAFETY: avformat_close_input sets the pointer to null.
+        unsafe { avformat_close_input(&mut fmt_ctx) };
+        // SAFETY: pair came from `open_custom` (or `None` for file opens);
+        // the format context is closed above.
+        unsafe { free_custom_io(custom) };
+        return Err(DecodeError::OpenFailed { path, code: ret });
+    }
+    // Moved verbatim from the pre-S12b `open` tail (only `Ok(Demuxer)`
+    // gains `custom_io`).
             // Collect per-stream metadata + the libmpv-parity track list.
             // SAFETY: fmt_ctx is valid; nb_streams is within bounds of streams[].
             let (streams, tracks) = unsafe {
@@ -495,7 +650,7 @@ impl Demuxer {
             let chapters = unsafe { format_chapters(fmt_ctx) };
 
             Ok(Demuxer {
-                path: path.to_owned(),
+                path,
                 streams,
                 format_name,
                 long_format_name,
@@ -504,7 +659,205 @@ impl Demuxer {
                 tracks,
                 interrupt,
                 fmt_ctx,
+                custom_io: custom,
             })
+}
+
+impl Demuxer {
+    /// Open a media file at `path` and probe stream information.
+    ///
+    /// `interrupt` is a shared cancellation flag installed as an
+    /// `AVIOInterruptCB`; set it to abort blocking demux I/O.
+    ///
+    /// `hw_accel` is informational at this stage (used to set options on the
+    /// format context in future) but does not affect what streams are opened.
+    pub fn open(
+        path: &str,
+        _hw_accel: HwAccelKind,
+        interrupt: Arc<AtomicBool>,
+    ) -> Result<Self, DecodeError> {
+        #[cfg(not(feature = "ffmpeg"))]
+        {
+            let _ = (path, interrupt);
+            return Err(DecodeError::NotBuilt);
+        }
+
+        #[cfg(feature = "ffmpeg")]
+        {
+            use ffmpeg_sys_next::*;
+
+            let c_path = CString::new(path).map_err(|_| DecodeError::OpenFailed {
+                path: path.to_owned(),
+                code: -1,
+            })?;
+
+            let mut fmt_ctx: *mut AVFormatContext = std::ptr::null_mut();
+
+            // SAFETY: all pointers are either null (let FFmpeg choose defaults)
+            // or freshly allocated; avformat_open_input frees fmt_ctx on error.
+            let ret = unsafe {
+                avformat_open_input(
+                    &mut fmt_ctx,
+                    c_path.as_ptr(),
+                    std::ptr::null_mut(), // auto-detect format
+                    std::ptr::null_mut(), // no extra options
+                )
+            };
+            if ret < 0 {
+                return Err(DecodeError::OpenFailed {
+                    path: path.to_owned(),
+                    code: ret,
+                });
+            }
+
+            // Install the interrupt callback BEFORE any blocking I/O. The
+            // `opaque` pointer comes from `Arc::as_ptr` and stays valid while
+            // the Demuxer (which owns a strong ref) is alive; the demuxer's
+            // Drop closes fmt_ctx before the Arc field is dropped.
+            unsafe {
+                (*fmt_ctx).interrupt_callback = AVIOInterruptCB {
+                    callback: Some(interrupt_cb),
+                    opaque: Arc::as_ptr(&interrupt) as *const AtomicBool as *mut std::ffi::c_void,
+                };
+            }
+
+            // SAFETY: post-open probing + metadata collection live in
+            // `finish_open` (shared with the S12b custom-IO opener);
+            // fmt_ctx is valid and non-null (open_input succeeded above).
+            return unsafe { finish_open(path.to_owned(), fmt_ctx, interrupt, None) };
+        }
+    }
+
+    /// Open a custom-protocol stream through a registered handler source.
+    ///
+    /// S12b demux entry point (mpv `mpv_stream_cb_add_ro` + `stream_cb.h`
+    /// open path): `source` is the handler's per-stream instance for the
+    /// full URL (prefix included). Issues the mpv seek-to-0 probe
+    /// (`stream_cb.h:114-128` — establishes seekability + start-at-0;
+    /// failure only means unseekable, never open failure), then routes the
+    /// bytes through the normal demux path (custom `AVIOContext`), so
+    /// EOF/seek semantics stay mpv-faithful.
+    ///
+    /// `display_name` (usually the full URL) is metadata only — shown in
+    /// errors and [`Demuxer::path`], never parsed. Callers must redact
+    /// credentials before passing one (see `ffi::redact_url`).
+    pub fn open_custom(
+        display_name: &str,
+        mut source: Box<dyn ByteSource>,
+        interrupt: Arc<AtomicBool>,
+    ) -> Result<Self, DecodeError> {
+        #[cfg(not(feature = "ffmpeg"))]
+        {
+            let _ = (display_name, source, interrupt);
+            return Err(DecodeError::NotBuilt);
+        }
+
+        #[cfg(feature = "ffmpeg")]
+        {
+            use ffmpeg_sys_next::*;
+
+            // mpv post-open probe: seek to 0 to test seekability (result
+            // only informs later seeks — unseekable is a normal case).
+            let _ = source.seek(0);
+
+            let state = Box::new(CustomIoState {
+                source,
+                interrupt: Arc::clone(&interrupt),
+                cancelled: false,
+            });
+            let opaque = Box::into_raw(state) as *mut std::ffi::c_void;
+
+            // 32 KiB buffer (typical page-cache multiple). av_malloc'd:
+            // `avio_alloc_context` takes ownership; `avio_context_free`
+            // releases it in `Drop`.
+            const AVIO_BUFFER_SIZE: std::ffi::c_int = 32 * 1024;
+            // SAFETY: av_malloc'd, null-checked below; freed by
+            // avio_context_free (or on the error paths here).
+            let buffer = unsafe { av_malloc(AVIO_BUFFER_SIZE as usize) as *mut u8 };
+            if buffer.is_null() {
+                // SAFETY: just `Box::into_raw`'d above; FFmpeg never saw it.
+                unsafe {
+                    drop(Box::from_raw(opaque as *mut CustomIoState));
+                }
+                return Err(DecodeError::OpenFailed {
+                    path: display_name.to_owned(),
+                    code: -12, // ENOMEM
+                });
+            }
+            // SAFETY: buffer is av_malloc'd + sized; callbacks match the
+            // avio_alloc_context contract (panic-free, EOF/AVERROR-coded).
+            let avio = unsafe {
+                avio_alloc_context(
+                    buffer,
+                    AVIO_BUFFER_SIZE,
+                    0, // read-only (`ro` — no write callbacks, ever)
+                    opaque,
+                    Some(custom_io_read),
+                    None,
+                    Some(custom_io_seek),
+                )
+            };
+            if avio.is_null() {
+                unsafe {
+                    av_free(buffer as *mut std::ffi::c_void);
+                    drop(Box::from_raw(opaque as *mut CustomIoState));
+                }
+                return Err(DecodeError::OpenFailed {
+                    path: display_name.to_owned(),
+                    code: -12,
+                });
+            }
+
+            // SAFETY: avformat_alloc_context returns a valid context or null.
+            let mut fmt_ctx = unsafe { avformat_alloc_context() };
+            if fmt_ctx.is_null() {
+                unsafe {
+                    let mut a = avio;
+                    avio_context_free(&mut a);
+                    drop(Box::from_raw(opaque as *mut CustomIoState));
+                }
+                return Err(DecodeError::OpenFailed {
+                    path: display_name.to_owned(),
+                    code: -12,
+                });
+            }
+            unsafe {
+                (*fmt_ctx).pb = avio;
+                (*fmt_ctx).flags |= AVFMT_FLAG_CUSTOM_IO;
+                (*fmt_ctx).interrupt_callback = AVIOInterruptCB {
+                    callback: Some(interrupt_cb),
+                    opaque: Arc::as_ptr(&interrupt) as *const AtomicBool
+                        as *mut std::ffi::c_void,
+                };
+            }
+            // SAFETY: fmt_ctx valid with custom pb; NULL filename (custom IO).
+            let ret = unsafe {
+                avformat_open_input(
+                    &mut fmt_ctx,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if ret < 0 {
+                // SAFETY: with CUSTOM_IO the close leaves our pair alone;
+                // release it explicitly.
+                unsafe { avformat_close_input(&mut fmt_ctx) };
+                unsafe { free_custom_io(Some((avio, opaque as *mut CustomIoState))) };
+                return Err(DecodeError::OpenFailed {
+                    path: display_name.to_owned(),
+                    code: ret,
+                });
+            }
+            // SAFETY: post-open probing shared with `open`; fmt_ctx valid.
+            unsafe {
+                finish_open(
+                    display_name.to_owned(),
+                    fmt_ctx,
+                    interrupt,
+                    Some((avio, opaque as *mut CustomIoState)),
+                )
+            }
         }
     }
 
@@ -689,6 +1042,27 @@ pub struct EncodedPacket {
 // Drop, and that is safe to call from any thread that owns the packet.
 #[cfg(feature = "ffmpeg")]
 unsafe impl Send for EncodedPacket {}
+
+#[cfg(test)]
+mod scheme_tests {
+    use super::is_builtin_scheme;
+
+    #[test]
+    fn builtin_check_edges() {
+        // lavf-native transports are always built-in (dynamic list under
+        // ffmpeg, static floor otherwise — both must agree here).
+        for proto in ["file", "http", "https"] {
+            assert!(is_builtin_scheme(proto), "{proto} must be built-in");
+        }
+        // Empty, malformed, and custom names are never built-in.
+        for proto in ["", "1bad", "UPPER", "aviotestxyz", "demo"] {
+            assert!(!is_builtin_scheme(proto), "{proto:?} must not be built-in");
+        }
+        // Exact bytes (mpv strcmp parity): no case folding.
+        assert!(!is_builtin_scheme("FILE"));
+        assert!(!is_builtin_scheme("Http"));
+    }
+}
 
 impl Drop for EncodedPacket {
     fn drop(&mut self) {

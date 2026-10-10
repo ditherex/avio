@@ -35,6 +35,9 @@ use engine_core::{
     PlaybackParams, PlaybackState, PlaylistQueue, PropertyFormat, PropertyKind, PropertyRegistry,
     PropertyValue,
 };
+use engine_core::protocols::{
+    ByteSource, ProtocolError, ProtocolHandler, ProtocolRegistry, split_scheme,
+};
 
 mod playback;
 
@@ -134,6 +137,13 @@ pub struct EngineCtx {
     /// producer ever blocks (the bridge is `try_send`-only by construction:
     /// a full queue drops + flags overflow).
     logs: LogRegistry,
+    /// Custom-protocol registry (S12b, mpv `mpv_stream_cb_add_ro` analog).
+    /// Scheme → C-backed handler; consulted by `open_video_decoder` at load
+    /// time (caller thread). No removal API by design (registrations die
+    /// with the context — mpv `stream_cb.h:224-226` parity, so removal races
+    /// cannot exist). No network code lives behind it — transports are
+    /// FFmpeg lavf or the consumer's callbacks; this is AVIO-style glue.
+    protocols: ProtocolRegistry,
     /// Hook registrations (S9, mpv `mpv_hook_add` analog). Touched only on
     /// the calling thread — like `playlist`, never shared with the
     /// decode/render threads. A load blocked in `fire_hooks` parks without
@@ -186,6 +196,7 @@ impl EngineCtx {
             event_hook_name: None,
             event_log: None,
             logs: LogRegistry::new(1000),
+            protocols: ProtocolRegistry::new(),
             hooks: Vec::new(),
             hook_seq: 0,
             next_hook_id: 1,
@@ -1381,9 +1392,81 @@ pub unsafe extern "C" fn engine_renderer_ready(ctx: *const EngineCtx) -> c_int {
 fn open_video_decoder(
     path: &str,
     interrupt: Arc<AtomicBool>,
+    protocols: &ProtocolRegistry,
 ) -> Result<(engine_decode::VideoDecoder, engine_decode::HwAccelKind, Option<String>), EngineError>
 {
     use engine_decode::{HwAccelKind, VideoDecoder};
+
+    // S12b: a registered custom scheme routes through the handler's bytes
+    // (decode-thread callbacks) instead of the file path. The handler gets
+    // the FULL URL (prefix included, mpv `stream_cb.h:208-215` parity); the
+    // demuxer and every error/log surface get the REDACTED form (S12b
+    // security rule — no userinfo/query credentials past this point).
+    if let Ok((scheme, _)) = split_scheme(path) {
+        if protocols.contains(scheme) {
+            // Fresh stream per attempt (a failed VAAPI open drops its
+            // source with it — close-then-reopen, like mpv).
+            let open_source = || {
+                protocols.open(path).map_err(|e| EngineError::DecodeError {
+                    code: -1,
+                    msg: format!(
+                        "custom protocol '{scheme}' refused '{}': {e}",
+                        redact_url(path)
+                    ),
+                })
+            };
+            let display = redact_url(path);
+            // The VAAPI path only makes sense when the full render stack is
+            // compiled in; otherwise there is no way to present a hardware
+            // surface.
+            #[cfg(all(
+                feature = "linux-vaapi-vulkan",
+                feature = "libplacebo",
+                target_os = "linux"
+            ))]
+            {
+                match open_source().and_then(|source| {
+                    VideoDecoder::open_custom(
+                        &display,
+                        source,
+                        HwAccelKind::Vaapi,
+                        None,
+                        Arc::clone(&interrupt),
+                    )
+                    .map_err(EngineError::from)
+                }) {
+                    Ok(dec) => return Ok((dec, HwAccelKind::Vaapi, None)),
+                    Err(e) => {
+                        tracing::warn!(
+                            "VAAPI unavailable for '{}'; falling back to software decode ({e})",
+                            redact_url(path),
+                        );
+                    }
+                }
+            }
+            let dec = open_source()
+                .and_then(|source| {
+                    VideoDecoder::open_custom(
+                        &display,
+                        source,
+                        HwAccelKind::Software,
+                        None,
+                        Arc::clone(&interrupt),
+                    )
+                    .map_err(EngineError::from)
+                })?;
+            let warning = if cfg!(all(
+                feature = "linux-vaapi-vulkan",
+                feature = "libplacebo",
+                target_os = "linux"
+            )) {
+                Some("VAAPI decode unavailable; using software decode".to_owned())
+            } else {
+                None
+            };
+            return Ok((dec, HwAccelKind::Software, warning));
+        }
+    }
 
     // The VAAPI path only makes sense when the full render stack is compiled
     // in; otherwise there is no way to present a hardware surface.
@@ -1670,7 +1753,7 @@ impl EngineCtx {
         let interrupt = Arc::new(AtomicBool::new(false));
 
         let (decoder, hw_kind, fallback_warning) =
-            match open_video_decoder(path, Arc::clone(&interrupt)) {
+            match open_video_decoder(path, Arc::clone(&interrupt), &self.protocols) {
             Ok(x) => x,
             Err(e) => {
                 // S12a producer: load failures are log-visible (the tap only
@@ -4134,6 +4217,222 @@ pub unsafe extern "C" fn engine_hook_continue(ctx: *mut EngineCtx, id: u64) -> c
     ctx.hook_continue(id)
 }
 
+// ── Custom stream protocols (libmpv parity S12b) ────────────────────────────
+// `engine_stream_cb_add_ro` + the decode-side registry dispatch.
+//
+// Mirrors mpv `mpv_stream_cb_add_ro` (`../mpv/include/mpv/stream_cb.h:233`,
+// verified 2026-10-10) with the `mpv_stream_cb_info` table (`:169-190`):
+// `read_fn` + `close_fn` mandatory; `seek_fn` / `size_fn` / `cancel_fn`
+// (since API 1.106) optional with defined absent-behaviour; `open_fn`
+// receives the full URI *with* protocol prefix and fills the table during
+// the call only (`:196-214`); duplicate protocol ⇒ INVALID_PARAMETER
+// (`:225-231`); read-only only (`:216-218`).
+
+/// Read callback for a custom-protocol stream instance (mpv
+/// `mpv_stream_cb_read_fn`, `stream_cb.h:106`).
+///
+/// Semantics match `read(2)` in blocking mode: short reads allowed (fewer
+/// bytes than requested — the demuxer retries for the rest); return 0 for
+/// final EOF (the demuxer may retry or seek); negative for an error.
+/// Runs on the decode thread. Must not call any `engine_*` function (flat
+/// prohibition — with our single-ctx model mpv's cross-instance exception
+/// cannot occur), must not unwind, must not block indefinitely.
+pub type engine_stream_read_fn =
+    Option<extern "C" fn(cookie: *mut c_void, buf: *mut c_char, nbytes: u64) -> i64>;
+/// Seek callback (mpv `mpv_stream_cb_seek_fn`, `stream_cb.h:121-126`).
+/// Absolute byte offset in, resulting offset out, negative on failure.
+/// NULL ⇒ unseekable (the demuxer probes seek-to-0 right after open to
+/// test seekability). Same thread/ABI rules as `read_fn`.
+pub type engine_stream_seek_fn = Option<extern "C" fn(cookie: *mut c_void, offset: i64) -> i64>;
+/// Size callback (mpv `mpv_stream_cb_size_fn`, `stream_cb.h:131-140`).
+/// Total size in bytes, negative when unknown (a normal case, not an
+/// error). NULL ⇒ unknown. Same thread/ABI rules as `read_fn`.
+pub type engine_stream_size_fn = Option<extern "C" fn(cookie: *mut c_void) -> i64>;
+/// Close callback (mpv `mpv_stream_cb_close_fn`, `stream_cb.h:146-148`).
+/// Mandatory — *"the close callback will terminate the stream instance"*.
+/// Runs when the demuxer drops the stream (never call it yourself); the
+/// cookie is dead afterwards. Same thread/ABI rules as `read_fn`.
+pub type engine_stream_close_fn = Option<extern "C" fn(cookie: *mut c_void)>;
+/// Cancel callback (mpv `mpv_stream_cb_cancel_fn`, `stream_cb.h:153-155`,
+/// since API 1.106). Invoked when shutdown is observed before a read;
+/// may run on any thread; must not block. NULL ⇒ nothing to cancel
+/// (in-memory sources need nothing). Same ABI rules as `read_fn`.
+pub type engine_stream_cancel_fn = Option<extern "C" fn(cookie: *mut c_void)>;
+/// Open callback for a read-only custom protocol (mpv
+/// `mpv_stream_cb_open_ro_fn`, `stream_cb.h:208-215`).
+///
+/// Receives the full URI *with* protocol prefix and fills `info` (cookie +
+/// callback table) during the call only. Return 0 on success, negative
+/// (`MPV_ERROR_LOADING_FAILED` analog) to refuse the URL. Each stream
+/// instance may carry different callbacks. Same ABI rules as `read_fn`.
+pub type engine_stream_open_fn = Option<
+    extern "C" fn(user_data: *mut c_void, uri: *const c_char, info: *mut EngineStreamInfo) -> c_int,
+>;
+
+/// Per-stream callback table (mpv `mpv_stream_cb_info`, `stream_cb.h:169-190`
+/// analog). Filled by `open_fn` during the open call; `read_fn` + `close_fn`
+/// are mandatory (missing either refuses the URL).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct EngineStreamInfo {
+    /// Opaque cookie passed to every other callback (mpv: *"doesn't even
+    /// need to be a valid pointer"* — never interpreted by us). Valid until
+    /// *we* call `close_fn` (`stream_cb.h:56-57`).
+    pub cookie: *mut c_void,
+    /// Mandatory read callback (see [`engine_stream_read_fn`]).
+    pub read_fn: engine_stream_read_fn,
+    /// Optional seek callback (NULL ⇒ unseekable).
+    pub seek_fn: engine_stream_seek_fn,
+    /// Optional size callback (NULL ⇒ unknown size).
+    pub size_fn: engine_stream_size_fn,
+    /// Mandatory close callback (see [`engine_stream_close_fn`]).
+    pub close_fn: engine_stream_close_fn,
+    /// Optional cancel callback (NULL ⇒ nothing to cancel).
+    pub cancel_fn: engine_stream_cancel_fn,
+}
+
+/// Stable C ABI name for the stream callback table.
+#[allow(non_camel_case_types)]
+pub type engine_stream_info_t = EngineStreamInfo;
+
+/// A registered custom protocol: the C `open_fn` + `user_data` behind a
+/// core [`ProtocolHandler`] (open runs on the demux thread via
+/// `Demuxer::open_custom`; register/lookup run on the calling thread).
+///
+/// Addresses only, never dereferenced here (the S7 wakeup-callback handoff
+/// pattern): the C side owns the `user_data` lifetime (valid until context
+/// destroy — registrations die with the context, mpv `stream_cb.h:224-226`
+/// parity, so no removal API exists to race).
+struct CProtocolOpener {
+    user_data: usize,
+    open_fn: extern "C" fn(*mut c_void, *const c_char, *mut EngineStreamInfo) -> c_int,
+}
+
+// SAFETY: address-only state; the open call itself runs on a single thread
+// at a time per stream (demux-thread contract), and registration lives
+// behind the session lock like every other ctx field.
+unsafe impl Send for CProtocolOpener {}
+unsafe impl Sync for CProtocolOpener {}
+
+impl ProtocolHandler for CProtocolOpener {
+    fn open(&self, url: &str) -> Result<Box<dyn ByteSource>, ProtocolError> {
+        let uri = CString::new(url).map_err(|_| ProtocolError::OpenFailed)?;
+        let mut info = EngineStreamInfo {
+            cookie: std::ptr::null_mut(),
+            read_fn: None,
+            seek_fn: None,
+            size_fn: None,
+            close_fn: None,
+            cancel_fn: None,
+        };
+        // `user_data` is opaque handoff, never dereferenced here. The
+        // provider must fill `info` during the call and must not call back
+        // into the ABI, unwind, or block indefinitely (documented on the
+        // extern).
+        let rc = (self.open_fn)(
+            self.user_data as *mut c_void,
+            uri.as_ptr(),
+            &mut info as *mut EngineStreamInfo,
+        );
+        if rc != 0 {
+            return Err(ProtocolError::OpenFailed);
+        }
+        let (Some(read_fn), Some(close_fn)) = (info.read_fn, info.close_fn) else {
+            // Mandatory callbacks missing (stream_cb.h:169-190) — refuse.
+            return Err(ProtocolError::OpenFailed);
+        };
+        Ok(Box::new(CByteSource {
+            cookie: info.cookie as usize,
+            read_fn,
+            seek_fn: info.seek_fn,
+            size_fn: info.size_fn,
+            close_fn,
+            cancel_fn: info.cancel_fn,
+        }))
+    }
+}
+
+/// One open custom-protocol stream: the C callback table behind a core
+/// [`ByteSource`] (the `read`/`seek`/`size` side of `mpv_stream_cb_info`).
+///
+/// Dropping this **is** close (calls `close_fn` exactly once — the mandatory
+/// `close_fn` analog); the cookie is dead afterwards (`stream_cb.h:56-57`).
+struct CByteSource {
+    cookie: usize,
+    read_fn: extern "C" fn(*mut c_void, *mut c_char, u64) -> i64,
+    seek_fn: engine_stream_seek_fn,
+    size_fn: engine_stream_size_fn,
+    close_fn: extern "C" fn(*mut c_void),
+    cancel_fn: engine_stream_cancel_fn,
+}
+
+// SAFETY: address + function-pointer state only; all use happens on the
+// demux thread (decode-thread callback contract).
+unsafe impl Send for CByteSource {}
+
+impl ByteSource for CByteSource {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, ProtocolError> {
+        // SAFETY: the provider contract guarantees a readable `nbytes`
+        // buffer; `cookie` is opaque handoff. Short reads allowed, 0 = EOF,
+        // negative = error (`stream_cb.h:96-111`).
+        let n = unsafe {
+            (self.read_fn)(
+                self.cookie as *mut c_void,
+                buf.as_mut_ptr() as *mut c_char,
+                buf.len() as u64,
+            )
+        };
+        if n < 0 {
+            return Err(ProtocolError::ReadFailed);
+        }
+        // Clamp a lying provider (more than requested) to the buffer.
+        Ok((n as usize).min(buf.len()))
+    }
+
+    fn seek(&mut self, offset: u64) -> Result<(), ProtocolError> {
+        let Some(seek_fn) = self.seek_fn else {
+            return Err(ProtocolError::SeekFailed);
+        };
+        // SAFETY: same handoff as `read`.
+        let got = unsafe { seek_fn(self.cookie as *mut c_void, offset as i64) };
+        if got < 0 {
+            return Err(ProtocolError::SeekFailed);
+        }
+        Ok(())
+    }
+
+    fn size(&self) -> Option<u64> {
+        let size_fn = self.size_fn?;
+        // SAFETY: same handoff as `read`.
+        let n = unsafe { size_fn(self.cookie as *mut c_void) };
+        if n < 0 {
+            None
+        } else {
+            Some(n as u64)
+        }
+    }
+
+    fn cancel(&self) {
+        // Non-blocking by contract; may run on any thread.
+        if let Some(cancel_fn) = self.cancel_fn {
+            // SAFETY: same handoff as `read`.
+            unsafe {
+                cancel_fn(self.cookie as *mut c_void);
+            }
+        }
+    }
+}
+
+impl Drop for CByteSource {
+    fn drop(&mut self) {
+        // SAFETY: `close_fn` is mandatory (checked at open); called exactly
+        // once here — the stream terminates with this call (`:146-148`).
+        unsafe {
+            (self.close_fn)(self.cookie as *mut c_void);
+        }
+    }
+}
+
 // ── Log subscription (libmpv parity S12a) ──────────────────────────────────
 // `engine_request_log_messages` + the `LOG_MESSAGE` event.
 //
@@ -4220,6 +4519,108 @@ pub unsafe extern "C" fn engine_request_log_messages(
         }
     };
     ctx.request_logs(level)
+}
+
+/// Register a custom read-only stream protocol (mpv `mpv_stream_cb_add_ro`,
+/// `stream_cb.h:233` analog).
+///
+/// After this call, loads of `protocol://…` URLs open through `open_fn`
+/// (which receives the full URI *with* prefix and fills the per-stream
+/// callback table during the call) instead of the file path, and decode
+/// through the normal demux path (custom `AVIOContext`) — EOF/seek semantics
+/// stay mpv-faithful. The seek-to-0 probe runs right after open (mpv
+/// `stream_cb.h:114-128`): unseekable is a normal outcome, never open
+/// failure.
+///
+/// Rules (mpv parity): `protocol` is a URI scheme (lowercase
+/// `a–z` first, then `a–z 0–9 + - .` — uppercase is rejected, not folded,
+/// because mpv matches with `strcmp`); duplicates keep the previous handler
+/// and fail; any scheme FFmpeg already serves (`file`, `http(s)`, … —
+/// asked of lavf itself, not a hardcoded list) is rejected; `open_fn` is
+/// mandatory. There is no removal API (registrations die with the context —
+/// `stream_cb.h:224-226`); there are no writable protocols (`ro` only —
+/// `:216-218`).
+///
+/// Thread-safety contract (binding): callbacks run on the decode thread;
+/// they must not call any `engine_*` function (flat — no cross-instance
+/// exception under our single-ctx model), must not unwind, and must not
+/// block indefinitely. `cancel_fn` (when set) is non-blocking and may run on
+/// any thread. The cookie lives until *we* call `close_fn` — never close it
+/// yourself (`:56-57`).
+///
+/// Security notes (binding): no network code lives in-tree — transports are
+/// FFmpeg lavf or the consumer's callbacks; custom schemes receive no
+/// sandboxing (a malicious `open_fn` runs with host privileges — vet
+/// providers); loads and errors redact URLs to scheme+host (never userinfo,
+/// query, or fragment).
+///
+/// Returns 0 on success, or a negative error code: `-100` on null ctx /
+/// null protocol / null `open_fn` / ill-formed scheme / duplicate protocol /
+/// built-in collision (the reason is in `engine_last_error`); `-5` on
+/// non-UTF-8 protocol.
+///
+/// mpv reference: `mpv_stream_cb_add_ro`, `stream_cb.h:216-233` (+ registry
+/// `player/client.c:2201-2260`, built-in check `stream/stream.c:953-965`).
+#[no_mangle]
+pub unsafe extern "C" fn engine_stream_cb_add_ro(
+    ctx: *mut EngineCtx,
+    protocol: *const c_char,
+    user_data: *mut c_void,
+    open_fn: engine_stream_open_fn,
+) -> c_int {
+    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+        return -100;
+    };
+    if protocol.is_null() {
+        let e = EngineError::Other(anyhow::anyhow!("stream_cb_add_ro: null protocol"));
+        ctx.set_error(&e);
+        return e.c_code();
+    }
+    let Some(open_fn) = open_fn else {
+        let e = EngineError::Other(anyhow::anyhow!("stream_cb_add_ro: null open_fn"));
+        ctx.set_error(&e);
+        return e.c_code();
+    };
+    let scheme = match unsafe { CStr::from_ptr(protocol) }.to_str() {
+        Ok(s) => s,
+        Err(_) => {
+            let e = EngineError::InvalidState("protocol is not valid UTF-8".into());
+            ctx.set_error(&e);
+            return e.c_code();
+        }
+    };
+    if engine_core::protocols::validate_scheme(scheme).is_err() {
+        let e = EngineError::Other(anyhow::anyhow!("invalid protocol scheme '{scheme}'"));
+        ctx.set_error(&e);
+        return e.c_code();
+    }
+    if engine_decode::demux::is_builtin_scheme(scheme) {
+        let e = EngineError::Other(anyhow::anyhow!(
+            "protocol '{scheme}' collides with built-in handling"
+        ));
+        ctx.set_error(&e);
+        return e.c_code();
+    }
+    // `open_fn` is non-null by the check above; stored by value, called
+    // on the demux thread under the provider's own table contract.
+    let opener = CProtocolOpener {
+        user_data: user_data as usize,
+        open_fn,
+    };
+    match ctx.protocols.register(scheme, Arc::new(opener)) {
+        Ok(()) => 0,
+        Err(ProtocolError::AlreadyRegistered) => {
+            let e = EngineError::Other(anyhow::anyhow!("protocol '{scheme}' already registered"));
+            ctx.set_error(&e);
+            e.c_code()
+        }
+        Err(e) => {
+            // Unreachable (scheme validated above) — never panic on FFI.
+            let err = EngineError::Other(anyhow::anyhow!("protocol '{scheme}' rejected: {e}"));
+            ctx.set_error(&err);
+            err.c_code()
+        }
+    }
 }
 
 // ── Wakeup + event mask (libmpv parity S7) ─────────────────────────────────
@@ -5248,6 +5649,239 @@ mod tests {
         assert_eq!(redact_url("demo://host/path"), "demo://host");
         assert_eq!(redact_url("foo://"), "foo://");
         assert_eq!(redact_url("bogus-no-separator"), "bogus-no-separator");
+    }
+
+    // ── libmpv parity S12b: custom stream protocols ──────────────────────
+
+    /// Fake provider backing the S12b bridge tests: serves canned bytes.
+    struct FakeStream {
+        pos: usize,
+    }
+
+    static FAKE_DATA: &[u8] = b"aviotest-canned-bytes";
+    static FAKE_SEEN: Lazy<StdMutex<Vec<String>>> = Lazy::new(|| StdMutex::new(Vec::new()));
+    static FAKE_CLOSES: Lazy<std::sync::atomic::AtomicUsize> =
+        Lazy::new(|| std::sync::atomic::AtomicUsize::new(0));
+    static FAKE_CANCELS: Lazy<std::sync::atomic::AtomicUsize> =
+        Lazy::new(|| std::sync::atomic::AtomicUsize::new(0));
+
+    extern "C" fn fake_read(cookie: *mut c_void, buf: *mut c_char, nbytes: u64) -> i64 {
+        if cookie.is_null() || buf.is_null() {
+            return -1;
+        }
+        // SAFETY: cookie is our Box<FakeStream>, alive until fake_close.
+        let st = unsafe { &mut *(cookie as *mut FakeStream) };
+        let rest = &FAKE_DATA[st.pos.min(FAKE_DATA.len())..];
+        let n = (rest.len() as u64).min(nbytes) as usize;
+        // SAFETY: `buf` holds `nbytes` writable bytes by contract.
+        unsafe {
+            std::ptr::copy_nonoverlapping(rest.as_ptr(), buf as *mut u8, n);
+        }
+        st.pos += n;
+        n as i64
+    }
+
+    extern "C" fn fake_seek(cookie: *mut c_void, offset: i64) -> i64 {
+        if cookie.is_null() || offset < 0 || offset as usize > FAKE_DATA.len() {
+            return -1;
+        }
+        // SAFETY: same ownership as fake_read.
+        unsafe {
+            (*(cookie as *mut FakeStream)).pos = offset as usize;
+        }
+        offset
+    }
+
+    extern "C" fn fake_size(cookie: *mut c_void) -> i64 {
+        if cookie.is_null() {
+            return -1;
+        }
+        FAKE_DATA.len() as i64
+    }
+
+    extern "C" fn fake_close(cookie: *mut c_void) {
+        if cookie.is_null() {
+            return;
+        }
+        // SAFETY: Box from fake_open; dropped exactly once here (close is
+        // termination — the bridge calls it once via Drop).
+        unsafe {
+            drop(Box::from_raw(cookie as *mut FakeStream));
+        }
+        FAKE_CLOSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    extern "C" fn fake_cancel(cookie: *mut c_void) {
+        if cookie.is_null() {
+            return;
+        }
+        FAKE_CANCELS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    extern "C" fn fake_open(
+        _user_data: *mut c_void,
+        uri: *const c_char,
+        info: *mut EngineStreamInfo,
+    ) -> c_int {
+        if uri.is_null() || info.is_null() {
+            return -1;
+        }
+        let url = unsafe { CStr::from_ptr(uri) }.to_string_lossy().into_owned();
+        FAKE_SEEN.lock().expect("fake seen poisoned").push(url);
+        let cookie = Box::into_raw(Box::new(FakeStream { pos: 0 }));
+        // SAFETY: `info` is valid for the open call by contract.
+        unsafe {
+            (*info).cookie = cookie as *mut c_void;
+            (*info).read_fn = Some(fake_read);
+            (*info).seek_fn = Some(fake_seek);
+            (*info).size_fn = Some(fake_size);
+            (*info).close_fn = Some(fake_close);
+            (*info).cancel_fn = Some(fake_cancel);
+        }
+        0
+    }
+
+    extern "C" fn refuse_open(
+        _user_data: *mut c_void,
+        _uri: *const c_char,
+        _info: *mut EngineStreamInfo,
+    ) -> c_int {
+        -1
+    }
+
+    fn add_ro(ctx_ptr: *mut EngineCtx, scheme: &str, open: engine_stream_open_fn) -> c_int {
+        let c = CString::new(scheme).unwrap();
+        unsafe { engine_stream_cb_add_ro(ctx_ptr, c.as_ptr(), std::ptr::null_mut(), open) }
+    }
+
+    #[test]
+    fn stream_add_ro_validates() {
+        let scheme = CString::new("aviotest").unwrap();
+        unsafe {
+            assert_eq!(
+                engine_stream_cb_add_ro(
+                    std::ptr::null_mut(),
+                    scheme.as_ptr(),
+                    std::ptr::null_mut(),
+                    Some(fake_open)
+                ),
+                -100
+            );
+        }
+        let mut ctx = bare_ctx();
+        let ptr: *mut EngineCtx = &mut ctx;
+        unsafe {
+            assert_eq!(
+                engine_stream_cb_add_ro(ptr, std::ptr::null(), std::ptr::null_mut(), Some(fake_open)),
+                -100
+            );
+            assert_eq!(
+                engine_stream_cb_add_ro(ptr, scheme.as_ptr(), std::ptr::null_mut(), None),
+                -100
+            );
+            // Non-UTF-8 scheme.
+            assert_eq!(
+                engine_stream_cb_add_ro(
+                    ptr,
+                    [0xFFu8, 0].as_ptr() as *const _,
+                    std::ptr::null_mut(),
+                    Some(fake_open)
+                ),
+                -5
+            );
+        }
+        // Ill-formed schemes (uppercase never folds — mpv strcmp parity).
+        for bad in ["", "1bad", "UPPER", "has space", "with/slash", "under_score"] {
+            assert_eq!(add_ro(ptr, bad, Some(fake_open)), -100, "{bad:?}");
+        }
+        assert_eq!(ctx.protocols.scheme_count(), 0);
+        // Built-in collision (asked of lavf under ffmpeg, static floor
+        // otherwise — file/http(s) are built-in under both).
+        for builtin in ["file", "http", "https"] {
+            assert_eq!(add_ro(ptr, builtin, Some(fake_open)), -100, "{builtin}");
+        }
+        let err = unsafe { CStr::from_ptr(engine_last_error(ptr)) }
+            .to_string_lossy()
+            .into_owned();
+        assert!(err.contains("built-in"), "collision named: {err}");
+        // Register + duplicate keeps the first handler.
+        assert_eq!(add_ro(ptr, "aviotest", Some(fake_open)), 0);
+        assert_eq!(ctx.protocols.scheme_count(), 1);
+        assert_eq!(add_ro(ptr, "aviotest", Some(refuse_open)), -100);
+        assert_eq!(ctx.protocols.scheme_count(), 1);
+        let err = unsafe { CStr::from_ptr(engine_last_error(ptr)) }
+            .to_string_lossy()
+            .into_owned();
+        assert!(err.contains("already registered"), "duplicate named: {err}");
+    }
+
+    #[test]
+    fn stream_handler_dispatch_reads_to_eof() {
+        let mut ctx = bare_ctx();
+        let ptr: *mut EngineCtx = &mut ctx;
+        assert_eq!(add_ro(ptr, "aviotest", Some(fake_open)), 0);
+        assert_eq!(add_ro(ptr, "aviorefuse", Some(refuse_open)), 0);
+        // Refusal propagates (mpv LOADING_FAILED analog).
+        assert_eq!(
+            ctx.protocols.open("aviorefuse://x").map(|_| ()),
+            Err(ProtocolError::OpenFailed)
+        );
+        // Unknown scheme misses.
+        assert_eq!(
+            ctx.protocols.open("nosuch://x").map(|_| ()),
+            Err(ProtocolError::UnknownScheme)
+        );
+        // Malformed URL never reaches a handler.
+        assert_eq!(
+            ctx.protocols.open("noscheme").map(|_| ()),
+            Err(ProtocolError::InvalidUrl)
+        );
+        let closes_before = FAKE_CLOSES.load(std::sync::atomic::Ordering::Relaxed);
+        {
+            let mut src = ctx.protocols.open("aviotest://host/path").expect("handler opens");
+            // Handler saw the FULL URL with prefix (mpv open_fn parity).
+            assert!(
+                FAKE_SEEN
+                    .lock()
+                    .expect("fake seen poisoned")
+                    .iter()
+                    .any(|u| u == "aviotest://host/path"),
+                "handler must see the full URL"
+            );
+            assert_eq!(src.size(), Some(FAKE_DATA.len() as u64));
+            src.seek(0).expect("seek-to-0 probe");
+            let mut buf = [0u8; 64];
+            let n = src.read(&mut buf).expect("read");
+            assert_eq!(&buf[..n], FAKE_DATA);
+            assert_eq!(src.read(&mut buf).expect("eof"), 0);
+            assert_eq!(src.seek(u64::MAX), Err(ProtocolError::SeekFailed));
+            src.cancel();
+        }
+        // Drop ran close exactly once; cancel landed once.
+        assert_eq!(
+            FAKE_CLOSES.load(std::sync::atomic::Ordering::Relaxed),
+            closes_before + 1
+        );
+        assert_eq!(FAKE_CANCELS.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn stream_load_dispatch_reaches_the_handler() {
+        let mut ctx = bare_ctx();
+        let ptr: *mut EngineCtx = &mut ctx;
+        assert_eq!(add_ro(ptr, "aviotest", Some(fake_open)), 0);
+        let seen_before = FAKE_SEEN.lock().expect("fake seen poisoned").len();
+        // Canned bytes are not a container: the load fails — but THROUGH
+        // the custom path (the handler opened the URL; without the S12b
+        // dispatch the handler would never fire).
+        let rc = ctx.load_path("aviotest://host/not-media", false);
+        assert_ne!(rc, 0, "canned bytes must not probe as media");
+        let seen = FAKE_SEEN.lock().expect("fake seen poisoned");
+        assert!(
+            seen.len() > seen_before
+                && seen.iter().any(|u| u == "aviotest://host/not-media"),
+            "custom dispatch must open through the handler"
+        );
     }
 
     // ── ABI 0.6 tests ────────────────────────────────────────────────────
