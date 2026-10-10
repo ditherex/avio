@@ -1102,7 +1102,7 @@ mod tests {
     use super::*;
     use engine_core::PropertyKind;
     use engine_decode::{ColorMetadata, HwSurfaceHandle};
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
 
     /// Synthetic decoded frame with a unique PTS/frame number.
     fn synth_frame(frame_number: u64) -> HwFrame {
@@ -1252,13 +1252,21 @@ mod tests {
     /// seek clears them (mirroring mpv `reset_playback_state`), exactly one
     /// `SeekComplete` fires on the first post-seek frame, and the output queue
     /// afterwards holds only post-seek frames.
+    ///
+    /// Load-hardened like `session_coalesces_rapid_seeks` (same defect family:
+    /// the old 5 s sleep-polled pump flaked under full-workspace parallel load
+    /// — reproduced "expected exactly one SeekComplete event" under CPU
+    /// pressure on the unmodified test). Rendezvous pump via
+    /// [`RendezvousSource`] + [`spawn_pump`], failsafe-only 120 s bounds.
     #[test]
     fn session_seek_clears_output_and_emits_complete() {
         let (src_tx, src_rx) = bounded::<HwFrame>(8);
         let seek_count = Arc::new(AtomicUsize::new(0));
-        let source = Box::new(TestSource {
+        let (seek_tx, seek_rx) = bounded::<()>(1);
+        let source = Box::new(RendezvousSource {
             rx: src_rx,
             seek_count: Arc::clone(&seek_count),
+            seek_notify: seek_tx,
         });
 
         let event_bus = Arc::new(EventBus::new(64));
@@ -1283,42 +1291,37 @@ mod tests {
         for i in 0..3 {
             src_tx.send(synth_frame(i)).unwrap();
         }
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        // Failsafe-only bound: these frames must flow with live threads; the
+        // deadline absorbs scheduling delay, not logic.
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
         while session.output_len() < 3 && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(session.output_len(), 3, "pre-seek frames should be queued");
         let recycled_baseline = session.recycled.load(Ordering::Relaxed);
 
-        // Issue the seek, then keep feeding post-seek frames (pts 10.0 + n*0.04)
-        // until the decode loop has picked up the ctrl command. The decode loop
-        // only checks ctrl between frames, so the number of frames needed to land
-        // the seek is nondeterministic; poll the source's seek counter.
+        // Issue the seek, then pump post-seek frames (pts 10.0 + n*0.04) until
+        // the decode loop has picked up the ctrl command — rendezvous, not
+        // sleep-polling (see `spawn_pump`). The pump keeps running until
+        // `SeekComplete` below: a fixed refill could be eaten whole by the
+        // seek-flush drain when the render thread lags under load.
         session.set_seek_target(500_000);
         session.send_seek(500_000);
-        let mut sent = 0usize;
-        let mut n = 250u64;
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while seek_count.load(Ordering::Relaxed) == 0 {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "seek never reached the decode source"
-            );
-            src_tx.send(synth_frame(n)).unwrap();
-            n += 1;
-            sent += 1;
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert!(sent > 0, "post-seek frames should have been sent");
-
-        // Enough post-seek frames to refill the output queue.
-        for _ in 0..4 {
-            src_tx.send(synth_frame(n)).unwrap();
-            n += 1;
-        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let pump = spawn_pump(
+            src_tx.clone(),
+            Arc::new(AtomicU64::new(250)),
+            Arc::clone(&stop),
+        );
+        let landed = seek_rx.recv_timeout(Duration::from_secs(120));
+        assert!(
+            landed.is_ok(),
+            "seek never reached the decode source"
+        );
+        assert_eq!(seek_count.load(Ordering::Relaxed), 1, "exactly one seek");
 
         // Exactly one SeekComplete with the requested position.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
         let mut completes = 0usize;
         let mut saw_seek_complete = false;
         while std::time::Instant::now() < deadline {
@@ -1343,8 +1346,13 @@ mod tests {
         assert!(saw_seek_complete, "expected exactly one SeekComplete event");
         assert_eq!(completes, 1, "SeekComplete must fire exactly once");
 
+        // The seek is complete: stop the pump so the queue settles, then check
+        // its contents. Every frame the pump sent carries pts >= 10.0.
+        stop.store(true, Ordering::Release);
+        let _ = pump.join();
+
         // The output queue must now hold only post-seek frames.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
         while session.output_len() < 3 && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -1363,7 +1371,7 @@ mod tests {
         assert_eq!(seek_count.load(Ordering::Relaxed), 1, "exactly one seek");
 
         // The pre-seek frames were dropped on the render thread (clear_and_drop).
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
         while session.recycled.load(Ordering::Relaxed) < recycled_baseline + 3
             && std::time::Instant::now() < deadline
         {
@@ -1466,13 +1474,34 @@ mod tests {
     /// Rapid seeks must coalesce into the last target (mpv `queue_seek`
     /// overwrites `mpctx->seek`, `playloop.c:454`): exactly one decoder seek,
     /// one `SeekComplete` positioned at the final target.
+    ///
+    /// Load-hardened: the decode loop only checks ctrl between frames, so the
+    /// test must pump frames until the seek lands — but the pump must not be
+    /// paced by sleeps or bounded by a tight wall-clock budget, both of which
+    /// flaked under full-workspace parallel load (5 s deadline, "seek never
+    /// coalesced"). Instead a feeder thread pumps with non-blocking sends
+    /// (never stalled by a full channel, never paced by a sleep) while this
+    /// thread rendezvous on the seek notification the source fires from inside
+    /// `seek()`. Completion is logical (the seek observably happened), and the
+    /// 120 s timeout is purely a failsafe against a genuine deadlock — orders
+    /// of magnitude above any scheduling delay.
+    ///
+    /// The pump keeps running until `SeekComplete` is observed. That is load-
+    /// bearing, not just convenient: `handle_seek_flush` drains the whole frame
+    /// channel, including post-seek frames already forwarded. A fixed refill
+    /// (the old "send 4 frames") can be swallowed entirely by that drain when
+    /// the render thread lags under load, leaving the source exhausted and the
+    /// seek uncompletable. Continuous pumping guarantees a frame arrives after
+    /// any drain, so completion no longer depends on render/decode interleaving.
     #[test]
     fn session_coalesces_rapid_seeks() {
         let (src_tx, src_rx) = bounded::<HwFrame>(8);
         let seek_count = Arc::new(AtomicUsize::new(0));
-        let source = Box::new(TestSource {
+        let (seek_tx, seek_rx) = bounded::<()>(1);
+        let source = Box::new(RendezvousSource {
             rx: src_rx,
             seek_count: Arc::clone(&seek_count),
+            seek_notify: seek_tx,
         });
 
         let event_bus = Arc::new(EventBus::new(64));
@@ -1500,29 +1529,33 @@ mod tests {
         session.send_seek(1_500_000);
         session.send_seek(2_500_000);
 
-        // Feed frames until the decode loop picks up the coalesced ctrl batch.
-        let mut n = 250u64;
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while seek_count.load(Ordering::Relaxed) == 0 {
-            assert!(std::time::Instant::now() < deadline, "seek never coalesced");
-            src_tx.send(synth_frame(n)).unwrap();
-            n += 1;
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        // Pump frames until the decode loop picks up the coalesced ctrl batch.
+        // See `spawn_pump`: no sleep pacing, no tight wall-clock budget; the
+        // main thread rendezvous on the seek notification below.
+        let next_n = Arc::new(AtomicU64::new(250));
+        let stop = Arc::new(AtomicBool::new(false));
+        let pump = spawn_pump(
+            src_tx.clone(),
+            Arc::clone(&next_n),
+            Arc::clone(&stop),
+        );
+        let coalesced = seek_rx.recv_timeout(Duration::from_secs(120));
+        assert!(
+            coalesced.is_ok(),
+            "seek never coalesced: decode thread never picked up the ctrl batch"
+        );
         assert_eq!(
             seek_count.load(Ordering::Relaxed),
             1,
             "three queued seeks must collapse into one decoder seek"
         );
 
-        // Refill with post-seek frames so the render thread can complete the seek.
-        for _ in 0..4 {
-            src_tx.send(synth_frame(n)).unwrap();
-            n += 1;
-        }
-
-        // Exactly one SeekComplete, positioned at the *last* target.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        // Exactly one SeekComplete, positioned at the *last* target. The pump
+        // keeps running until it is observed (see doc comment): a fixed refill
+        // could be eaten whole by the seek-flush drain under render lag. The
+        // 120 s bound is a failsafe only (`EventBus` offers `try_recv`, so this
+        // stays a poll, but completion itself is interleaving-proof).
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
         let mut completes = 0usize;
         let mut saw = false;
         while std::time::Instant::now() < deadline {
@@ -1546,6 +1579,10 @@ mod tests {
         assert!(saw, "expected a SeekComplete");
         assert_eq!(completes, 1, "SeekComplete must fire exactly once");
 
+        // Stop the pump (its clone of src_tx dies with the thread), then shut
+        // down. Decode exits via the ctrl Shutdown, not src disconnect.
+        stop.store(true, Ordering::Release);
+        let _ = pump.join();
         drop(src_tx);
         session.shutdown();
     }
@@ -1870,6 +1907,65 @@ mod tests {
     struct TestSource {
         rx: Receiver<HwFrame>,
         seek_count: Arc<AtomicUsize>,
+    }
+
+    /// Spawn a frame-pump thread for seek tests. The decode loop only checks
+    /// ctrl between frames, so frames must flow until the seek lands — and must
+    /// keep flowing until `SeekComplete` is observed, because
+    /// `handle_seek_flush` drains the whole frame channel: a fixed refill can
+    /// be swallowed whole when the render thread lags under load, leaving the
+    /// source exhausted and the seek uncompletable. Sends park (up to 10 ms)
+    /// instead of spinning when the channel is full, so the pump never burns a
+    /// core under load; completion is always driven by rendezvous
+    /// ([`RendezvousSource`]) or event observation, never by pump pacing.
+    fn spawn_pump(
+        src_tx: Sender<HwFrame>,
+        next_n: Arc<AtomicU64>,
+        stop: Arc<AtomicBool>,
+    ) -> JoinHandle<()> {
+        std::thread::Builder::new()
+            .name("seek-test-pump".into())
+            .spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let n = next_n.fetch_add(1, Ordering::Relaxed);
+                    match src_tx.send_timeout(synth_frame(n), Duration::from_millis(10)) {
+                        Ok(()) => {}
+                        Err(crossbeam_channel::SendTimeoutError::Timeout(_)) => {}
+                        // Decode thread gone: nothing left to pump for.
+                        Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => return,
+                    }
+                }
+            })
+            .expect("failed to spawn pump thread")
+    }
+
+    /// [`TestSource`] plus a rendezvous: fires `seek_notify` from inside
+    /// `seek()` so a test can block on the seek observably happening instead
+    /// of sleep-polling a counter against a wall-clock deadline. Used by
+    /// `session_coalesces_rapid_seeks`, which must survive full-workspace
+    /// parallel test load.
+    struct RendezvousSource {
+        rx: Receiver<HwFrame>,
+        seek_count: Arc<AtomicUsize>,
+        seek_notify: Sender<()>,
+    }
+
+    impl DecodeSource for RendezvousSource {
+        fn next_frame(&mut self) -> Result<Option<HwFrame>, DecodeError> {
+            match self.rx.recv() {
+                Ok(frame) => Ok(Some(frame)),
+                Err(_) => Ok(None),
+            }
+        }
+
+        fn seek(&mut self, _target_us: i64) -> Result<(), DecodeError> {
+            self.seek_count.fetch_add(1, Ordering::Relaxed);
+            // Non-blocking: the rendezvous must never stall the decode thread,
+            // even if a second seek somehow arrived before the test collected
+            // the first notification.
+            let _ = self.seek_notify.try_send(());
+            Ok(())
+        }
     }
 
     /// A source whose `next_frame` blocks forever unless the shared interrupt
