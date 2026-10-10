@@ -2,6 +2,51 @@
 
 Recorded decisions with rationale. New entries go on top. Dates are approximate (session dates).
 
+## 2026-10 — libmpv diff: two unbucketed items (per-symbol audit vs `../mpv`)
+
+A per-symbol audit of our 22-function ABI 0.4 against libmpv's 45 `client.h`
+functions found two items with no roadmap bucket:
+
+- **Async request/reply plumbing** (`mpv_command_async`, `mpv_set/get_property_async`,
+  `mpv_abort_async_command`, `mpv_wait_async_requests`, reply events
+  `MPV_EVENT_COMMAND_REPLY`/`GET_PROPERTY_REPLY`/`SET_PROPERTY_REPLY`) →
+  **post-1.0 decision, not 0.5–0.9.** Our event bus is synchronous push by
+  design (`04-decisions.md` threading entry); async-over-C adds a request-table
+  + cancellation + reply-routing layer the 0.x ABI does not need. Revisit only
+  if a consumer proves sync dispatch insufficient.
+- **`mpv_del_property`** → **fold into ABI 0.5** (one-line addition to plan 11's
+  setter table: unknown/writable-name handling already exists; deletion is only
+  meaningful once set exists). Proposed, not yet in `11-next-feature-plan.md`.
+- Adjacent: log-message subscription (`MPV_EVENT_LOG_MESSAGE`) stays out —
+  `tracing` internally, `WARNING`/`ERROR` + `engine_last_error` cover the
+  embedder-visible subset (post-1.0 call if a log stream is ever wanted).
+
+## 2026-10 — Correction: scripting/IPC/config ship *inside* libmpv (survey of `../mpv` @ 0.41)
+
+Ground-truth survey (634 C/H/M/Swift files, ~232.6k lines — supersedes the
+older 606/221k count): `meson.build` compiles `input/` (incl. IPC), `player/`
+scripting (`lua.c`/`javascript.c`), `osdep/terminal-*`, and config parsing
+**into the `libmpv` shared library**; the `mpv` binary is effectively just
+`main()`. So the 2026-08 product-shape rationale ("an embedding host never gets
+those from libmpv anyway") is factually wrong: a host *can* drive scripting,
+client messages, and config files through `client.h` (`mpv_load_config_file`,
+`MPV_EVENT_CLIENT_MESSAGE`, script-message commands).
+
+What stands unchanged is the **scope decision itself**: we will not offer
+scripting/IPC/config/terminal APIs (no `mpv_load_config_file`,
+`mpv_create_client`, `MPV_EVENT_CLIENT_MESSAGE` analogs) — now justified as a
+deliberate product cut (embeddable library, consumer owns the frontend), not as
+a technical impossibility. Same for the full option layer (`mpv_set_option*`),
+multi-client handles, OSD, and explicit hwdec selection.
+
+Coverage snapshot from the per-symbol audit (ABI 0.4 vs libmpv client API 2.5):
+**6/45 functions** (8 counting partials), **5/19 events** (mpv IDs have gaps —
+do not map to a dense enum), **~4/21 error codes**, **0/10 formats** (everything
+is `double` until 0.6), **0/8 render.h symbols** (FBO model replaced by
+texture-grab). Property surface for parity: ~170 `command.c` table entries from
+160 `mp_property_*` handlers; 87 commands in `mp_cmds[]`. Our roadmap (0.5→0.9)
+covers the playback core of that; the rest is NEVER-scope above.
+
 ## 2026-10 — Ecosystem fit: what we adopt, reject, or defer (Tier ladder + no-wgpu + cpal interim)
 
 Full per-layer mapping was worked out against the crates.io/C ecosystem (FFmpeg,
