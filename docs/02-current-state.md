@@ -94,3 +94,5 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
    libplacebo-shim confirmed, cpal+rubato interim, study list.
 4. Docs hygiene sweep: fixed stale prefixes/paths/versions/scopes across
    `README.md` + `docs/` (see `04-decisions.md` process note below).
+5. Decode metadata plumbing (0.6 §2.5, `agent/decode-meta`): codec/format/tags
+   extraction + test, additive only; core/ffi readers pending.
