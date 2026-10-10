@@ -39,7 +39,7 @@ cargo build -p engine-ffi --features linux-vaapi-vulkan,libplacebo \
 SO="$ROOT/target/debug/libengine_ffi.so"
 [ -f "$SO" ] || fail "expected cdylib $SO missing after build"
 
-# 3. Fixture (same recipe as the archived /tmp harnesses).
+# 3. Fixtures (same recipe as the archived /tmp harnesses).
 mkdir -p "$BIN" "$FIX"
 command -v ffmpeg >/dev/null 2>&1 || fail "ffmpeg CLI not found on PATH"
 ffmpeg -hide_banner -loglevel error -y \
@@ -48,6 +48,19 @@ ffmpeg -hide_banner -loglevel error -y \
     "$FIX/smoke.mp4" || fail "fixture regen failed"
 [ -s "$FIX/smoke.mp4" ] || fail "fixture $FIX/smoke.mp4 missing/empty"
 echo "run.sh: fixture $FIX/smoke.mp4 ($(stat -c%s "$FIX/smoke.mp4") bytes)"
+# Playlist pair (ABI 0.7): 1 s each, DIFFERENT frame sizes so the entries are
+# distinguishable via acquire width/height, not just PTS.
+ffmpeg -hide_banner -loglevel error -y \
+    -f lavfi -i "testsrc2=size=64x48:rate=25:duration=1" \
+    -c:v mpeg4 -pix_fmt yuv420p -g 12 -sc_threshold 0 \
+    "$FIX/playA.mp4" || fail "fixture playA regen failed"
+ffmpeg -hide_banner -loglevel error -y \
+    -f lavfi -i "testsrc2=size=80x60:rate=25:duration=1" \
+    -c:v mpeg4 -pix_fmt yuv420p -g 12 -sc_threshold 0 \
+    "$FIX/playB.mp4" || fail "fixture playB regen failed"
+[ -s "$FIX/playA.mp4" ] || fail "fixture $FIX/playA.mp4 missing/empty"
+[ -s "$FIX/playB.mp4" ] || fail "fixture $FIX/playB.mp4 missing/empty"
+echo "run.sh: fixtures $FIX/playA.mp4 + $FIX/playB.mp4"
 
 # 4. LD_LIBRARY_PATH discovery — rediscovered every run, hardcoded nothing.
 #
@@ -189,7 +202,7 @@ done < <(cat "$ROOT"/target/debug/build/*/output 2>/dev/null)
 echo "run.sh: native link flags: ${NATIVE_LINK[*]:-<none found>}"
 
 # 5. Compile the harnesses against the generated header + fresh cdylib.
-for t in smoke props eof; do
+for t in smoke props eof playlist; do
     "$CC_BIN" -std=c11 -Wall -Wextra -I"$ROOT/ffi/include" \
         "$HERE/$t.c" -o "$BIN/$t" \
         -L"$ROOT/target/debug" -lengine_ffi "${NATIVE_LINK[@]}" \
@@ -209,5 +222,13 @@ run_one() {
 run_one smoke || fail "smoke exited $?"
 run_one props || fail "props exited $?"
 run_one eof   || fail "eof exited $?"
+# playlist takes the two-fixture pair (1 s each, different frame sizes).
+if command -v stdbuf >/dev/null 2>&1; then
+    LD_LIBRARY_PATH="$RUN_LP" timeout 120 stdbuf -oL -eL \
+        "$BIN/playlist" "$FIX/playA.mp4" "$FIX/playB.mp4" || fail "playlist exited $?"
+else
+    LD_LIBRARY_PATH="$RUN_LP" timeout 120 \
+        "$BIN/playlist" "$FIX/playA.mp4" "$FIX/playB.mp4" || fail "playlist exited $?"
+fi
 
-echo "run.sh: ALL C HARNESSES GREEN (smoke, props, eof)"
+echo "run.sh: ALL C HARNESSES GREEN (smoke, props, eof, playlist)"
