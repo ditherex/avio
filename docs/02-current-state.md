@@ -31,6 +31,7 @@ and `cargo test --workspace --no-default-features`.
 | Property poll + observe (`engine_position/duration/state`, `engine_observe_property`) | DONE | `ffi/src/lib.rs`, `core/src/property.rs` |
 | Property write + unified getter + commands (`engine_set_property`, `engine_get_property`, `engine_command`; volume/speed/mute) | DONE (ABI 0.5, headless-verified) | `core/src/params.rs`, `ffi/src/lib.rs` (`do_play`/`do_pause`/`do_seek` internals, no extern re-entry) |
 | Typed property values + string properties (`engine_get_property_string` / `format` / `set_property_string` / `free`; `filename`/`path`/`media-title`/`format`/`video-codec`/`audio-codec`) | DONE (ABI 0.6, headless-verified) | `core/src/property.rs` (`PropertyValue`/`PropertyFormat`/`MediaInfo`), `ffi/src/lib.rs` (`engine_format_t`, `libc::malloc` strings, `MediaInfo` filled by `engine_load_file`) |
+| Playlist queue + EOF auto-advance (`engine_playlist_append/next/prev/clear/get`; `playlist-pos`/`playlist-count`; `playlist-next/prev/clear`, `loadfile` commands; advance inside `engine_wait_event`) | DONE (ABI 0.7, headless-verified) | `core/src/playlist.rs` (`PlaylistQueue`), `core/src/property.rs` (kinds 13–14, DOUBLE), `ffi/src/lib.rs` (`load_path` refactor, five externs, four command arms, stale-EOF guard), `ffi/tests/c/playlist.c` 33/33 |
 | Event bus with overflow surfacing (`ENGINE_EVENT_QUEUE_OVERFLOW`) | DONE | `core/src/event.rs` |
 | Audio decode (`AudioDecoder`) | DONE | `decode/src/audio.rs` |
 | `AudioBackend` trait + `NullBackend` + negotiation types | DONE | `audio/` |
@@ -69,8 +70,10 @@ and `cargo test --workspace --no-default-features`.
   work also made `engine_play`/`engine_pause`/`engine_seek`,
   `engine_set_property`, and `engine_command` return `-100` on null ctx
   instead of panicking (mpv returns `MPV_ERROR_INVALID_PARAMETER`).
-  `engine_load_file` / `engine_observe_property` / `engine_wait_event` and the
-  frame getters still `.expect()`. Tighten the rest
+  `engine_load_file` / `engine_observe_property` and the
+  frame getters still `.expect()`. `engine_wait_event` joined the null-safe
+  set in ABI 0.7 (returns `-100` on null ctx/out instead of panicking).
+  Tighten the rest
   in a future hardening pass.
 - **Doc-layout drift:** the workspace was flattened (crates live at the repo
   root, not under `engine/`); older archive docs still use the `engine/`
@@ -117,3 +120,11 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
 9. Committed C ABI harnesses (`ffi/tests/c/run.sh`: smoke 18 + props 32 +
    eof 19, ALL GREEN; `agent/c-harness` finished by coordinator incl. POSIX,
    native-link, and sampling-race fixes).
+10. ABI 0.7: playlist queue + EOF auto-advance (`agent/0-7-impl`):
+    `core/src/playlist.rs` (`PlaylistQueue` + unit tests), `PropertyKind`
+    13–14 (`playlist-pos`/`playlist-count`, DOUBLE, mpv cites verified at
+    `command.c:4722–4728`/`3655–3660`/`4929–4931`), `engine_playlist_*` ×5,
+    `playlist-next/prev/clear` + `loadfile` commands, `load_path` refactor
+    (no behaviour change — smoke/props/eof still green), advance inside
+    `engine_wait_event` with stale-EOF guard, `ENGINE_API_VERSION` 0.6→0.7;
+    `ffi/tests/c/playlist.c` 33/33, full §7 matrix green.

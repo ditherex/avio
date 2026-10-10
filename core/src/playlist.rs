@@ -7,6 +7,7 @@
 /// One playlist entry: the path exactly as handed to append/load.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaylistEntry {
+    /// Path exactly as handed to `append`/`load` (used for `get` + loads).
     pub path: String,
 }
 
@@ -22,12 +23,15 @@ pub struct PlaylistQueue {
 }
 
 impl PlaylistQueue {
+    /// Empty queue with no current position.
     pub fn new() -> Self {
         Self::default()
     }
+    /// Number of entries in the queue.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
+    /// `true` when the queue holds no entries (`pos` is `None`).
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -35,6 +39,7 @@ impl PlaylistQueue {
     pub fn pos(&self) -> Option<usize> {
         self.pos
     }
+    /// Current entry, or `None` when the queue is empty.
     pub fn current(&self) -> Option<&PlaylistEntry> {
         self.pos.and_then(|p| self.entries.get(p))
     }
@@ -79,6 +84,7 @@ impl PlaylistQueue {
             None
         }
     }
+    /// Entry at `idx`, or `None` when out of bounds (never panics).
     pub fn get(&self, idx: usize) -> Option<&PlaylistEntry> {
         self.entries.get(idx)
     }

@@ -12,6 +12,8 @@
 - [x] Audio decode + A/V sync core (`decode/src/audio.rs`, `core/src/sync.rs`, `audio/` trait + `NullBackend`; `cargo test -p engine-decode --features ffmpeg --test format_coverage`, `av_sync_roundtrip`) — landed.
 - [x] Interim audible `CpalBackend` (`cpal-output`, default off; 21+1 tests green headless) — one-agent-sized, landed.
 - [x] Committed C harnesses (`ffi/tests/c/run.sh`: smoke + props + eof ALL GREEN) — one-agent-sized, landed.
+- [x] ABI 0.7 blueprint (playlist + EOF auto-advance) — plan doc `docs/15-playlist-0-7.md` landed (mpv refs verified in-branch: `command.c:4722–4728`, `loadfile.c:2281–2294`).
+- [x] ABI 0.7 implementation (`agent/0-7-impl`): `PlaylistQueue` + kinds 13–14 + 5 externs + 4 commands + wait_event advance; `ENGINE_API_VERSION` 0.7; `ffi/tests/c/playlist.c` 33/33 + full §7 matrix green — sequenced hotspots, landed.
 - [x] CI workflow (`.github/workflows/ci.yml` + `cargo xtask ci-matrix`; not yet run on a runner) — one-agent-sized, landed.
 - [x] Design docs: audio (`08`), subtitles (`10`), Tier-1 fallback (`14`), ecosystem verdicts (`04-decisions.md` 2026-10) — landed, no code.
 
@@ -21,12 +23,11 @@
 
 ## NEXT (in order)
 
-1. **ABI 0.7 blueprint (playlist + EOF auto-advance)** — no plan doc exists; write it first (`docs/12-master-plan-0-6.md` Part 1 row; mpv refs `playloop.c:912`, `command.c:4682–4686`). One-agent-sized doc task.
-2. **Tier-1 implementation, `docs/14` steps 1–4 (Linux, VM-testable)** — `CpuFrame` carrier (`decode/src/hw_frame.rs`) → upload entry (`render/src/pipeline.rs` + shim) → VAAPI readback (`interop/src/linux_vaapi_vulkan.rs`) → probing middle slot (`ffi/src/lib.rs`, `ffi/src/playback.rs`). Steps 1–2 sequenced; step 3 parallel-safe after 1–2. Headless tests per `14` §10.1–10.5.
-3. **Tier-1 rows, `docs/14` steps 5–7 (OS-gated, parallel)** — D3D staging (`interop/src/windows_d3d11va_d3d.rs`), VT lock (`interop/src/macos_videotoolbox_metal.rs`), NVDEC copy (`interop/src/linux_nvdec_vulkan.rs`). One row per agent, each with its `gpu-*` backend owner.
-4. **Lavapipe runtime validation (`docs/05-next-steps.md` Step 3)** — needs a machine with a software-Vulkan ICD; unblocks frame-pool 2C. One-agent-sized, hardware-gated.
-5. **Platform backends (Phases 3–4)** — Metal present (`gpu-metal/`), D3D present (`gpu-d3d/`), then Phase 2 compositor wiring on real hardware. One backend per agent.
-6. **1.0 freeze** — criteria in `docs/12-master-plan-0-6.md` Part 1 (stable shape ×2 releases, ≥2 platforms, no headless-testable gaps, frozen errors, compositor consumer builds). Coordinator-owned.
+1. **Tier-1 implementation, `docs/14` steps 1–4 (Linux, VM-testable)** — `CpuFrame` carrier (`decode/src/hw_frame.rs`) → upload entry (`render/src/pipeline.rs` + shim) → VAAPI readback (`interop/src/linux_vaapi_vulkan.rs`) → probing middle slot (`ffi/src/lib.rs`, `ffi/src/playback.rs`). Steps 1–2 sequenced; step 3 parallel-safe after 1–2. Headless tests per `14` §10.1–10.5.
+2. **Tier-1 rows, `docs/14` steps 5–7 (OS-gated, parallel)** — D3D staging (`interop/src/windows_d3d11va_d3d.rs`), VT lock (`interop/src/macos_videotoolbox_metal.rs`), NVDEC copy (`interop/src/linux_nvdec_vulkan.rs`). One row per agent, each with its `gpu-*` backend owner.
+3. **Lavapipe runtime validation (`docs/05-next-steps.md` Step 3)** — needs a machine with a software-Vulkan ICD; unblocks frame-pool 2C. One-agent-sized, hardware-gated.
+4. **Platform backends (Phases 3–4)** — Metal present (`gpu-metal/`), D3D present (`gpu-d3d/`), then Phase 2 compositor wiring on real hardware. One backend per agent.
+5. **1.0 freeze** — criteria in `docs/12-master-plan-0-6.md` Part 1 (stable shape ×2 releases, ≥2 platforms, no headless-testable gaps, frozen errors, compositor consumer builds). Coordinator-owned.
 
 ## NEVER (per `docs/04-decisions.md` — reopen there with new evidence, not in code)
 
