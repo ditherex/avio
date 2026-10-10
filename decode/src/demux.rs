@@ -97,6 +97,150 @@ unsafe fn format_tags(
 
 // ── Stream metadata ─────────────────────────────────────────────────────────
 
+/// Kind of a media track inside a container.
+///
+/// Mirrors mpv's audio/video/subtitle split (`STREAM_AUDIO`/`STREAM_VIDEO`/
+/// `STREAM_SUB` in `demux/demux.h`; `add_new_streams` in
+/// `demux/demux_lavf.c` leaves data/attachment streams without an `sh_stream`,
+/// so they never become tracks). Decode-layer plumbing for a future
+/// libmpv-parity `track-list`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TrackKind {
+    /// Audio stream (`AVMEDIA_TYPE_AUDIO`).
+    Audio,
+    /// Video stream (`AVMEDIA_TYPE_VIDEO`).
+    Video,
+    /// Subtitle stream (`AVMEDIA_TYPE_SUBTITLE`).
+    Subtitle,
+}
+
+/// A single chapter inside a container.
+///
+/// Mirrors mpv's `demux_chapter_t` (`demux/demux.h:159-165`: start `pts` in
+/// seconds plus a `TITLE` tag) with both ends kept as microsecond timestamps.
+/// Decode-layer plumbing for a future libmpv-parity `chapter-list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChapterEntry {
+    /// Zero-based chapter index (mpv's `demuxer_id` in the `demux_lavf.c`
+    /// fill loop).
+    pub id: u32,
+    /// Chapter title from the chapter metadata dict (`None` when the
+    /// container sets none; mpv falls back to `""` at the property layer).
+    pub title: Option<String>,
+    /// Chapter start in microseconds from the start of the file.
+    pub start_us: i64,
+    /// Chapter end in microseconds from the start of the file.
+    /// `i64::MIN` when FFmpeg reports `AV_NOPTS_VALUE` (passed through,
+    /// never invented here).
+    pub end_us: i64,
+}
+
+/// A single audio, video, or subtitle track inside a container.
+///
+/// Codec name comes from the same `avcodec_get_name` helper as
+/// [`StreamInfo::codec_name`]; language comes from the stream `language` tag
+/// via the same `av_dict_get` idiom as [`Demuxer::tags`]. Decode-layer
+/// plumbing for a future libmpv-parity `track-list`.
+#[derive(Debug, Clone)]
+pub struct TrackEntry {
+    /// FFmpeg stream index (stable id for future property wiring).
+    pub index: u32,
+    /// Whether this is an audio, video, or subtitle track.
+    pub kind: TrackKind,
+    /// Human-readable codec name from `avcodec_get_name` (e.g. `"h264"`).
+    pub codec_name: Option<String>,
+    /// Stream language from the `language` tag (`None` when absent or
+    /// `"und"`, which mpv treats as no language — `demux_lavf.c:885-887`).
+    pub language: Option<String>,
+}
+
+/// Sort chapters by start time, breaking ties by id.
+///
+/// Mirrors mpv `demux.c:chapter_compare` (sort by `pts`, ties by
+/// `original_index`). Pure-Rust seam so the order is unit-testable without
+/// FFmpeg; the `format_chapters` fill calls it after collecting.
+#[cfg_attr(not(feature = "ffmpeg"), allow(dead_code))]
+fn sort_chapters(chapters: &mut [ChapterEntry]) {
+    chapters.sort_by_key(|c| (c.start_us, c.id));
+}
+
+/// Read the stream `language` tag (`st->metadata`), mirroring mpv
+/// `demux_lavf.c:885-887` (`av_dict_get(st->metadata, "language", ...)`
+/// with `"und"` dropped). Never reads `AVDictionaryEntry` list pointers
+/// directly.
+#[cfg(feature = "ffmpeg")]
+unsafe fn stream_language(st: *const ffmpeg_sys_next::AVStream) -> Option<String> {
+    use ffmpeg_sys_next::*;
+    // SAFETY: the caller guarantees a valid non-null stream pointer
+    // (post-open, within `nb_streams` bounds).
+    unsafe {
+        let metadata = (*st).metadata;
+        if metadata.is_null() {
+            return None;
+        }
+        let key = CString::new("language").expect("static key is infallible");
+        let entry = av_dict_get(metadata, key.as_ptr(), std::ptr::null(), 0);
+        if entry.is_null() {
+            return None;
+        }
+        match owned_cstr((*entry).value as *const std::ffi::c_char) {
+            Some(lang) if lang != "und" => Some(lang),
+            _ => None,
+        }
+    }
+}
+
+/// Collect `fmt_ctx->chapters`, mirroring mpv `demux_lavf.c:1584-1590`
+/// (title via `av_dict_get(c->metadata, "title", NULL, 0)`, start rescaled
+/// from the chapter time base). Ends are rescaled the same way; the chapter
+/// title is the only tag surfaced (mpv moves the whole dict into chapter
+/// metadata — a later agent can add the rest). Never reads
+/// `AVDictionaryEntry` list pointers directly.
+#[cfg(feature = "ffmpeg")]
+unsafe fn format_chapters(
+    fmt_ctx: *const ffmpeg_sys_next::AVFormatContext,
+) -> Vec<ChapterEntry> {
+    use ffmpeg_sys_next::*;
+    // SAFETY: the caller guarantees a valid non-null `fmt_ctx` (post-open).
+    unsafe {
+        let nb = (*fmt_ctx).nb_chapters as usize;
+        let list = (*fmt_ctx).chapters;
+        if nb == 0 || list.is_null() {
+            return Vec::new();
+        }
+        let title_key = CString::new("title").expect("static key is infallible");
+        let us_q = AVRational {
+            num: 1,
+            den: 1_000_000,
+        };
+        let mut out = Vec::with_capacity(nb);
+        for i in 0..nb {
+            let c = *list.add(i);
+            if c.is_null() {
+                continue;
+            }
+            let title = if (*c).metadata.is_null() {
+                None
+            } else {
+                let entry = av_dict_get((*c).metadata, title_key.as_ptr(), std::ptr::null(), 0);
+                if entry.is_null() {
+                    None
+                } else {
+                    owned_cstr((*entry).value as *const std::ffi::c_char)
+                }
+            };
+            out.push(ChapterEntry {
+                id: i as u32,
+                title,
+                start_us: av_rescale_q((*c).start, (*c).time_base, us_q),
+                end_us: av_rescale_q((*c).end, (*c).time_base, us_q),
+            });
+        }
+        sort_chapters(&mut out);
+        out
+    }
+}
+
 /// Information about a single stream inside a container.
 #[derive(Debug, Clone)]
 pub struct StreamInfo {
@@ -156,6 +300,14 @@ pub struct Demuxer {
     /// Decode-layer plumbing for the 0.6 `media-title` property (which reads
     /// the `title` tag, falling back to filename — fallback lives in 0.6).
     tags: Vec<(String, String)>,
+    /// Chapters (`AVFormatContext.chapters`) in start-time order. Empty when
+    /// the container carries none. Decode-layer plumbing for a future
+    /// libmpv-parity `chapter-list`.
+    chapters: Vec<ChapterEntry>,
+    /// Audio/video/subtitle tracks in stream-index order (data and attachment
+    /// streams skipped, mirroring mpv). Decode-layer plumbing for a future
+    /// libmpv-parity `track-list`.
+    tracks: Vec<TrackEntry>,
     /// Cancellation flag checked by the FFmpeg interrupt callback. Shared with
     /// the session so `shutdown()` can unblock a decode thread stuck in I/O.
     interrupt: Arc<AtomicBool>,
@@ -274,11 +426,12 @@ impl Demuxer {
                 });
             }
 
-            // Collect per-stream metadata.
+            // Collect per-stream metadata + the libmpv-parity track list.
             // SAFETY: fmt_ctx is valid; nb_streams is within bounds of streams[].
-            let streams = unsafe {
+            let (streams, tracks) = unsafe {
                 let nb = (*fmt_ctx).nb_streams as usize;
                 let mut out = Vec::with_capacity(nb);
+                let mut tracks = Vec::new();
                 for i in 0..nb {
                     let st = *(*fmt_ctx).streams.add(i);
                     let par = (*st).codecpar;
@@ -312,8 +465,26 @@ impl Demuxer {
                         fps_num: (*st).avg_frame_rate.num as u32,
                         fps_den: (*st).avg_frame_rate.den as u32,
                     });
+
+                    // Track list: audio/video/subtitle streams only. Data and
+                    // attachment streams are skipped, mirroring mpv
+                    // `add_new_streams` (`default: ;` leaves `sh` NULL).
+                    let kind = match (*par).codec_type {
+                        AVMediaType::AVMEDIA_TYPE_AUDIO => Some(TrackKind::Audio),
+                        AVMediaType::AVMEDIA_TYPE_VIDEO => Some(TrackKind::Video),
+                        AVMediaType::AVMEDIA_TYPE_SUBTITLE => Some(TrackKind::Subtitle),
+                        _ => None,
+                    };
+                    if let Some(kind) = kind {
+                        tracks.push(TrackEntry {
+                            index: (*st).index as u32,
+                            kind,
+                            codec_name: codec_name_of((*par).codec_id),
+                            language: stream_language(st),
+                        });
+                    }
                 }
-                out
+                (out, tracks)
             };
 
             // Container name + tags (§2.5 plumbing for the 0.6 readers).
@@ -321,6 +492,7 @@ impl Demuxer {
             // succeeded); the helpers only read from it.
             let (format_name, long_format_name) = unsafe { format_names(fmt_ctx) };
             let tags = unsafe { format_tags(fmt_ctx) };
+            let chapters = unsafe { format_chapters(fmt_ctx) };
 
             Ok(Demuxer {
                 path: path.to_owned(),
@@ -328,6 +500,8 @@ impl Demuxer {
                 format_name,
                 long_format_name,
                 tags,
+                chapters,
+                tracks,
                 interrupt,
                 fmt_ctx,
             })
@@ -359,6 +533,18 @@ impl Demuxer {
     /// Container-level metadata tags (`fmt_ctx->metadata`) in dict order.
     pub fn tags(&self) -> &[(String, String)] {
         &self.tags
+    }
+
+    /// Chapters in start-time order (ties broken by id). Empty when the
+    /// container carries no chapters.
+    pub fn chapters(&self) -> &[ChapterEntry] {
+        &self.chapters
+    }
+
+    /// Audio/video/subtitle tracks in stream-index order. Data and attachment
+    /// streams are not tracks (mirroring mpv) and never appear here.
+    pub fn tracks(&self) -> &[TrackEntry] {
+        &self.tracks
     }
 
     /// Index of the first video stream, if one exists.
@@ -516,5 +702,79 @@ impl Drop for EncodedPacket {
                 self.av_packet_ptr = std::ptr::null_mut();
             }
         }
+    }
+}
+
+// ── Unit tests (pure Rust: no FFmpeg, no fixtures) ───────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chapter(id: u32, title: Option<&str>, start_us: i64, end_us: i64) -> ChapterEntry {
+        ChapterEntry {
+            id,
+            title: title.map(str::to_owned),
+            start_us,
+            end_us,
+        }
+    }
+
+    #[test]
+    fn chapter_entry_carries_id_title_and_range() {
+        let c = chapter(3, Some("Intro"), 0, 500_000);
+        assert_eq!(c.id, 3);
+        assert_eq!(c.title.as_deref(), Some("Intro"));
+        assert_eq!((c.start_us, c.end_us), (0, 500_000));
+        // Clone + Eq so FFI layers can snapshot and compare lists.
+        assert_eq!(c.clone(), c);
+        // Untitled chapters (mpv's `""` fallback) are `None` at this layer.
+        assert_eq!(chapter(0, None, 0, 0).title, None);
+    }
+
+    #[test]
+    fn track_kinds_cover_audio_video_sub() {
+        let kinds = [TrackKind::Audio, TrackKind::Video, TrackKind::Subtitle];
+        assert_eq!(kinds.len(), 3);
+        // Copy + Eq + Hash so track lists can be snapshotted by value.
+        let (a, b) = (TrackKind::Audio, TrackKind::Audio);
+        assert_eq!(a, b);
+        assert_ne!(TrackKind::Audio, TrackKind::Video);
+        assert_ne!(TrackKind::Video, TrackKind::Subtitle);
+        let t = TrackEntry {
+            index: 1,
+            kind: TrackKind::Audio,
+            codec_name: Some("aac".to_owned()),
+            language: Some("eng".to_owned()),
+        };
+        assert_eq!(t.index, 1);
+        assert_eq!(t.codec_name.as_deref(), Some("aac"));
+        assert_eq!(t.language.as_deref(), Some("eng"));
+        assert_eq!(t.clone().kind, TrackKind::Audio);
+    }
+
+    #[test]
+    fn sort_chapters_orders_by_start_then_id() {
+        let mut v = vec![
+            chapter(1, Some("b"), 500_000, 1_000_000),
+            chapter(0, None, 0, 500_000),
+            chapter(2, Some("c"), 500_000, 700_000),
+        ];
+        sort_chapters(&mut v);
+        assert_eq!(
+            v.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![0, 1, 2],
+            "start order first, id breaks ties (mpv chapter_compare)"
+        );
+    }
+
+    #[test]
+    fn sort_chapters_empty_and_singleton_are_noops() {
+        let mut empty: Vec<ChapterEntry> = Vec::new();
+        sort_chapters(&mut empty);
+        assert!(empty.is_empty());
+        let mut one = vec![chapter(7, None, 42, 43)];
+        sort_chapters(&mut one);
+        assert_eq!(one[0].id, 7);
     }
 }
