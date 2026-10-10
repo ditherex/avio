@@ -487,6 +487,16 @@ impl EngineCtx {
         }
     }
 
+    /// Run a command from argv tokens (mpv `mpv_command` argv form,
+    /// `client.h:908` analog, no FFI). Joins the tokens with single spaces and
+    /// delegates to [`EngineCtx::command`] — never re-enters the extern
+    /// surface (Step 6½ rule). An empty slice joins to `""`, which `command`
+    /// treats as a no-op success; the extern guards `argc <= 0` to `-100`
+    /// before reaching here (Q1 divergence, pinned by test).
+    fn command_argv(&mut self, args: &[&str]) -> c_int {
+        self.command(&args.join(" "))
+    }
+
     /// Parse and run a command string (no FFI). Returns the ABI error code.
     fn command(&mut self, cmd: &str) -> c_int {
         // Tokenise: split on ASCII whitespace, same as mpv's `bstr_split_tok`.
@@ -1727,6 +1737,64 @@ pub unsafe extern "C" fn engine_command(ctx: *mut EngineCtx, command: *const c_c
     ctx.command(&cmd_str)
 }
 
+/// Execute a command from an argv array (mpv `mpv_command`, `client.h:908`
+/// analog).
+///
+/// Joins `argv[0..argc]` with single spaces and delegates to the same
+/// internals as `engine_command` (never re-enters the extern — Step 6½ rule).
+/// Documented join caveat: arguments containing spaces (e.g. paths) do not
+/// round-trip through the join — C callers must use `engine_load_file` /
+/// `engine_playlist_append` for those.
+///
+/// Returns 0 on success, or a negative error code:
+///  -5  ENGINE_ERR_INVALID_STATE  (non-UTF-8 element)
+///  -6  ENGINE_ERR_NOT_FOUND      (unknown command, via `engine_command`)
+/// -100  null ctx, null argv, `argc <= 0`, null element, or out-of-range
+///       numeric (via `engine_command`)
+///
+/// mpv reference: `mpv_command`, `client.h:908` (NULL-terminated `args`);
+/// ours takes an explicit `argc` instead of the NULL terminator. Q1 edge
+/// semantics (empty args / NULL `argv[0]` ⇒ `MPV_ERROR_INVALID_PARAMETER`
+/// in mpv) map to `-100` here — pinned by test, not accidental.
+#[no_mangle]
+pub unsafe extern "C" fn engine_command_argv(
+    ctx: *mut EngineCtx,
+    argv: *const *const c_char,
+    argc: c_int,
+) -> c_int {
+    // A null ctx cannot be reported through `set_error`; return the code.
+    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+        return -100;
+    };
+    if argv.is_null() || argc <= 0 {
+        let e = EngineError::Other(anyhow::anyhow!("null argv or non-positive argc"));
+        ctx.set_error(&e);
+        return e.c_code();
+    }
+
+    let mut args = Vec::with_capacity(argc as usize);
+    for i in 0..argc as usize {
+        // SAFETY: `argv` is non-null and `argc > 0`; the caller guarantees
+        // `argc` readable pointers.
+        let ptr = unsafe { *argv.add(i) };
+        if ptr.is_null() {
+            let e = EngineError::Other(anyhow::anyhow!("argv[{i}] is null"));
+            ctx.set_error(&e);
+            return e.c_code();
+        }
+        match unsafe { CStr::from_ptr(ptr) }.to_str() {
+            Ok(s) => args.push(s),
+            Err(_) => {
+                let e = EngineError::InvalidState(format!("argv[{i}] is not valid UTF-8"));
+                ctx.set_error(&e);
+                return e.c_code();
+            }
+        }
+    }
+
+    ctx.command_argv(&args)
+}
+
 // ── Typed property values (ABI 0.6) ──────────────────────────────────────────
 
 /// Declared value type of a property (mpv's `mpv_get_property` format
@@ -2541,6 +2609,57 @@ mod tests {
                 .to_string_lossy()
                 .into_owned();
             assert!(err.contains("duration"), "last_error names the property: {err}");
+        }
+    }
+
+    // ── libmpv parity S3: command_argv ───────────────────────────────────
+
+    #[test]
+    fn command_argv_joins_and_delegates() {
+        let (mut ctx, tx) = loaded_ctx();
+        assert_eq!(ctx.do_play(), 0);
+        assert_eq!(*ctx.state.lock(), PlaybackState::Playing);
+        // Join parity with the string form.
+        assert_eq!(ctx.command_argv(&["cycle", "pause"]), 0);
+        assert_eq!(*ctx.state.lock(), PlaybackState::Paused);
+        assert_eq!(ctx.command("cycle pause"), 0);
+        assert_eq!(*ctx.state.lock(), PlaybackState::Playing);
+        assert_eq!(ctx.command_argv(&["set", "volume", "50"]), 0);
+        assert_eq!(ctx.property("volume"), Some(50.0));
+        assert_eq!(ctx.command_argv(&["add", "volume", "10"]), 0);
+        assert_eq!(ctx.property("volume"), Some(60.0));
+        // Unknown command propagates the string form's code.
+        assert_eq!(ctx.command_argv(&["frobnicate"]), -6);
+        // Empty slice joins to "" — the string form's no-op success.
+        assert_eq!(ctx.command_argv(&[]), 0);
+        shutdown(ctx, tx);
+    }
+
+    #[test]
+    fn command_argv_extern_rejects_bad_input() {
+        let cycle = CString::new("cycle").unwrap();
+        let pause = CString::new("pause").unwrap();
+        let argv = [cycle.as_ptr(), pause.as_ptr()];
+        unsafe {
+            // Null ctx.
+            assert_eq!(
+                engine_command_argv(std::ptr::null_mut(), argv.as_ptr(), 2),
+                -100
+            );
+        }
+        let mut ctx = bare_ctx();
+        let ctx_ptr: *mut EngineCtx = &mut ctx;
+        unsafe {
+            // Q1 edges (mpv: INVALID_PARAMETER; ours: -100, pinned).
+            assert_eq!(engine_command_argv(ctx_ptr, std::ptr::null(), 2), -100);
+            assert_eq!(engine_command_argv(ctx_ptr, argv.as_ptr(), 0), -100);
+            assert_eq!(engine_command_argv(ctx_ptr, argv.as_ptr(), -1), -100);
+            // NULL element.
+            let null_elem = [cycle.as_ptr(), std::ptr::null()];
+            assert_eq!(engine_command_argv(ctx_ptr, null_elem.as_ptr(), 2), -100);
+            // Divergence pin: argc 0 is -100 even though command("") is 0.
+            assert_eq!(ctx.command(""), 0);
+            assert_eq!(engine_command_argv(ctx_ptr, argv.as_ptr(), 0), -100);
         }
     }
 

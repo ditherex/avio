@@ -103,5 +103,26 @@ int main(int argc, char **argv)
         engine_release_frame(ctx, f);
     }
 
+    /* S3 command_argv (libmpv parity row 18): argv joined with single
+     * spaces, delegated to the engine_command internals. Toggle pause
+     * twice (state must flip and restore); unknown command -> -6;
+     * null/empty edges -> -100. */
+    {
+        int st_before = engine_state(ctx);
+        const char *toggle[] = { "cycle", "pause" };
+        CHECK(engine_command_argv(ctx, toggle, 2) == 0, "command_argv cycle pause rc=0");
+        int st_after = engine_state(ctx);
+        CHECK(st_after != st_before, "argv toggle flipped state %d -> %d",
+              st_before, st_after);
+        CHECK(engine_command_argv(ctx, toggle, 2) == 0, "command_argv cycle pause (back) rc=0");
+        CHECK(engine_state(ctx) == st_before, "argv toggle restored state %d",
+              engine_state(ctx));
+        const char *bogus[] = { "frobnicate" };
+        CHECK(engine_command_argv(ctx, bogus, 1) == -6, "command_argv unknown -> -6");
+        CHECK(engine_command_argv(ctx, NULL, 2) == -100, "command_argv null argv -> -100");
+        CHECK(engine_command_argv(ctx, toggle, 0) == -100, "command_argv argc 0 -> -100");
+        CHECK(engine_command_argv(NULL, toggle, 2) == -100, "command_argv null ctx -> -100");
+    }
+
     return finish(ctx, "smoke");
 }

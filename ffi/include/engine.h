@@ -533,6 +533,29 @@ int engine_del_property(struct engine_ctx *ctx, const char *property_name);
 int engine_command(struct engine_ctx *ctx, const char *command);
 
 /**
+ * Execute a command from an argv array (mpv `mpv_command`, `client.h:908`
+ * analog).
+ *
+ * Joins `argv[0..argc]` with single spaces and delegates to the same
+ * internals as `engine_command` (never re-enters the extern — Step 6½ rule).
+ * Documented join caveat: arguments containing spaces (e.g. paths) do not
+ * round-trip through the join — C callers must use `engine_load_file` /
+ * `engine_playlist_append` for those.
+ *
+ * Returns 0 on success, or a negative error code:
+ *  -5  ENGINE_ERR_INVALID_STATE  (non-UTF-8 element)
+ *  -6  ENGINE_ERR_NOT_FOUND      (unknown command, via `engine_command`)
+ * -100  null ctx, null argv, `argc <= 0`, null element, or out-of-range
+ *       numeric (via `engine_command`)
+ *
+ * mpv reference: `mpv_command`, `client.h:908` (NULL-terminated `args`);
+ * ours takes an explicit `argc` instead of the NULL terminator. Q1 edge
+ * semantics (empty args / NULL `argv[0]` ⇒ `MPV_ERROR_INVALID_PARAMETER`
+ * in mpv) map to `-100` here — pinned by test, not accidental.
+ */
+int engine_command_argv(struct engine_ctx *ctx, const char *const *argv, int argc);
+
+/**
  * Declared value type of a property (mpv's `mpv_get_property` format
  * negotiation / `M_PROPERTY_GET_TYPE` analog).
  *
