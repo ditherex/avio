@@ -121,6 +121,27 @@
 #define ENGINE_EVENT_LOG_MESSAGE 15
 
 /**
+ * An async command completed (mpv `MPV_EVENT_COMMAND_REPLY`).
+ * `engine_event_data_t` carries the issue-time `reply_userdata` + the
+ * operation status. Born S7-mask-gated, default ON.
+ */
+#define ENGINE_EVENT_COMMAND_REPLY 16
+
+/**
+ * An async property write completed (mpv `MPV_EVENT_SET_PROPERTY_REPLY`).
+ * `engine_event_data_t` carries the `reply_userdata` + status (no property
+ * payload, like mpv). Born S7-mask-gated, default ON.
+ */
+#define ENGINE_EVENT_SET_PROPERTY_REPLY 17
+
+/**
+ * An async property read completed (mpv `MPV_EVENT_GET_PROPERTY_REPLY`).
+ * `engine_event_data_t` carries the `reply_userdata`, property kind, value,
+ * and read status. Born S7-mask-gated, default ON.
+ */
+#define ENGINE_EVENT_GET_PROPERTY_REPLY 18
+
+/**
  * Property kind discriminants, exposed to C as `ENGINE_PROPERTY_*` `#define`s.
  * Match `PropertyKind` discriminant order; used by `engine_observe_property`
  * events to select the meaning of `engine_event_data_t.property_value`.
@@ -372,6 +393,76 @@ typedef struct PropertyChangedData {
 } PropertyChangedData;
 
 /**
+ * Payload for `ENGINE_EVENT_COMMAND_REPLY` and
+ * `ENGINE_EVENT_SET_PROPERTY_REPLY` (S10 addition, additive).
+ *
+ * One shared shape: commands return status only (the S6 empty-map
+ * precedent — no result-bearing command exists, so there is no result
+ * member to mirror mpv's `mpv_event_command.result` yet), and mpv puts no
+ * property payload behind `SET_PROPERTY_REPLY` either (`client.h:1595-1617`
+ * data table). Union size stays 64 B; older consumers ignore the new member.
+ */
+typedef struct AsyncReplyData {
+  /**
+   * Echo of the issue-time `reply_userdata` (mpv
+   * `mpv_event::reply_userdata`). 0 is legal but non-replies carry 0 too —
+   * check the event id first (mpv `client.h:117-125`).
+   */
+  uint64_t reply_userdata;
+  /**
+   * Operation status: 0 on success, a negative error code otherwise
+   * (mpv `mpv_event::error`, `client.h:1589-1594`). The *only* case with
+   * no reply event is an issue-time failure (the issue call itself
+   * returns non-zero — mpv `mpv_command_async` parity).
+   */
+  int32_t error;
+  /**
+   * Explicit padding so the layout is stable across compilers.
+   */
+  int32_t _pad;
+} AsyncReplyData;
+
+/**
+ * Payload for `ENGINE_EVENT_GET_PROPERTY_REPLY` (S10 addition, additive).
+ *
+ * The mpv `mpv_event_property` shape (`client.h:1595-1617`): property
+ * identity + value in its natural format + status. Union size stays 64 B;
+ * older consumers ignore the new member.
+ */
+typedef struct GetPropertyReplyData {
+  /**
+   * Echo of the issue-time `reply_userdata` (same 0-caveat as
+   * [`AsyncReplyData::reply_userdata`]).
+   */
+  uint64_t reply_userdata;
+  /**
+   * Which property was read; one of the `ENGINE_PROPERTY_*` constants.
+   */
+  int32_t property_kind;
+  /**
+   * Read status: 0 on success, a negative error code otherwise (mpv
+   * `mpv_event::error`). On error the value fields hold the
+   * format-based placeholder (DOUBLE `-1.0`, FLAG `0.0`, STRING NULL —
+   * the sync unavailable sentinels).
+   */
+  int32_t error;
+  /**
+   * Value for DOUBLE/FLAG kinds (FLAG as `0.0`/`1.0`, the observe-channel
+   * convention); `-1.0` for STRING kinds (the `engine_get_property`
+   * not-double-readable sentinel — read `value_string` instead).
+   */
+  double value_double;
+  /**
+   * Value for STRING kinds. Points at context-owned storage (see
+   * `EngineCtx::event_get_string`): valid until the next
+   * `engine_wait_event` call (mpv `mpv_event::data` lifetime); copy before
+   * then, never free it. NULL for DOUBLE/FLAG kinds (read `value_double`
+   * instead) and for synthetic caller-built events.
+   */
+  const char *value_string;
+} GetPropertyReplyData;
+
+/**
  * Union of event payloads. Consumers switch on `event_type` to pick the
  * correct field.
  */
@@ -419,6 +510,19 @@ typedef union engine_event_data_t {
    * fields all share offset 0 and would otherwise overwrite each other.
    */
   struct PropertyChangedData property;
+  /**
+   * Issue-time `reply_userdata` + operation status (valid for
+   * `ENGINE_EVENT_COMMAND_REPLY` and `ENGINE_EVENT_SET_PROPERTY_REPLY` —
+   * one shared shape: commands return status only, and mpv puts no
+   * property payload behind `SET_PROPERTY_REPLY` either).
+   */
+  struct AsyncReplyData async_reply;
+  /**
+   * Issue-time `reply_userdata` + property kind + value + read status
+   * (valid for `ENGINE_EVENT_GET_PROPERTY_REPLY` — the mpv
+   * `mpv_event_property` shape).
+   */
+  struct GetPropertyReplyData get_property_reply;
   /**
    * Reserved space for future fields; keeps the union size stable.
    */
@@ -1197,10 +1301,11 @@ void engine_free_node_contents(struct EngineNodeC *node);
  * `*dst` is fully overwritten (never read) with `libc::malloc`'d allocations
  * in the [`c_event_to_node`] key layout; release with
  * `engine_free_node_contents`. `src` is not modified (mpv's "not const due
- * to prejudice" is not repeated — ours is `*const`). Must handle all 15
+ * to prejudice" is not repeated — ours is `*const`). Must handle all 18
  * current events (VM-doable test matrix: one NODE per event variant, plus
- * the S6 `file_loaded`/`message`, S8 `video_reconfig`, S9 `hook`, and S12a
- * `log_message` members for lossless payloads).
+ * the S6 `file_loaded`/`message`, S8 `video_reconfig`, S9 `hook`, S12a
+ * `log_message`, and S10 `async_reply`/`get_property_reply` members for
+ * lossless payloads).
  *
  * Returns 0 on success, or a negative error code: `-100` on null `dst`/`src`
  * or OOM, `-6` on unknown `event_type` / unknown `property_kind`. On error
@@ -1321,6 +1426,179 @@ int engine_hook_add(struct engine_ctx *ctx,
  * `player/command.c:273-298`).
  */
 int engine_hook_continue(struct engine_ctx *ctx, uint64_t id);
+
+/**
+ * Run a command asynchronously (mpv `mpv_command_async`, `client.h:995`
+ * analog).
+ *
+ * Validates `argv[0..argc]` (same codes as `engine_command_argv`),
+ * reserves a reply slot, and enqueues. The command executes synchronously
+ * inside the next `engine_wait_event` / `engine_wait_async_requests` pump
+ * on the waiting thread (wake-slot dispatch — documented divergence from
+ * mpv's core-thread-concurrent dispatch; **no new threads**), posting
+ * `ENGINE_EVENT_COMMAND_REPLY` with the status in `async_reply.error`
+ * (commands return status only — no result payload, the S6 empty-map
+ * precedent). `reply_userdata` echoes in the reply (0 is legal but
+ * non-replies carry 0 too — check the event id first, mpv
+ * `client.h:117-125`).
+ *
+ * No completion order is promised across concurrent async calls (mpv
+ * `client.h:127-129` — match replies by `reply_userdata`, never by arrival
+ * order). Commands that load (`loadfile`, `playlist-next/prev`) run the
+ * hook protocol inline, exactly like their sync form (a blocked hook stalls
+ * the pumping thread until continued).
+ *
+ * Returns 0 with the reply pending, or a negative error code with no reply
+ * following: `-100` on null ctx / null argv / `argc <= 0` / null element /
+ * choked bus (reply slot unreservable — drain events and retry); `-5` on
+ * non-UTF-8 element. Dispatch errors (unknown command, bad values) surface
+ * in the reply's error field, not here.
+ *
+ * Do not call from inside the S7 wakeup C callback (no ABI calls there).
+ *
+ * mpv reference: `mpv_command_async`, `client.h:975-995` (+ `run_async`
+ * `player/client.c:1074-1084`).
+ */
+int engine_command_async(struct engine_ctx *ctx,
+                         uint64_t reply_userdata,
+                         const char *const *argv,
+                         int argc);
+
+/**
+ * Run a NODE command asynchronously (mpv `mpv_command_node_async`,
+ * `client.h:1012` analog).
+ *
+ * Same as [`engine_command_async`], but the command arrives as a NODE:
+ * `NODE_ARRAY` ⇒ positional argv, `NODE_MAP` ⇒ `_name`/`name` with
+ * absent-or-empty `_flags` (the mpv `:948` named-arg caveat — anything else
+ * ⇒ `-6`). The tree is validated + reduced to argv at issue (copy-then-use,
+ * depth-64 gate); the pump runs the one command implementation. Replies
+ * `ENGINE_EVENT_COMMAND_REPLY` (mpv parity — node-async replies are command
+ * replies, never a second reply shape).
+ *
+ * Returns 0 with the reply pending, or a negative error code with no reply
+ * following: `-100` on null ctx/args, reserved formats 2/6/9, over-deep
+ * nesting, null members, `num < 0`, missing/non-string `_name`, non-array
+ * `_flags`, non-scalar array elements, or a choked bus; `-5` on non-UTF-8
+ * strings; `-6` on named args / non-empty `_flags`.
+ *
+ * Do not call from inside the S7 wakeup C callback (no ABI calls there).
+ *
+ * mpv reference: `mpv_command_node_async`, `client.h:998-1012`.
+ */
+int engine_command_node_async(struct engine_ctx *ctx,
+                              uint64_t reply_userdata,
+                              const struct EngineNodeC *args);
+
+/**
+ * Set a property asynchronously (mpv `mpv_set_property_async`,
+ * `client.h:1357` analog).
+ *
+ * Validates the name is known (unknown ⇒ `-6`, no reply), reserves a reply
+ * slot, and enqueues. The write executes through the `set_property`
+ * internals in the next pump, posting `ENGINE_EVENT_SET_PROPERTY_REPLY`
+ * with the status (no property payload, like mpv). Writable names are the
+ * sync set (`volume`, `speed`/`playback-speed`, `mute`, the `pause` alias);
+ * read-only names pass validation and fail at execution with `-6` in the
+ * reply (mpv validates the value format at issue and the property at
+ * execution — ours has no value format to check, so only known-ness gates
+ * the issue).
+ *
+ * Divergence from mpv's signature (documented): no `format`/`data` pair —
+ * the value is the `double` the sync `engine_set_property` takes (string
+ * writes stay sync via `engine_set_property_string`); format negotiation
+ * is `engine_get_property_format`'s job.
+ *
+ * Returns 0 with the reply pending, or a negative error code with no reply
+ * following: `-100` on null ctx / null name / choked bus; `-5` on
+ * non-UTF-8 name; `-6` on unknown name.
+ *
+ * Do not call from inside the S7 wakeup C callback (no ABI calls there).
+ *
+ * mpv reference: `mpv_set_property_async`, `client.h:1357-1380` (+ impl
+ * `player/client.c:1382-1405`).
+ */
+int engine_set_property_async(struct engine_ctx *ctx,
+                              uint64_t reply_userdata,
+                              const char *property_name,
+                              double value);
+
+/**
+ * Read a property asynchronously (mpv `mpv_get_property_async`,
+ * `client.h:1507` analog).
+ *
+ * Validates the name is known (unknown ⇒ `-6`, no reply), reserves a reply
+ * slot, and enqueues. The read executes through the typed property readers
+ * in the next pump, posting `ENGINE_EVENT_GET_PROPERTY_REPLY` with the
+ * value in its natural format (`value_double` for DOUBLE/FLAG kinds —
+ * FLAG as `0.0`/`1.0`; `value_string` for STRING kinds, `value_double`
+ * `-1.0` beside it) plus the read status in `error`. A value that became
+ * unavailable between issue and pump (e.g. session-less `time-pos` after
+ * `playlist-clear`) replies the format placeholder with the negative
+ * status.
+ *
+ * Divergence from mpv's signature (documented): no `format` parameter —
+ * the sync getters carry no format either (negotiation is
+ * `engine_get_property_format`'s job); the reply always carries the
+ * natural format.
+ *
+ * Returns 0 with the reply pending, or a negative error code with no reply
+ * following: `-100` on null ctx / null name / choked bus; `-5` on
+ * non-UTF-8 name; `-6` on unknown name.
+ *
+ * Do not call from inside the S7 wakeup C callback (no ABI calls there).
+ *
+ * mpv reference: `mpv_get_property_async`, `client.h:1507-1520` (+ impl
+ * `player/client.c:1522-1545`, read path `getproperty_fn`).
+ */
+int engine_get_property_async(struct engine_ctx *ctx,
+                              uint64_t reply_userdata,
+                              const char *property_name);
+
+/**
+ * Abort pending async commands with a matching id (mpv
+ * `mpv_abort_async_command`, `client.h:1045` analog).
+ *
+ * Marks every pending **command** (`command_async` / `command_node_async`)
+ * entry with `reply_userdata` cancelled; the pump drops them without
+ * execution or reply. Property asyncs register no abort entries (mpv
+ * `client.c:1253-1255` parity), so aborting them — like aborting an unknown
+ * id — is a silent no-op returning 0. There is no cancel/stop beyond this
+ * (mpv `:1826-1830` hooks-analogous rule: abort is the only signal).
+ *
+ * In-flight semantics: ops execute synchronously inside the pump with no
+ * preemption point, so an abort landing between issue-return and reply
+ * suppresses before execution; an op already picked up by the pump always
+ * runs to completion (mpv `client.h:1019-1045` parity — "in-flight work runs
+ * to completion", here collapsed to the pump's atomic drain). The effective
+ * window is _after_ the issue call returns and _before_ the reply is posted
+ * (the mpv `client.h:1038-1042` race note, quoted: "You have to be careful
+ * of race conditions" in exactly that window).
+ *
+ * Returns 0 always (silent no-ops included), or `-100` on null ctx.
+ *
+ * mpv reference: `mpv_abort_async_command`, `client.h:1019-1045` (+ filter
+ * `player/client.c:1253-1255`, trigger `client.c:403-424`).
+ */
+int engine_abort_async_command(struct engine_ctx *ctx, uint64_t reply_userdata);
+
+/**
+ * Block until all async requests are done — synchronously (mpv
+ * `mpv_wait_async_requests`, `client.h:1784` analog).
+ *
+ * The headless test seam: drains the log tap, then executes every pending
+ * request via [`EngineCtx::pump_async`] (posting replies) — without
+ * consuming the event queue (mpv `client.c:392-397` parity: "the event queue
+ * is not emptied"). Returns 0, or `-100` on null ctx.
+ *
+ * Divergence from mpv's signature (documented): mpv returns void; ours
+ * returns the uniform return code so a null ctx is distinguishable from
+ * success.
+ *
+ * mpv reference: `mpv_wait_async_requests`, `client.h:1776-1784` (+ impl
+ * `player/client.c:392-397`).
+ */
+int engine_wait_async_requests(struct engine_ctx *ctx);
 
 /**
  * Enable or disable receiving log messages (mpv `mpv_request_log_messages`,

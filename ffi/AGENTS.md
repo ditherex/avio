@@ -22,4 +22,4 @@ ffi/tests/c/run.sh         # smoke + props + eof harnesses, ALL GREEN required
 ## Do NOT do here
 
 - Re-enter `do_play`/`do_pause`/`do_seek` internals as extern fns; externs wrap the internals (`docs/02-current-state.md` ABI 0.5 row).
-- Add async request/reply plumbing or scripting/IPC APIs — post-1.0 / NEVER scope (`docs/04-decisions.md` 2026-10 entries).
+- Add scripting/IPC APIs — post-1.0 / NEVER scope (`docs/04-decisions.md` 2026-10 entries). (The S10 async family — `*_async` externs + reply events over `core/src/async_req.rs` — is LANDED, not banned: wake-slot dispatch, no new threads, sync stays the fast path.)

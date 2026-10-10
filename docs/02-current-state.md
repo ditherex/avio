@@ -34,6 +34,10 @@ and `cargo test --workspace --no-default-features`.
 | Playlist queue + EOF auto-advance (`engine_playlist_append/next/prev/clear/get`; `playlist-pos`/`playlist-count`; `playlist-next/prev/clear`, `loadfile` commands; advance inside `engine_wait_event`) | DONE (ABI 0.7, headless-verified) | `core/src/playlist.rs` (`PlaylistQueue`), `core/src/property.rs` (kinds 13–14, DOUBLE), `ffi/src/lib.rs` (`load_path` refactor, five externs, four command arms, stale-EOF guard), `ffi/tests/c/playlist.c` 33/33 |
 | libmpv parity S1–S4, 0.8-candidate (`engine_client_name/id`, `engine_event_name`; `engine_del_property`; `engine_command_argv`; `engine_get_time_us/ns`) | DONE (additive, headless-verified; `ENGINE_API_VERSION` stays 0.7 — minor bump at the 0.8 cut) | `core/src/event.rs` (`event_name` table), `core/src/clock.rs` (`monotonic_us/ns` epoch), `ffi/src/lib.rs` (8 externs, no new threads), `ffi/tests/c/smoke.c` + `props.c` extensions |
 | libmpv parity S6–S8, 0.8-candidate (NODE FFI + wakeup/mask + lifecycle/OSD) | DONE (additive, headless-verified; `ENGINE_API_VERSION` stays 0.7 — minor bump at the 0.8 cut) | S6: `ENGINE_NODE_*` repr(C) mirror (mpv discriminant values) + `engine_free_node_contents` + `engine_event_to_node` (all 14 events, lossless via additive `file_loaded`/`message` union members) + `engine_command_node` (ARRAY⇒argv, MAP `_name`-only per `:948` caveat) / `engine_command_ret` (empty-MAP result); inbound copy-then-use + depth-64 gate; Q7 uniform rule, no exception. S7: wake side channel (not an event) + push-time mask (default all-ON) + callback (mpv restrictions verbatim) + Unix pipe (Q6: pipe, not eventfd); 4 externs; `eof.c` extension. S8: `START_FILE`/`PLAYBACK_RESTART`/`VIDEO_RECONFIG`/`AUDIO_RECONFIG`(defined, backend-gated no-op)/`SEEK_START` (`ENGINE_EVENT_*` 9–13) + `engine_get_property_osd_string` (Q2: `H:MM:SS`, `%.0f` volume, trimmed `%.4f` speed); Q5 left as EOF-means-EOF; `playlist.c` extension (order + 64→80 reconfig + OSD + seek chain). `node.c` NEW 38/38, `playlist.c` 45/45 |
+| libmpv parity S9, post-1.0 gated (hooks: `engine_hook_add/continue` + `HOOK` 14) | DONE (additive, headless-verified; `ENGINE_API_VERSION` stays 0.7) | v1 `on_load`/`on_preloaded`/`on_loaded` on the caller thread, 5 s auto-continue + `WARNING` (mpv blocks indefinitely — documented), priority/registration order, property-drain-first, exactly-once continue; `HOOK` S7-gated + node-covered; `node.c` +31 |
+| libmpv parity S12a, post-1.0 gated (log tap: `engine_request_log_messages` + `LOG_MESSAGE` 15) | DONE (additive, headless-verified; `ENGINE_API_VERSION` stays 0.7) | wire levels minus `terminal-default`, default off, 1000/10000 bound, filter-at-push, overflow synthesizes `prefix=overflow`, `try_send`-only bridge, URL redaction; producers = demux-open failure + hook auto-continue; `node.c` +26 |
+| libmpv parity S12b, post-1.0 gated (custom protocols: `engine_stream_cb_add_ro` + AVIO bridge) | DONE (additive, headless-verified; `ENGINE_API_VERSION` stays 0.7) | read-only registry, no in-tree network code, colliding schemes rejected, decode-thread callback contract (flat no-ABI-reentry), seek-to-0 probe, drop-is-close; `node.c` +22 end-to-end |
+| libmpv parity S10, post-1.0 gated (async family: 6 externs + replies 16–18) | DONE (additive, headless-verified; `ENGINE_API_VERSION` stays 0.7) | wake-slot dispatch, no new threads: validate + reserve-first (`reply_userdata`-keyed `core/src/async_req.rs` table), execute synchronously in the `wait_event` pump, command-only abort (in-flight runs to completion, reply suppressed), no ordering, sync stays fast path; replies S7-gated + node-covered; queue-full ⇒ `-100` (mpv `-1` collides with backend-unavailable); `node.c` +81 |
 | Event bus with overflow surfacing (`ENGINE_EVENT_QUEUE_OVERFLOW`) | DONE | `core/src/event.rs` |
 | Audio decode (`AudioDecoder`) | DONE | `decode/src/audio.rs` |
 | `AudioBackend` trait + `NullBackend` + negotiation types | DONE | `audio/` |
@@ -163,3 +167,28 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     trimmed-`%.4f` rules) with `playlist.c` extension (45/45). Additive
     only — no struct breaks (union grows within 64 B), no new threads, no
     version bump (`ENGINE_API_VERSION` stays 0.7); full §7 matrix green.
+13. libmpv parity S9 (`agent/s9s12`, `docs/16-libmpv-parity.md` §2 + gate
+    `04-decisions.md` 2026-10-10 hooks): `engine_hook_add/continue` + `HOOK`
+    (14); v1 points on the caller thread, 5 s auto-continue + `WARNING`,
+    priority/registration order, drain-first, exactly-once; S7-gated +
+    node-covered; `node.c` +31 (69/69), full §7 matrix green.
+14. libmpv parity S12a (`agent/s9s12`, gate 2026-10-10 log):
+    `engine_request_log_messages` + `LOG_MESSAGE` (15); wire levels minus
+    `terminal-default`, default off, 1000/10000 bound, filter-at-push,
+    `overflow`-prefix synthesis, non-blocking bridge, URL redaction;
+    `node.c` +26 (95/95), full §7 matrix green.
+15. libmpv parity S12b (`agent/s9s12`, gate 2026-10-10 stream-protocols):
+    `engine_stream_cb_add_ro` + AVIO bridge; read-only table, no network
+    code, colliding-scheme rejection, decode-thread contract, seek-to-0
+    probe; `node.c` +22 end-to-end (117/117), full §7 matrix green.
+16. libmpv parity S10 (`agent/s9s12`, gate 2026-10-10 async):
+    `engine_command_async` / `_node_async` / `set_property_async` /
+    `get_property_async` / `abort_async_command` / `wait_async_requests` +
+    `COMMAND_REPLY` (16) / `SET_PROPERTY_REPLY` (17) / `GET_PROPERTY_REPLY`
+    (18); wake-slot dispatch (no new threads), reserve-first on the
+    `reply_userdata`-keyed `core/src/async_req.rs` table, synchronous
+    execution in the `wait_event` pump, command-only abort, no ordering;
+    S7-gated + node-covered (`AsyncReplyData`/`GetPropertyReplyData` union
+    members, 64 B intact); queue-full ⇒ `-100` (mpv `-1` collides with
+    backend-unavailable — documented); `node.c` +81 (198/198), full §7
+    matrix green.

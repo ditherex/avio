@@ -26,7 +26,7 @@
 use crossbeam_channel::{Select, bounded, Receiver, Sender, TryRecvError};
 use parking_lot::Mutex;
 use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -164,6 +164,56 @@ pub enum EngineEvent {
     /// with prefix `"overflow"` (mpv `client.h:1440-1445` parity) — never as
     /// a second `EventQueueOverflow` (that event accounts the *event* queue).
     LogMessage(LogMessage),
+
+    /// An async command completed (mpv `MPV_EVENT_COMMAND_REPLY`, S10).
+    ///
+    /// Posted by the async pump after executing an `engine_command_async` /
+    /// `engine_command_node_async` request. `userdata` echoes the issue-time
+    /// `reply_userdata`; `error` is the operation status (0 on success —
+    /// ours, like mpv's `mpv_event::error`, `client.h:1589-1594`). Commands
+    /// return status only, so there is no result payload (the S6 empty-map
+    /// precedent: no result-bearing command exists yet).
+    CommandReply {
+        /// Echo of the issue-time `reply_userdata`.
+        userdata: u64,
+        /// Operation status (0 on success, negative error code otherwise).
+        error: i32,
+    },
+
+    /// An async property write completed (mpv `MPV_EVENT_SET_PROPERTY_REPLY`,
+    /// S10).
+    ///
+    /// Posted by the async pump after executing an
+    /// `engine_set_property_async` request. Like mpv (`client.h:1595-1617`
+    /// data table — `SET_PROPERTY_REPLY` is absent, so it carries no
+    /// property payload), this is status-only: `userdata` echoes the
+    /// `reply_userdata`, `error` is the status.
+    SetPropertyReply {
+        /// Echo of the issue-time `reply_userdata`.
+        userdata: u64,
+        /// Operation status (0 on success, negative error code otherwise).
+        error: i32,
+    },
+
+    /// An async property read completed (mpv `MPV_EVENT_GET_PROPERTY_REPLY`,
+    /// S10).
+    ///
+    /// Posted by the async pump after executing an
+    /// `engine_get_property_async` request. Carries the mpv
+    /// `mpv_event_property` shape (`client.h:1595-1617`): the property
+    /// identity plus the value in its natural format. `error` is the read
+    /// status; when it is non-zero `value` is a format-based placeholder
+    /// (see [`crate::async_req::unavailable_placeholder`]).
+    GetPropertyReply {
+        /// Echo of the issue-time `reply_userdata`.
+        userdata: u64,
+        /// Which property was read.
+        kind: crate::property::PropertyKind,
+        /// The value in its natural format (`Double`/`Flag`/`String`).
+        value: crate::property::PropertyValue,
+        /// Read status (0 on success, negative error code otherwise).
+        error: i32,
+    },
 }
 
 /// Static introspection name for an `ENGINE_EVENT_*` code (mpv
@@ -177,7 +227,10 @@ pub enum EngineEvent {
 /// `SEEK_START`). Names are kebab-case
 /// of our constant suffixes (note `seek-done`: mpv's deprecated-adjacent
 /// `SEEK` is `"seek"`, but our event reports completion only). S9 adds code
-/// 14 `HOOK` (`"hook"`), 15 `LOG_MESSAGE` (`"log-message"`). Returns `None`
+/// 14 `HOOK` (`"hook"`), S12a adds 15 `LOG_MESSAGE` (`"log-message"`), S10
+/// adds 16 `COMMAND_REPLY` (`"command-reply"`), 17 `SET_PROPERTY_REPLY`
+/// (`"set-property-reply"`), 18 `GET_PROPERTY_REPLY` (`"get-property-reply"`).
+/// Returns `None`
 /// for unknown codes; the FFI layer maps that to NULL (mpv `:1392` parity:
 /// unknown ⇒ NULL, never a placeholder).
 pub fn event_name(event_type: u32) -> Option<&'static str> {
@@ -198,6 +251,9 @@ pub fn event_name(event_type: u32) -> Option<&'static str> {
         13 => Some("seek-start"),
         14 => Some("hook"),
         15 => Some("log-message"),
+        16 => Some("command-reply"),
+        17 => Some("set-property-reply"),
+        18 => Some("get-property-reply"),
         _ => None,
     }
 }
@@ -245,6 +301,18 @@ pub struct EventBus {
     /// (`Arc<dyn Fn>`) so this crate stays C-free; the FFI layer installs a
     /// closure around the C function pointer.
     callback: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Queue capacity passed to [`EventBus::new`] (the reservation check
+    /// needs it; crossbeam reports `Option<usize>`, we keep the exact value).
+    capacity: usize,
+    /// Reserved async-reply slots (S10, mpv `reserved_events`,
+    /// `client.c:703-712` parity). [`EventBus::reserve_reply`] increments
+    /// when `len + reserved < capacity` (failing closed when choked — full
+    /// *or* the overflow flag set, like mpv's `!choked` condition);
+    /// [`EventBus::push_reply`] / [`EventBus::cancel_reserve`] consume exactly
+    /// one. Touched only on the calling thread (issue/pump/abort), never on
+    /// the render thread (which only `push`es), so `Relaxed` ordering
+    /// suffices.
+    reserved: AtomicUsize,
     /// Wakeup pipe endpoints (Unix; see [`PipeState`]).
     pipe: Mutex<PipeState>,
 }
@@ -269,6 +337,8 @@ impl EventBus {
             wake_rx,
             callback: Mutex::new(None),
             pipe: Mutex::new(PipeState::default()),
+            capacity,
+            reserved: AtomicUsize::new(0),
         }
     }
 
@@ -370,6 +440,73 @@ impl EventBus {
         self.notify();
     }
 
+    /// Reserve one async-reply slot (S10, mpv `reserve_reply`,
+    /// `client.c:703-712` parity).
+    ///
+    /// Succeeds (recording one reservation) when the queue has room for at
+    /// least one more event *after* existing reservations (`len +
+    /// reserved < capacity`) and the bus is not choked (no pending
+    /// overflow — mpv's `!choked` condition). Fails closed otherwise: the
+    /// caller must report the queue-full error and enqueue nothing, so a
+    /// reservation is always consumed exactly once (by [`EventBus::push_reply`]
+    /// or [`EventBus::cancel_reserve`]). Silent — no callback, no pipe byte
+    /// (mpv's reserve is silent; notification fires on the reply push).
+    pub fn reserve_reply(&self) -> bool {
+        if self.overflowed.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut current = self.reserved.load(Ordering::Relaxed);
+        loop {
+            if self.tx.len() + current >= self.capacity {
+                return false;
+            }
+            match self.reserved.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Post a previously-reserved async reply (S10, mpv `send_reply`,
+    /// `client.c:754-767` parity, minus the mask bypass — see below).
+    ///
+    /// Consumes exactly one reservation, then delivers through [`EventBus::push`]
+    /// (S7-mask-gated like every other event — a deliberate divergence: mpv's
+    /// `send_reply` bypasses the event mask via `append_event`, but the async
+    /// gate routes replies through the bus under the mask, born gated and
+    /// default ON. A masked-off reply consumes its reservation and vanishes
+    /// silently — no queue entry, no callback, no pipe byte — exactly like
+    /// any other masked-off push).
+    ///
+    /// A zero reservation count (caller bug — every `push_reply` needs a
+    /// `reserve_reply` first) is a debug assertion, never a wrap: release
+    /// builds saturate at zero.
+    pub fn push_reply(&self, event: EngineEvent) {
+        self.release_one();
+        self.push(event);
+    }
+
+    /// Drop a reservation without posting a reply (S10 abort/pump-drop path:
+    /// a cancelled request never executes, so no reply is owed — but the
+    /// slot it reserved must be handed back).
+    pub fn cancel_reserve(&self) {
+        self.release_one();
+    }
+
+    /// Release one reservation, saturating at zero (see [`EventBus::push_reply`]).
+    fn release_one(&self) {
+        let previous = self.reserved.load(Ordering::Relaxed);
+        debug_assert!(previous > 0, "EventBus reservation released without reserve");
+        if previous > 0 {
+            self.reserved.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
     /// Post a wake: unblock one `wait` with `None` (never an event). Tokens
     /// coalesce (bounded-1, like mpv's `need_wakeup` flag) and a token posted
     /// with no waiter pends until the next `wait` (no lost wakeups, mpv
@@ -398,8 +535,9 @@ impl EventBus {
         if event_name(code).is_none() {
             return Err(MaskError::UnknownEvent);
         }
-        // `code < 64` holds: every named code is < 64 (today 0–14 — S8
-        // added 9–13, S9 added 14 — still far below the shift limit).
+        // `code < 64` holds: every named code is < 64 (today 0–18 — S8
+        // added 9–13, S9 added 14, S12a added 15, S10 adds 16–18 — still
+        // far below the shift limit).
         let bit = 1u64 << code;
         if enable {
             self.mask.fetch_or(bit, Ordering::Relaxed);
@@ -605,11 +743,14 @@ mod tests {
             (13, "seek-start"),
             (14, "hook"),
             (15, "log-message"),
+            (16, "command-reply"),
+            (17, "set-property-reply"),
+            (18, "get-property-reply"),
         ];
         for (code, want) in table {
             assert_eq!(event_name(code), Some(want), "code {code}");
         }
-        assert_eq!(event_name(16), None);
+        assert_eq!(event_name(19), None);
         assert_eq!(event_name(100), None);
         assert_eq!(event_name(u32::MAX), None);
     }
@@ -619,10 +760,10 @@ mod tests {
     #[test]
     fn mask_defaults_all_on_and_filters_at_push() {
         let bus = EventBus::new(8);
-        for code in 0..16 {
+        for code in 0..19 {
             assert!(bus.is_enabled(code), "code {code} on by default");
         }
-        assert!(!bus.is_enabled(16));
+        assert!(!bus.is_enabled(19));
         assert!(!bus.is_enabled(100));
         // Disable file-loaded: pushes are dropped silently (no queue entry,
         // no overflow marker).
@@ -649,10 +790,77 @@ mod tests {
     #[test]
     fn mask_rejects_unknown_codes() {
         let bus = EventBus::new(8);
-        assert_eq!(bus.set_enabled(16, false), Err(MaskError::UnknownEvent));
+        assert_eq!(bus.set_enabled(19, false), Err(MaskError::UnknownEvent));
         assert_eq!(bus.set_enabled(100, true), Err(MaskError::UnknownEvent));
         assert_eq!(bus.set_enabled(u32::MAX, true), Err(MaskError::UnknownEvent));
         assert!(bus.set_enabled(0, false).is_ok());
+    }
+
+    // ── S10: reply-slot reservation ──────────────────────────────────────
+
+    #[test]
+    fn reserve_fails_closed_when_full() {
+        let bus = EventBus::new(2);
+        assert!(bus.reserve_reply());
+        assert!(bus.reserve_reply());
+        // len(0) + reserved(2) >= capacity(2): closed.
+        assert!(!bus.reserve_reply());
+        // Replies consume their reservations in order.
+        bus.push_reply(EngineEvent::Shutdown);
+        bus.push_reply(EngineEvent::Shutdown);
+        assert!(matches!(bus.try_recv(), Some(EngineEvent::Shutdown)));
+        assert!(matches!(bus.try_recv(), Some(EngineEvent::Shutdown)));
+        // Slots are back: reserving works again.
+        assert!(bus.reserve_reply());
+        bus.cancel_reserve();
+        assert!(bus.reserve_reply());
+        bus.cancel_reserve();
+    }
+
+    #[test]
+    fn reserve_fails_closed_when_choked() {
+        let bus = EventBus::new(2);
+        bus.push(EngineEvent::Shutdown);
+        bus.push(EngineEvent::Shutdown);
+        bus.push(EngineEvent::Shutdown); // dropped, overflow flagged
+        bus.try_recv();
+        bus.try_recv();
+        // Queue drained but the overflow marker pends (choked, mpv
+        // `!choked` parity): no new reservations until the consumer reads
+        // the marker.
+        assert!(!bus.reserve_reply());
+        assert!(matches!(
+            bus.try_recv(),
+            Some(EngineEvent::EventQueueOverflow)
+        ));
+        assert!(bus.reserve_reply());
+        bus.cancel_reserve();
+    }
+
+    #[test]
+    fn reserve_is_silent_and_masked_reply_consumes_its_slot() {
+        use std::sync::atomic::AtomicUsize;
+        let bus = EventBus::new(8);
+        let count = Arc::new(AtomicUsize::new(0));
+        let bump = Arc::clone(&count);
+        bus.set_callback(Some(Arc::new(move || {
+            bump.fetch_add(1, Ordering::Relaxed);
+        })));
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        // Reserving fires nothing (silent, like mpv).
+        assert!(bus.reserve_reply());
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        // A masked-off reply vanishes but hands its slot back: the next
+        // reserve succeeds without any release call in between.
+        bus.set_enabled(16, false).unwrap();
+        bus.push_reply(EngineEvent::CommandReply {
+            userdata: 1,
+            error: 0,
+        });
+        assert!(bus.try_recv().is_none());
+        assert!(bus.reserve_reply());
+        bus.cancel_reserve();
+        bus.set_enabled(16, true).unwrap();
     }
 
     // ── S7: wake slot ──────────────────────────────────────────────────

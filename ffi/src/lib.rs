@@ -35,6 +35,7 @@ use engine_core::{
     PlaybackParams, PlaybackState, PlaylistQueue, PropertyFormat, PropertyKind, PropertyRegistry,
     PropertyValue,
 };
+use engine_core::{AsyncOp, AsyncRequest, AsyncRequestTable, unavailable_placeholder};
 use engine_core::protocols::{
     ByteSource, ProtocolError, ProtocolHandler, ProtocolRegistry, split_scheme,
 };
@@ -128,6 +129,18 @@ pub struct EngineCtx {
     /// the `prefix` / `level` / `text` pointers in the delivered
     /// `LogMessageData` (same lifetime as `event_message`).
     event_log: Option<(CString, CString, CString)>,
+    /// Last `GET_PROPERTY_REPLY` string value surfaced through
+    /// `engine_wait_event`. Backs the `value_string` pointer in the delivered
+    /// `GetPropertyReplyData` (same lifetime as `event_message`; `None` when
+    /// the last reply carried a DOUBLE/FLAG value).
+    event_get_string: Option<CString>,
+    /// Pending async requests (S10, mpv `mpv_command_async` family analog).
+    /// Validated + reserved at issue, executed synchronously by the
+    /// [`EngineCtx::pump_async`] drain (next `engine_wait_event` or
+    /// `engine_wait_async_requests`). Touched only on the calling thread —
+    /// like `playlist` and `hooks`, never shared with the decode/render
+    /// threads (one threading model: no dispatch thread, ever).
+    async_table: AsyncRequestTable,
     /// Log-message subscription queue (S12a, mpv `mpv_request_log_messages`
     /// analog). Default off; level-filtered at push; bounded (1000 entries,
     /// 10000 at `v` or noisier — the `client.c:1894-1897` precedent).
@@ -195,6 +208,8 @@ impl EngineCtx {
             event_message: None,
             event_hook_name: None,
             event_log: None,
+            event_get_string: None,
+            async_table: AsyncRequestTable::new(),
             logs: LogRegistry::new(1000),
             protocols: ProtocolRegistry::new(),
             hooks: Vec::new(),
@@ -990,6 +1005,18 @@ pub const ENGINE_EVENT_HOOK: u32 = 14;
 /// level. Only delivered while a subscription is active (default off — see
 /// `engine_request_log_messages`). Born S7-mask-gated, default ON.
 pub const ENGINE_EVENT_LOG_MESSAGE: u32 = 15;
+/// An async command completed (mpv `MPV_EVENT_COMMAND_REPLY`).
+/// `engine_event_data_t` carries the issue-time `reply_userdata` + the
+/// operation status. Born S7-mask-gated, default ON.
+pub const ENGINE_EVENT_COMMAND_REPLY: u32 = 16;
+/// An async property write completed (mpv `MPV_EVENT_SET_PROPERTY_REPLY`).
+/// `engine_event_data_t` carries the `reply_userdata` + status (no property
+/// payload, like mpv). Born S7-mask-gated, default ON.
+pub const ENGINE_EVENT_SET_PROPERTY_REPLY: u32 = 17;
+/// An async property read completed (mpv `MPV_EVENT_GET_PROPERTY_REPLY`).
+/// `engine_event_data_t` carries the `reply_userdata`, property kind, value,
+/// and read status. Born S7-mask-gated, default ON.
+pub const ENGINE_EVENT_GET_PROPERTY_REPLY: u32 = 18;
 
 /// Property kind discriminants, exposed to C as `ENGINE_PROPERTY_*` `#define`s.
 /// Match `PropertyKind` discriminant order; used by `engine_observe_property`
@@ -1128,6 +1155,15 @@ pub union EngineEventData {
     /// `ENGINE_EVENT_PROPERTY_CHANGED`). Packed in one member because union
     /// fields all share offset 0 and would otherwise overwrite each other.
     pub property: PropertyChangedData,
+    /// Issue-time `reply_userdata` + operation status (valid for
+    /// `ENGINE_EVENT_COMMAND_REPLY` and `ENGINE_EVENT_SET_PROPERTY_REPLY` —
+    /// one shared shape: commands return status only, and mpv puts no
+    /// property payload behind `SET_PROPERTY_REPLY` either).
+    pub async_reply: AsyncReplyData,
+    /// Issue-time `reply_userdata` + property kind + value + read status
+    /// (valid for `ENGINE_EVENT_GET_PROPERTY_REPLY` — the mpv
+    /// `mpv_event_property` shape).
+    pub get_property_reply: GetPropertyReplyData,
     /// Reserved space for future fields; keeps the union size stable.
     pub _pad: [u8; 64],
 }
@@ -1184,6 +1220,60 @@ pub struct LogMessageData {
     pub text: *const c_char,
     /// Numeric level (`mpv_log_level` values 10/20/…/70).
     pub log_level: c_int,
+}
+
+/// Payload for `ENGINE_EVENT_COMMAND_REPLY` and
+/// `ENGINE_EVENT_SET_PROPERTY_REPLY` (S10 addition, additive).
+///
+/// One shared shape: commands return status only (the S6 empty-map
+/// precedent — no result-bearing command exists, so there is no result
+/// member to mirror mpv's `mpv_event_command.result` yet), and mpv puts no
+/// property payload behind `SET_PROPERTY_REPLY` either (`client.h:1595-1617`
+/// data table). Union size stays 64 B; older consumers ignore the new member.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct AsyncReplyData {
+    /// Echo of the issue-time `reply_userdata` (mpv
+    /// `mpv_event::reply_userdata`). 0 is legal but non-replies carry 0 too —
+    /// check the event id first (mpv `client.h:117-125`).
+    pub reply_userdata: u64,
+    /// Operation status: 0 on success, a negative error code otherwise
+    /// (mpv `mpv_event::error`, `client.h:1589-1594`). The *only* case with
+    /// no reply event is an issue-time failure (the issue call itself
+    /// returns non-zero — mpv `mpv_command_async` parity).
+    pub error: i32,
+    /// Explicit padding so the layout is stable across compilers.
+    pub _pad: i32,
+}
+
+/// Payload for `ENGINE_EVENT_GET_PROPERTY_REPLY` (S10 addition, additive).
+///
+/// The mpv `mpv_event_property` shape (`client.h:1595-1617`): property
+/// identity + value in its natural format + status. Union size stays 64 B;
+/// older consumers ignore the new member.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GetPropertyReplyData {
+    /// Echo of the issue-time `reply_userdata` (same 0-caveat as
+    /// [`AsyncReplyData::reply_userdata`]).
+    pub reply_userdata: u64,
+    /// Which property was read; one of the `ENGINE_PROPERTY_*` constants.
+    pub property_kind: i32,
+    /// Read status: 0 on success, a negative error code otherwise (mpv
+    /// `mpv_event::error`). On error the value fields hold the
+    /// format-based placeholder (DOUBLE `-1.0`, FLAG `0.0`, STRING NULL —
+    /// the sync unavailable sentinels).
+    pub error: i32,
+    /// Value for DOUBLE/FLAG kinds (FLAG as `0.0`/`1.0`, the observe-channel
+    /// convention); `-1.0` for STRING kinds (the `engine_get_property`
+    /// not-double-readable sentinel — read `value_string` instead).
+    pub value_double: f64,
+    /// Value for STRING kinds. Points at context-owned storage (see
+    /// `EngineCtx::event_get_string`): valid until the next
+    /// `engine_wait_event` call (mpv `mpv_event::data` lifetime); copy before
+    /// then, never free it. NULL for DOUBLE/FLAG kinds (read `value_double`
+    /// instead) and for synthetic caller-built events.
+    pub value_string: *const c_char,
 }
 
 // ── Hooks (libmpv parity S9) ───────────────────────────────────────────────
@@ -2481,33 +2571,48 @@ pub unsafe extern "C" fn engine_command_argv(
     let Some(ctx) = (unsafe { ctx.as_mut() }) else {
         return -100;
     };
-    if argv.is_null() || argc <= 0 {
-        let e = EngineError::Other(anyhow::anyhow!("null argv or non-positive argc"));
-        ctx.set_error(&e);
-        return e.c_code();
-    }
+    let args = match read_c_argv(argv, argc) {
+        Ok(args) => args,
+        Err(e) => {
+            let code = e.c_code();
+            ctx.set_error(&e);
+            return code;
+        }
+    };
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    ctx.command_argv(&refs)
+}
 
+/// Read `argv[0..argc]` into owned strings (no FFI after this).
+///
+/// Shared by `engine_command_argv` / `engine_command_ret` (sync) and
+/// `engine_command_async` (issue-time validation, S10): null argv /
+/// `argc <= 0` / null element ⇒ `Other` (`-100`); non-UTF-8 element ⇒
+/// `InvalidState` (`-5`). Q1 edge semantics, pinned by test.
+fn read_c_argv(argv: *const *const c_char, argc: c_int) -> Result<Vec<String>, EngineError> {
+    if argv.is_null() || argc <= 0 {
+        return Err(EngineError::Other(anyhow::anyhow!(
+            "null argv or non-positive argc"
+        )));
+    }
     let mut args = Vec::with_capacity(argc as usize);
     for i in 0..argc as usize {
         // SAFETY: `argv` is non-null and `argc > 0`; the caller guarantees
         // `argc` readable pointers.
         let ptr = unsafe { *argv.add(i) };
         if ptr.is_null() {
-            let e = EngineError::Other(anyhow::anyhow!("argv[{i}] is null"));
-            ctx.set_error(&e);
-            return e.c_code();
+            return Err(EngineError::Other(anyhow::anyhow!("argv[{i}] is null")));
         }
         match unsafe { CStr::from_ptr(ptr) }.to_str() {
-            Ok(s) => args.push(s),
+            Ok(s) => args.push(s.to_owned()),
             Err(_) => {
-                let e = EngineError::InvalidState(format!("argv[{i}] is not valid UTF-8"));
-                ctx.set_error(&e);
-                return e.c_code();
+                return Err(EngineError::InvalidState(format!(
+                    "argv[{i}] is not valid UTF-8"
+                )));
             }
         }
     }
-
-    ctx.command_argv(&args)
+    Ok(args)
 }
 
 // ── Typed property values (ABI 0.6) ──────────────────────────────────────────
@@ -2870,8 +2975,11 @@ pub unsafe extern "C" fn engine_wait_event(
     };
     // S12a: drain the log tap first so subscribed messages surface on this
     // call, ahead of whatever the bus wait returns (queued bus events still
-    // win per-event — pumped messages append behind them).
+    // win per-event — pumped messages append behind them). S10: then execute
+    // pending async requests the same way (replies append behind log events
+    // and queued bus events — sync stays the fast path, async rides along).
     ctx.pump_logs();
+    ctx.pump_async();
     let timeout = std::time::Duration::from_secs_f64(timeout_seconds.max(0.0));
     match ctx.event_bus.wait(timeout) {
         None => 0, // timeout
@@ -3024,6 +3132,65 @@ pub unsafe extern "C" fn engine_wait_event(
                         },
                     };
                 }
+                engine_core::EngineEvent::CommandReply { userdata, error } => {
+                    out.event_type = ENGINE_EVENT_COMMAND_REPLY;
+                    out.data = EngineEventData {
+                        async_reply: AsyncReplyData {
+                            reply_userdata: userdata,
+                            error,
+                            _pad: 0,
+                        },
+                    };
+                }
+                engine_core::EngineEvent::SetPropertyReply { userdata, error } => {
+                    out.event_type = ENGINE_EVENT_SET_PROPERTY_REPLY;
+                    out.data = EngineEventData {
+                        async_reply: AsyncReplyData {
+                            reply_userdata: userdata,
+                            error,
+                            _pad: 0,
+                        },
+                    };
+                }
+                engine_core::EngineEvent::GetPropertyReply {
+                    userdata,
+                    kind,
+                    value,
+                    error,
+                } => {
+                    out.event_type = ENGINE_EVENT_GET_PROPERTY_REPLY;
+                    // Flatten the natural format onto the double/string pair
+                    // (FLAG as 0.0/1.0, the observe-channel convention;
+                    // STRING beside a -1.0 sentinel, the `engine_get_property`
+                    // not-double-readable rule). The string pointer rides
+                    // context-owned storage (mpv `mpv_event::data` lifetime);
+                    // NUL-lossy, never an error.
+                    let is_string = matches!(value, PropertyValue::String(_));
+                    let (value_double, value_string) = match value {
+                        PropertyValue::Double(v) => (v, std::ptr::null()),
+                        PropertyValue::Flag(b) => {
+                            (if b { 1.0 } else { 0.0 }, std::ptr::null())
+                        }
+                        PropertyValue::String(s) => {
+                            let owned = CString::new(s.as_str()).unwrap_or_default();
+                            let ptr = owned.as_ptr();
+                            ctx.event_get_string = Some(owned);
+                            (-1.0, ptr)
+                        }
+                    };
+                    if !is_string {
+                        ctx.event_get_string = None;
+                    }
+                    out.data = EngineEventData {
+                        get_property_reply: GetPropertyReplyData {
+                            reply_userdata: userdata,
+                            property_kind: kind.to_c_code(),
+                            error,
+                            value_double,
+                            value_string,
+                        },
+                    };
+                }
                 _ => {
                     out.event_type = ENGINE_EVENT_NONE;
                     out.data = EngineEventData { none: 0 };
@@ -3144,6 +3311,12 @@ pub extern "C" fn engine_event_name(event_type: u32) -> *const c_char {
     static HOOK: Lazy<CString> = Lazy::new(|| CString::new("hook").unwrap());
     static LOGMSG: Lazy<CString> =
         Lazy::new(|| CString::new("log-message").unwrap());
+    static CMDREPLY: Lazy<CString> =
+        Lazy::new(|| CString::new("command-reply").unwrap());
+    static SETREPLY: Lazy<CString> =
+        Lazy::new(|| CString::new("set-property-reply").unwrap());
+    static GETREPLY: Lazy<CString> =
+        Lazy::new(|| CString::new("get-property-reply").unwrap());
     let s = match event_type {
         ENGINE_EVENT_NONE => &*NONE,
         ENGINE_EVENT_END_OF_FILE => &*EOF,
@@ -3161,6 +3334,9 @@ pub extern "C" fn engine_event_name(event_type: u32) -> *const c_char {
         ENGINE_EVENT_SEEK_START => &*SEEKSTART,
         ENGINE_EVENT_HOOK => &*HOOK,
         ENGINE_EVENT_LOG_MESSAGE => &*LOGMSG,
+        ENGINE_EVENT_COMMAND_REPLY => &*CMDREPLY,
+        ENGINE_EVENT_SET_PROPERTY_REPLY => &*SETREPLY,
+        ENGINE_EVENT_GET_PROPERTY_REPLY => &*GETREPLY,
         _ => return std::ptr::null(),
     };
     s.as_ptr()
@@ -3683,6 +3859,12 @@ fn property_kind_from_code(code: i32) -> Option<PropertyKind> {
 /// * `LOG_MESSAGE`: `"prefix"` / `"level"` / `"text"` (strings) plus
 ///   `"log-level"` (int64 numeric). NULL pointers (synthetic events) read as
 ///   `""` / 0 — lossy, never an error.
+/// * `COMMAND_REPLY` / `SET_PROPERTY_REPLY`: `"reply-userdata"` (int64 echo)
+///   + `"error"` (int64 operation status).
+/// * `GET_PROPERTY_REPLY`: `"reply-userdata"` (int64), `"name"` (canonical
+///   property string), `"value"` (double for DOUBLE/FLAG kinds — FLAG as
+///   `0.0`/`1.0`; string for STRING kinds, NULL pointer reading as `""`),
+///   + `"error"` (int64 read status). Unknown `property_kind` ⇒ `-6`.
 /// * `END_OF_FILE` / `SHUTDOWN` / `QUEUE_OVERFLOW` / `NONE` / `START_FILE` /
 ///   `PLAYBACK_RESTART` / `AUDIO_RECONFIG` / `SEEK_START`: bare (no payload
 ///   — mpv likewise puts no `data` behind these).
@@ -3848,6 +4030,55 @@ fn c_event_to_node(ev: &EngineEvent) -> Result<CoreNode, c_int> {
                 ),
             ]))
         }
+        ENGINE_EVENT_COMMAND_REPLY | ENGINE_EVENT_SET_PROPERTY_REPLY => {
+            let r = unsafe { ev.data.async_reply };
+            let (name, id) = if ev.event_type == ENGINE_EVENT_COMMAND_REPLY {
+                ("command-reply", 16)
+            } else {
+                ("set-property-reply", 17)
+            };
+            Ok(CoreNode::map([
+                ("event".to_owned(), CoreNode::String(name.to_owned())),
+                ("id".to_owned(), CoreNode::Int64(id)),
+                (
+                    "reply-userdata".to_owned(),
+                    CoreNode::Int64(r.reply_userdata as i64),
+                ),
+                ("error".to_owned(), CoreNode::Int64(i64::from(r.error))),
+            ]))
+        }
+        ENGINE_EVENT_GET_PROPERTY_REPLY => {
+            let r = unsafe { ev.data.get_property_reply };
+            let Some(kind) = property_kind_from_code(r.property_kind) else {
+                return Err(-6);
+            };
+            let value = if r.value_string.is_null() {
+                CoreNode::Double(r.value_double)
+            } else {
+                CoreNode::String(
+                    unsafe { CStr::from_ptr(r.value_string) }
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            };
+            Ok(CoreNode::map([
+                (
+                    "event".to_owned(),
+                    CoreNode::String("get-property-reply".to_owned()),
+                ),
+                ("id".to_owned(), CoreNode::Int64(18)),
+                (
+                    "reply-userdata".to_owned(),
+                    CoreNode::Int64(r.reply_userdata as i64),
+                ),
+                (
+                    "name".to_owned(),
+                    CoreNode::String(engine_core::node::property_node_name(kind).to_owned()),
+                ),
+                ("value".to_owned(), value),
+                ("error".to_owned(), CoreNode::Int64(i64::from(r.error))),
+            ]))
+        }
         // Unknown event codes (future S8 ids read by an old caller, garbage):
         // mirror the unknown-property `-6`, not a generic `-100`.
         _ => Err(-6),
@@ -3860,10 +4091,11 @@ fn c_event_to_node(ev: &EngineEvent) -> Result<CoreNode, c_int> {
 /// `*dst` is fully overwritten (never read) with `libc::malloc`'d allocations
 /// in the [`c_event_to_node`] key layout; release with
 /// `engine_free_node_contents`. `src` is not modified (mpv's "not const due
-/// to prejudice" is not repeated — ours is `*const`). Must handle all 15
+/// to prejudice" is not repeated — ours is `*const`). Must handle all 18
 /// current events (VM-doable test matrix: one NODE per event variant, plus
-/// the S6 `file_loaded`/`message`, S8 `video_reconfig`, S9 `hook`, and S12a
-/// `log_message` members for lossless payloads).
+/// the S6 `file_loaded`/`message`, S8 `video_reconfig`, S9 `hook`, S12a
+/// `log_message`, and S10 `async_reply`/`get_property_reply` members for
+/// lossless payloads).
 ///
 /// Returns 0 on success, or a negative error code: `-100` on null `dst`/`src`
 /// or OOM, `-6` on unknown `event_type` / unknown `property_kind`. On error
@@ -3905,6 +4137,87 @@ fn node_scalar_to_arg(node: &CoreNode) -> Result<String, c_int> {
         CoreNode::Int64(v) => Ok(v.to_string()),
         CoreNode::Double(v) => Ok(stringify_double(*v)),
         CoreNode::Null | CoreNode::Array(_) | CoreNode::Map(_) => Err(-100),
+    }
+}
+
+/// Map a [`node_c_to_owned`] failure to a reportable error (shared by
+/// `engine_command_node` and `engine_command_node_async`, S10): structural
+/// errors ⇒ `Other` (`-100`); non-UTF-8 strings ⇒ `InvalidState` (`-5`,
+/// mirroring the `command_argv` non-UTF-8 element code).
+fn node_read_error(code: c_int) -> EngineError {
+    if code == -5 {
+        EngineError::InvalidState("node string is not valid UTF-8".into())
+    } else {
+        EngineError::Other(anyhow::anyhow!("invalid node args"))
+    }
+}
+
+/// Reduce an owned command NODE to argv tokens (no FFI, no execution).
+///
+/// Shared by `engine_command_node` (sync) and `engine_command_node_async`
+/// (S10 issue-time validation): `NODE_ARRAY` ⇒ positional argv (each element
+/// scalar-stringified via [`node_scalar_to_arg`]; empty array ⇒ `Other`);
+/// `NODE_MAP` ⇒ `_name`/`name` string + absent-or-empty `_flags`, nothing
+/// else (the mpv `:948` named-arg caveat — most commands take positional
+/// arrays); anything else ⇒ `Other`. Non-scalar array elements,
+/// missing/non-string `_name`, non-array `_flags` ⇒ `Other` (`-100`);
+/// non-empty `_flags` / extra keys ⇒ `NotFound` (`-6`).
+fn command_node_argv(owned: &CoreNode) -> Result<Vec<String>, EngineError> {
+    match owned {
+        CoreNode::Array(items) => {
+            if items.is_empty() {
+                return Err(EngineError::Other(anyhow::anyhow!("empty node array")));
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match node_scalar_to_arg(item) {
+                    Ok(s) => out.push(s),
+                    Err(_) => {
+                        return Err(EngineError::Other(anyhow::anyhow!(
+                            "command array takes scalar args only"
+                        )));
+                    }
+                }
+            }
+            Ok(out)
+        }
+        CoreNode::Map(_) => {
+            let name_node = owned.find("_name").or_else(|| owned.find("name"));
+            let Some(name_node) = name_node else {
+                return Err(EngineError::Other(anyhow::anyhow!(
+                    "node map needs \"_name\" (or \"name\")"
+                )));
+            };
+            let CoreNode::String(name) = name_node else {
+                return Err(EngineError::Other(anyhow::anyhow!(
+                    "\"_name\" must be a string"
+                )));
+            };
+            if let Some(flags) = owned.find("_flags") {
+                let CoreNode::Array(flags) = flags else {
+                    return Err(EngineError::Other(anyhow::anyhow!(
+                        "\"_flags\" must be an array"
+                    )));
+                };
+                if !flags.is_empty() {
+                    return Err(EngineError::NotFound("command prefixes unsupported".into()));
+                }
+            }
+            if let CoreNode::Map(pairs) = owned {
+                if pairs
+                    .iter()
+                    .any(|(k, _)| k != "_name" && k != "name" && k != "_flags")
+                {
+                    return Err(EngineError::NotFound(
+                        "named command args unsupported (use positional arrays)".into(),
+                    ));
+                }
+            }
+            Ok(vec![name.clone()])
+        }
+        _ => Err(EngineError::Other(anyhow::anyhow!(
+            "command node must be an array or map"
+        ))),
     }
 }
 
@@ -3981,81 +4294,17 @@ pub unsafe extern "C" fn engine_command_node(
     let owned = match node_c_to_owned(args, 0) {
         Ok(n) => n,
         Err(code) => {
-            let e = if code == -5 {
-                EngineError::InvalidState("node string is not valid UTF-8".into())
-            } else {
-                EngineError::Other(anyhow::anyhow!("invalid node args"))
-            };
+            let e = node_read_error(code);
             ctx.set_error(&e);
             return e.c_code();
         }
     };
-    let argv: Vec<String> = match &owned {
-        CoreNode::Array(items) => {
-            if items.is_empty() {
-                let e = EngineError::Other(anyhow::anyhow!("empty node array"));
-                ctx.set_error(&e);
-                return e.c_code();
-            }
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                match node_scalar_to_arg(item) {
-                    Ok(s) => out.push(s),
-                    Err(_) => {
-                        let e = EngineError::Other(anyhow::anyhow!(
-                            "command array takes scalar args only"
-                        ));
-                        ctx.set_error(&e);
-                        return e.c_code();
-                    }
-                }
-            }
-            out
-        }
-        CoreNode::Map(_) => {
-            let name_node = owned.find("_name").or_else(|| owned.find("name"));
-            let Some(name_node) = name_node else {
-                let e = EngineError::Other(anyhow::anyhow!(
-                    "node map needs \"_name\" (or \"name\")"
-                ));
-                ctx.set_error(&e);
-                return e.c_code();
-            };
-            let CoreNode::String(name) = name_node else {
-                let e = EngineError::Other(anyhow::anyhow!("\"_name\" must be a string"));
-                ctx.set_error(&e);
-                return e.c_code();
-            };
-            if let Some(flags) = owned.find("_flags") {
-                let CoreNode::Array(flags) = flags else {
-                    let e = EngineError::Other(anyhow::anyhow!("\"_flags\" must be an array"));
-                    ctx.set_error(&e);
-                    return e.c_code();
-                };
-                if !flags.is_empty() {
-                    let e = EngineError::NotFound("command prefixes unsupported".into());
-                    ctx.set_error(&e);
-                    return e.c_code();
-                }
-            }
-            if let CoreNode::Map(pairs) = &owned {
-                if pairs
-                    .iter()
-                    .any(|(k, _)| k != "_name" && k != "name" && k != "_flags")
-                {
-                    let e = EngineError::NotFound(
-                        "named command args unsupported (use positional arrays)".into(),
-                    );
-                    ctx.set_error(&e);
-                    return e.c_code();
-                }
-            }
-            vec![name.clone()]
-        }
-        _ => {
-            let e = EngineError::Other(anyhow::anyhow!("command node must be an array or map"));
+    let argv: Vec<String> = match command_node_argv(&owned) {
+        Ok(argv) => argv,
+        Err(e) => {
+            let code = e.c_code();
             ctx.set_error(&e);
-            return e.c_code();
+            return code;
         }
     };
     let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
@@ -4094,31 +4343,16 @@ pub unsafe extern "C" fn engine_command_ret(
     let Some(ctx) = (unsafe { ctx.as_mut() }) else {
         return -100;
     };
-    if argv.is_null() || argc <= 0 {
-        let e = EngineError::Other(anyhow::anyhow!("null argv or non-positive argc"));
-        ctx.set_error(&e);
-        return e.c_code();
-    }
-    let mut args = Vec::with_capacity(argc as usize);
-    for i in 0..argc as usize {
-        // SAFETY: `argv` is non-null and `argc > 0`; the caller guarantees
-        // `argc` readable pointers.
-        let ptr = unsafe { *argv.add(i) };
-        if ptr.is_null() {
-            let e = EngineError::Other(anyhow::anyhow!("argv[{i}] is null"));
+    let args = match read_c_argv(argv, argc) {
+        Ok(args) => args,
+        Err(e) => {
+            let code = e.c_code();
             ctx.set_error(&e);
-            return e.c_code();
+            return code;
         }
-        match unsafe { CStr::from_ptr(ptr) }.to_str() {
-            Ok(s) => args.push(s),
-            Err(_) => {
-                let e = EngineError::InvalidState(format!("argv[{i}] is not valid UTF-8"));
-                ctx.set_error(&e);
-                return e.c_code();
-            }
-        }
-    }
-    let rc = ctx.command_argv(&args);
+    };
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let rc = ctx.command_argv(&refs);
     if rc != 0 || result.is_null() {
         return rc;
     }
@@ -4215,6 +4449,424 @@ pub unsafe extern "C" fn engine_hook_continue(ctx: *mut EngineCtx, id: u64) -> c
         return -100;
     };
     ctx.hook_continue(id)
+}
+
+// ── Async family (libmpv parity S10) ─────────────────────────────────────────
+// `engine_command_async` / `engine_command_node_async` /
+// `engine_set_property_async` / `engine_get_property_async` /
+// `engine_abort_async_command` / `engine_wait_async_requests` + the
+// `COMMAND_REPLY` / `SET_PROPERTY_REPLY` / `GET_PROPERTY_REPLY` events.
+//
+// mpv precedent (`../mpv`, verified 2026-10-10): async = validate + reserve
+// + enqueue + reply-as-event (`run_async`, `client.c:1074-1084`; slot
+// reservation fails `MPV_ERROR_EVENT_QUEUE_FULL` when full/choked,
+// `client.c:704-712`); abort is command-only and itself asynchronous
+// (in-flight work runs to completion, `client.h:1019-1045`); no ordering
+// ("asynchronous calls may be reordered arbitrarily", `client.h:127-129`);
+// `wait_async_requests` drains pending replies without emptying the queue
+// (`client.c:392-397`); reply shapes in the data table (`client.h:1595-1617`)
+// with status in `mpv_event::error` (`:1589-1594`); `reply_userdata` echoes
+// the request value, 0 is legal but non-replies carry 0 too (`:117-125`).
+//
+// Gate (`04-decisions.md` 2026-10-10, async): wake-slot dispatch — the work
+// executes **synchronously inside the next `engine_wait_event` pump on the
+// waiting thread**, posting the reply event and firing the S7 wake slot.
+// **No new threads, ever.** Sync externs stay the fast path; async is a
+// wrapper that posts a reply event, never a second implementation of the
+// operation. Replies route through the `EventBus` under the S7 mask (born
+// gated, default ON — a deliberate divergence: mpv's `send_reply` bypasses
+// the mask via `append_event`).
+
+impl EngineCtx {
+    /// Validate-then-reserve-then-enqueue one async request (S10 issue path).
+    ///
+    /// The caller validated its arguments and built the owned [`AsyncOp`];
+    /// this reserves the reply slot ([`EventBus::reserve_reply`]) and
+    /// enqueues — reserve-first, so a choked bus fails the issue instead of
+    /// silently dropping the reply later. Returns 0 with the request
+    /// pending. No reply event follows an issue failure (mpv
+    /// `mpv_command_async` parity: "the only case when you do not receive an
+    /// event is when the function call itself fails").
+    fn issue_async(&mut self, userdata: u64, op: AsyncOp) -> c_int {
+        if !self.event_bus.reserve_reply() {
+            // Queue-full mapping note: mpv reports this as
+            // `MPV_ERROR_EVENT_QUEUE_FULL` (-1), but our -1 is backend
+            // unavailable (frozen since 0.1) — the condition surfaces as
+            // -100 with an explicit `last_error`. Drain events and retry.
+            let e = EngineError::Other(anyhow::anyhow!(
+                "event queue full: async reply cannot be reserved (drain events and retry)"
+            ));
+            self.set_error(&e);
+            return e.c_code();
+        }
+        self.async_table.push(AsyncRequest::new(userdata, op));
+        0
+    }
+
+    /// Execute one pending async op through the sync internals and build its
+    /// reply event (S10 pump workhorse).
+    ///
+    /// The async path posts a reply event around the *same* internals the
+    /// sync externs wrap (`command_argv`, `set_property`, `property_typed`)
+    /// — never a second implementation (plan-11 Step 6½ rule). Execution
+    /// errors (unknown command, bad values, unavailable values) become the
+    /// reply's error field; `last_error` records them like the sync path.
+    fn exec_async(&mut self, req: AsyncRequest) -> engine_core::EngineEvent {
+        let AsyncRequest {
+            userdata, op, ..
+        } = req;
+        match op {
+            AsyncOp::Command { argv } => {
+                let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                let rc = self.command_argv(&refs);
+                engine_core::EngineEvent::CommandReply {
+                    userdata,
+                    error: rc,
+                }
+            }
+            AsyncOp::SetProperty { name, value } => {
+                let rc = self.set_property(&name, value);
+                engine_core::EngineEvent::SetPropertyReply {
+                    userdata,
+                    error: rc,
+                }
+            }
+            AsyncOp::GetProperty { name, kind } => match self.property_typed(&name) {
+                Some(value) => engine_core::EngineEvent::GetPropertyReply {
+                    userdata,
+                    kind,
+                    value,
+                    error: 0,
+                },
+                None => {
+                    // Reachable when the value became unavailable between
+                    // issue and pump (e.g. a session-less `time-pos` after
+                    // `playlist-clear`); unknown names cannot arrive here
+                    // (rejected at issue) but stay checked, never panicking.
+                    // Messages mirror `engine_get_property_string`.
+                    let e = if PropertyKind::from_name(&name).is_none() {
+                        EngineError::NotFound(format!("unknown property '{name}'"))
+                    } else {
+                        EngineError::InvalidState(format!(
+                            "property '{name}' unavailable (no file loaded)"
+                        ))
+                    };
+                    let code = e.c_code();
+                    self.set_error(&e);
+                    engine_core::EngineEvent::GetPropertyReply {
+                        userdata,
+                        kind,
+                        value: unavailable_placeholder(kind),
+                        error: code,
+                    }
+                }
+            },
+        }
+    }
+
+    /// Drain pending async requests, executing each synchronously and posting
+    /// its reply (S10 pump).
+    ///
+    /// Called at the top of `engine_wait_event` (after [`EngineCtx::pump_logs`];
+    /// queued bus events still win per-event — pumped replies append behind
+    /// them) and by `engine_wait_async_requests`. Each entry, oldest first:
+    /// cancelled ⇒ release the reservation, no execution, no reply;
+    /// otherwise execute via [`EngineCtx::exec_async`] and post the reply
+    /// with [`EventBus::push_reply`] (S7-mask-gated; the S7 wake slot fires
+    /// on every delivered reply). Never consumes the event queue itself, so
+    /// `wait_async_requests` does not empty it (mpv `client.c:392-397`
+    /// parity).
+    fn pump_async(&mut self) {
+        while let Some(req) = self.async_table.pop_front() {
+            if req.cancelled {
+                // Aborted before execution: no side effects, no reply — but
+                // the issue-time reservation must be handed back.
+                self.event_bus.cancel_reserve();
+                continue;
+            }
+            let reply = self.exec_async(req);
+            self.event_bus.push_reply(reply);
+        }
+    }
+}
+
+/// Run a command asynchronously (mpv `mpv_command_async`, `client.h:995`
+/// analog).
+///
+/// Validates `argv[0..argc]` (same codes as `engine_command_argv`),
+/// reserves a reply slot, and enqueues. The command executes synchronously
+/// inside the next `engine_wait_event` / `engine_wait_async_requests` pump
+/// on the waiting thread (wake-slot dispatch — documented divergence from
+/// mpv's core-thread-concurrent dispatch; **no new threads**), posting
+/// `ENGINE_EVENT_COMMAND_REPLY` with the status in `async_reply.error`
+/// (commands return status only — no result payload, the S6 empty-map
+/// precedent). `reply_userdata` echoes in the reply (0 is legal but
+/// non-replies carry 0 too — check the event id first, mpv
+/// `client.h:117-125`).
+///
+/// No completion order is promised across concurrent async calls (mpv
+/// `client.h:127-129` — match replies by `reply_userdata`, never by arrival
+/// order). Commands that load (`loadfile`, `playlist-next/prev`) run the
+/// hook protocol inline, exactly like their sync form (a blocked hook stalls
+/// the pumping thread until continued).
+///
+/// Returns 0 with the reply pending, or a negative error code with no reply
+/// following: `-100` on null ctx / null argv / `argc <= 0` / null element /
+/// choked bus (reply slot unreservable — drain events and retry); `-5` on
+/// non-UTF-8 element. Dispatch errors (unknown command, bad values) surface
+/// in the reply's error field, not here.
+///
+/// Do not call from inside the S7 wakeup C callback (no ABI calls there).
+///
+/// mpv reference: `mpv_command_async`, `client.h:975-995` (+ `run_async`
+/// `player/client.c:1074-1084`).
+#[no_mangle]
+pub unsafe extern "C" fn engine_command_async(
+    ctx: *mut EngineCtx,
+    reply_userdata: u64,
+    argv: *const *const c_char,
+    argc: c_int,
+) -> c_int {
+    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+        return -100;
+    };
+    let args = match read_c_argv(argv, argc) {
+        Ok(args) => args,
+        Err(e) => {
+            let code = e.c_code();
+            ctx.set_error(&e);
+            return code;
+        }
+    };
+    ctx.issue_async(reply_userdata, AsyncOp::Command { argv: args })
+}
+
+/// Run a NODE command asynchronously (mpv `mpv_command_node_async`,
+/// `client.h:1012` analog).
+///
+/// Same as [`engine_command_async`], but the command arrives as a NODE:
+/// `NODE_ARRAY` ⇒ positional argv, `NODE_MAP` ⇒ `_name`/`name` with
+/// absent-or-empty `_flags` (the mpv `:948` named-arg caveat — anything else
+/// ⇒ `-6`). The tree is validated + reduced to argv at issue (copy-then-use,
+/// depth-64 gate); the pump runs the one command implementation. Replies
+/// `ENGINE_EVENT_COMMAND_REPLY` (mpv parity — node-async replies are command
+/// replies, never a second reply shape).
+///
+/// Returns 0 with the reply pending, or a negative error code with no reply
+/// following: `-100` on null ctx/args, reserved formats 2/6/9, over-deep
+/// nesting, null members, `num < 0`, missing/non-string `_name`, non-array
+/// `_flags`, non-scalar array elements, or a choked bus; `-5` on non-UTF-8
+/// strings; `-6` on named args / non-empty `_flags`.
+///
+/// Do not call from inside the S7 wakeup C callback (no ABI calls there).
+///
+/// mpv reference: `mpv_command_node_async`, `client.h:998-1012`.
+#[no_mangle]
+pub unsafe extern "C" fn engine_command_node_async(
+    ctx: *mut EngineCtx,
+    reply_userdata: u64,
+    args: *const EngineNodeC,
+) -> c_int {
+    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+        return -100;
+    };
+    if args.is_null() {
+        let e = EngineError::Other(anyhow::anyhow!("null node args"));
+        ctx.set_error(&e);
+        return e.c_code();
+    }
+    let owned = match node_c_to_owned(args, 0) {
+        Ok(n) => n,
+        Err(code) => {
+            let e = node_read_error(code);
+            ctx.set_error(&e);
+            return e.c_code();
+        }
+    };
+    let argv = match command_node_argv(&owned) {
+        Ok(argv) => argv,
+        Err(e) => {
+            let code = e.c_code();
+            ctx.set_error(&e);
+            return code;
+        }
+    };
+    ctx.issue_async(reply_userdata, AsyncOp::Command { argv })
+}
+
+/// Set a property asynchronously (mpv `mpv_set_property_async`,
+/// `client.h:1357` analog).
+///
+/// Validates the name is known (unknown ⇒ `-6`, no reply), reserves a reply
+/// slot, and enqueues. The write executes through the `set_property`
+/// internals in the next pump, posting `ENGINE_EVENT_SET_PROPERTY_REPLY`
+/// with the status (no property payload, like mpv). Writable names are the
+/// sync set (`volume`, `speed`/`playback-speed`, `mute`, the `pause` alias);
+/// read-only names pass validation and fail at execution with `-6` in the
+/// reply (mpv validates the value format at issue and the property at
+/// execution — ours has no value format to check, so only known-ness gates
+/// the issue).
+///
+/// Divergence from mpv's signature (documented): no `format`/`data` pair —
+/// the value is the `double` the sync `engine_set_property` takes (string
+/// writes stay sync via `engine_set_property_string`); format negotiation
+/// is `engine_get_property_format`'s job.
+///
+/// Returns 0 with the reply pending, or a negative error code with no reply
+/// following: `-100` on null ctx / null name / choked bus; `-5` on
+/// non-UTF-8 name; `-6` on unknown name.
+///
+/// Do not call from inside the S7 wakeup C callback (no ABI calls there).
+///
+/// mpv reference: `mpv_set_property_async`, `client.h:1357-1380` (+ impl
+/// `player/client.c:1382-1405`).
+#[no_mangle]
+pub unsafe extern "C" fn engine_set_property_async(
+    ctx: *mut EngineCtx,
+    reply_userdata: u64,
+    property_name: *const c_char,
+    value: c_double,
+) -> c_int {
+    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+        return -100;
+    };
+    if property_name.is_null() {
+        let e = EngineError::Other(anyhow::anyhow!("null property name"));
+        ctx.set_error(&e);
+        return e.c_code();
+    }
+    let name = match unsafe { CStr::from_ptr(property_name) }.to_str() {
+        Ok(n) => n.to_owned(),
+        Err(_) => {
+            let e = EngineError::InvalidState("property name not UTF-8".into());
+            ctx.set_error(&e);
+            return e.c_code();
+        }
+    };
+    if PropertyKind::from_name(&name).is_none() {
+        let e = EngineError::NotFound(format!("property '{name}' is read-only or unknown"));
+        ctx.set_error(&e);
+        return e.c_code();
+    }
+    ctx.issue_async(
+        reply_userdata,
+        AsyncOp::SetProperty { name, value },
+    )
+}
+
+/// Read a property asynchronously (mpv `mpv_get_property_async`,
+/// `client.h:1507` analog).
+///
+/// Validates the name is known (unknown ⇒ `-6`, no reply), reserves a reply
+/// slot, and enqueues. The read executes through the typed property readers
+/// in the next pump, posting `ENGINE_EVENT_GET_PROPERTY_REPLY` with the
+/// value in its natural format (`value_double` for DOUBLE/FLAG kinds —
+/// FLAG as `0.0`/`1.0`; `value_string` for STRING kinds, `value_double`
+/// `-1.0` beside it) plus the read status in `error`. A value that became
+/// unavailable between issue and pump (e.g. session-less `time-pos` after
+/// `playlist-clear`) replies the format placeholder with the negative
+/// status.
+///
+/// Divergence from mpv's signature (documented): no `format` parameter —
+/// the sync getters carry no format either (negotiation is
+/// `engine_get_property_format`'s job); the reply always carries the
+/// natural format.
+///
+/// Returns 0 with the reply pending, or a negative error code with no reply
+/// following: `-100` on null ctx / null name / choked bus; `-5` on
+/// non-UTF-8 name; `-6` on unknown name.
+///
+/// Do not call from inside the S7 wakeup C callback (no ABI calls there).
+///
+/// mpv reference: `mpv_get_property_async`, `client.h:1507-1520` (+ impl
+/// `player/client.c:1522-1545`, read path `getproperty_fn`).
+#[no_mangle]
+pub unsafe extern "C" fn engine_get_property_async(
+    ctx: *mut EngineCtx,
+    reply_userdata: u64,
+    property_name: *const c_char,
+) -> c_int {
+    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+        return -100;
+    };
+    if property_name.is_null() {
+        let e = EngineError::Other(anyhow::anyhow!("null property name"));
+        ctx.set_error(&e);
+        return e.c_code();
+    }
+    let name = match unsafe { CStr::from_ptr(property_name) }.to_str() {
+        Ok(n) => n.to_owned(),
+        Err(_) => {
+            let e = EngineError::InvalidState("property name not UTF-8".into());
+            ctx.set_error(&e);
+            return e.c_code();
+        }
+    };
+    let Some(kind) = PropertyKind::from_name(&name) else {
+        let e = EngineError::NotFound(format!("unknown property '{name}'"));
+        ctx.set_error(&e);
+        return e.c_code();
+    };
+    ctx.issue_async(reply_userdata, AsyncOp::GetProperty { name, kind })
+}
+
+/// Abort pending async commands with a matching id (mpv
+/// `mpv_abort_async_command`, `client.h:1045` analog).
+///
+/// Marks every pending **command** (`command_async` / `command_node_async`)
+/// entry with `reply_userdata` cancelled; the pump drops them without
+/// execution or reply. Property asyncs register no abort entries (mpv
+/// `client.c:1253-1255` parity), so aborting them — like aborting an unknown
+/// id — is a silent no-op returning 0. There is no cancel/stop beyond this
+/// (mpv `:1826-1830` hooks-analogous rule: abort is the only signal).
+///
+/// In-flight semantics: ops execute synchronously inside the pump with no
+/// preemption point, so an abort landing between issue-return and reply
+/// suppresses before execution; an op already picked up by the pump always
+/// runs to completion (mpv `client.h:1019-1045` parity — "in-flight work runs
+/// to completion", here collapsed to the pump's atomic drain). The effective
+/// window is _after_ the issue call returns and _before_ the reply is posted
+/// (the mpv `client.h:1038-1042` race note, quoted: "You have to be careful
+/// of race conditions" in exactly that window).
+///
+/// Returns 0 always (silent no-ops included), or `-100` on null ctx.
+///
+/// mpv reference: `mpv_abort_async_command`, `client.h:1019-1045` (+ filter
+/// `player/client.c:1253-1255`, trigger `client.c:403-424`).
+#[no_mangle]
+pub unsafe extern "C" fn engine_abort_async_command(
+    ctx: *mut EngineCtx,
+    reply_userdata: u64,
+) -> c_int {
+    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+        return -100;
+    };
+    ctx.async_table.abort_commands(reply_userdata);
+    0
+}
+
+/// Block until all async requests are done — synchronously (mpv
+/// `mpv_wait_async_requests`, `client.h:1784` analog).
+///
+/// The headless test seam: drains the log tap, then executes every pending
+/// request via [`EngineCtx::pump_async`] (posting replies) — without
+/// consuming the event queue (mpv `client.c:392-397` parity: "the event queue
+/// is not emptied"). Returns 0, or `-100` on null ctx.
+///
+/// Divergence from mpv's signature (documented): mpv returns void; ours
+/// returns the uniform return code so a null ctx is distinguishable from
+/// success.
+///
+/// mpv reference: `mpv_wait_async_requests`, `client.h:1776-1784` (+ impl
+/// `player/client.c:392-397`).
+#[no_mangle]
+pub unsafe extern "C" fn engine_wait_async_requests(ctx: *mut EngineCtx) -> c_int {
+    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+        return -100;
+    };
+    ctx.pump_logs();
+    ctx.pump_async();
+    0
 }
 
 // ── Custom stream protocols (libmpv parity S12b) ────────────────────────────
@@ -5234,6 +5886,9 @@ mod tests {
             ENGINE_EVENT_SEEK_START,
             ENGINE_EVENT_HOOK,
             ENGINE_EVENT_LOG_MESSAGE,
+            ENGINE_EVENT_COMMAND_REPLY,
+            ENGINE_EVENT_SET_PROPERTY_REPLY,
+            ENGINE_EVENT_GET_PROPERTY_REPLY,
         ];
         for code in codes {
             let ptr = engine_event_name(code);
@@ -5247,7 +5902,7 @@ mod tests {
             // Pointers are static: repeated calls return the same address.
             assert_eq!(engine_event_name(code), ptr);
         }
-        assert!(engine_event_name(16).is_null());
+        assert!(engine_event_name(19).is_null());
         assert!(engine_event_name(999).is_null());
         assert!(engine_event_name(u32::MAX).is_null());
     }
@@ -7197,5 +7852,484 @@ mod tests {
             Some(engine_core::EngineEvent::PlaybackRestart)
         ));
         shutdown(ctx, tx);
+    }
+
+    // ── libmpv parity S10: async family ────────────────────────────────────
+
+    /// Issue `engine_command_async` with borrowed `&str` argv (CStrings stay
+    /// alive for the call).
+    fn issue_cmd(ptr: *mut EngineCtx, ud: u64, argv: &[&str]) -> c_int {
+        let owned: Vec<CString> = argv.iter().map(|s| CString::new(*s).unwrap()).collect();
+        let raw: Vec<*const c_char> = owned.iter().map(|s| s.as_ptr()).collect();
+        unsafe { engine_command_async(ptr, ud, raw.as_ptr(), raw.len() as c_int) }
+    }
+
+    fn issue_set(ptr: *mut EngineCtx, ud: u64, name: &str, value: f64) -> c_int {
+        let cname = CString::new(name).unwrap();
+        unsafe { engine_set_property_async(ptr, ud, cname.as_ptr(), value) }
+    }
+
+    fn issue_get(ptr: *mut EngineCtx, ud: u64, name: &str) -> c_int {
+        let cname = CString::new(name).unwrap();
+        unsafe { engine_get_property_async(ptr, ud, cname.as_ptr()) }
+    }
+
+    #[test]
+    fn async_issue_validates_without_reply() {
+        let set = CString::new("set").unwrap();
+        let vol = CString::new("volume").unwrap();
+        let argv_ok = [set.as_ptr(), vol.as_ptr()];
+        let node_none = EngineNodeC {
+            format: ENGINE_NODE_NONE,
+            _pad: 0,
+            data: EngineNodeData { int64: 0 },
+        };
+        unsafe {
+            // Null ctx ⇒ -100 on every async entry point (no error to report
+            // through, same as the sync surface).
+            assert_eq!(
+                engine_command_async(std::ptr::null_mut(), 1, argv_ok.as_ptr(), 2),
+                -100
+            );
+            assert_eq!(
+                engine_command_node_async(std::ptr::null_mut(), 1, &node_none),
+                -100
+            );
+            assert_eq!(
+                engine_set_property_async(std::ptr::null_mut(), 1, vol.as_ptr(), 1.0),
+                -100
+            );
+            assert_eq!(
+                engine_get_property_async(std::ptr::null_mut(), 1, vol.as_ptr()),
+                -100
+            );
+            assert_eq!(engine_abort_async_command(std::ptr::null_mut(), 1), -100);
+            assert_eq!(engine_wait_async_requests(std::ptr::null_mut()), -100);
+        }
+        let mut ctx = bare_ctx();
+        let ptr: *mut EngineCtx = &mut ctx;
+        unsafe {
+            // argv surface (same codes as engine_command_argv, Q1 pinned).
+            assert_eq!(engine_command_async(ptr, 1, std::ptr::null(), 2), -100);
+            assert_eq!(engine_command_async(ptr, 1, argv_ok.as_ptr(), 0), -100);
+            let null_elem = [set.as_ptr(), std::ptr::null()];
+            assert_eq!(engine_command_async(ptr, 1, null_elem.as_ptr(), 2), -100);
+            let bad_byte = [0xFFu8, 0];
+            let bad_argv = [bad_byte.as_ptr() as *const c_char];
+            assert_eq!(engine_command_async(ptr, 1, bad_argv.as_ptr(), 1), -5);
+            // Node surface (same codes as engine_command_node).
+            assert_eq!(engine_command_node_async(ptr, 1, std::ptr::null()), -100);
+            let empty = build_c_tree(&CoreNode::Array(vec![]));
+            assert_eq!(engine_command_node_async(ptr, 1, empty), -100);
+            destroy_c_tree(empty);
+            let named = build_c_tree(&CoreNode::Map(vec![
+                ("_name".to_owned(), CoreNode::String("set".into())),
+                ("volume".to_owned(), CoreNode::String("50".into())),
+            ]));
+            assert_eq!(engine_command_node_async(ptr, 1, named), -6);
+            destroy_c_tree(named);
+            // Property surface: null/non-UTF-8/unknown names, no reply.
+            assert_eq!(engine_set_property_async(ptr, 1, std::ptr::null(), 1.0), -100);
+            assert_eq!(
+                engine_set_property_async(ptr, 1, [0xFFu8, 0].as_ptr() as *const _, 1.0),
+                -5
+            );
+            let bogus = CString::new("frobnicate").unwrap();
+            assert_eq!(
+                engine_set_property_async(ptr, 1, bogus.as_ptr(), 1.0),
+                -6
+            );
+            assert_eq!(engine_get_property_async(ptr, 1, std::ptr::null()), -100);
+            assert_eq!(engine_get_property_async(ptr, 1, bogus.as_ptr()), -6);
+        }
+        // Every failure above enqueued nothing (no reply can follow).
+        assert!(ctx.async_table.is_empty());
+        assert!(ctx.event_bus.try_recv().is_none());
+    }
+
+    #[test]
+    fn async_command_pump_posts_reply_with_status() {
+        let mut ctx = bare_ctx();
+        let ptr: *mut EngineCtx = &mut ctx;
+        assert_eq!(issue_cmd(ptr, 4242, &["set", "volume", "75"]), 0);
+        assert_eq!(ctx.async_table.len(), 1);
+        ctx.pump_async();
+        assert!(ctx.async_table.is_empty());
+        assert_eq!(ctx.property("volume"), Some(75.0));
+        match prop_event(&ctx) {
+            Some(engine_core::EngineEvent::CommandReply { userdata, error }) => {
+                assert_eq!(userdata, 4242);
+                assert_eq!(error, 0);
+            }
+            other => panic!("expected CommandReply, got {other:?}"),
+        }
+        // Dispatch errors surface in the reply, not at issue.
+        assert_eq!(issue_cmd(ptr, 9, &["frobnicate"]), 0);
+        ctx.pump_async();
+        match prop_event(&ctx) {
+            Some(engine_core::EngineEvent::CommandReply { userdata, error }) => {
+                assert_eq!(userdata, 9);
+                assert_eq!(error, -6);
+            }
+            other => panic!("expected CommandReply, got {other:?}"),
+        }
+        // Node-form commands reply COMMAND_REPLY through the same table.
+        let args = build_c_tree(&CoreNode::Array(vec![
+            CoreNode::String("set".into()),
+            CoreNode::String("volume".into()),
+            CoreNode::String("50".into()),
+        ]));
+        assert_eq!(unsafe { engine_command_node_async(ptr, 10, args) }, 0);
+        destroy_c_tree(args);
+        ctx.pump_async();
+        assert_eq!(ctx.property("volume"), Some(50.0));
+        match prop_event(&ctx) {
+            Some(engine_core::EngineEvent::CommandReply { userdata, error }) => {
+                assert_eq!(userdata, 10);
+                assert_eq!(error, 0);
+            }
+            other => panic!("expected CommandReply, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn async_set_get_round_trip() {
+        let mut ctx = bare_ctx();
+        let ptr: *mut EngineCtx = &mut ctx;
+        assert_eq!(issue_set(ptr, 7, "volume", 80.0), 0);
+        assert_eq!(issue_get(ptr, 8, "volume"), 0);
+        assert_eq!(issue_get(ptr, 9, "mute"), 0);
+        // Session-less position + file-less filename fail at *execution*.
+        assert_eq!(issue_get(ptr, 10, "time-pos"), 0);
+        assert_eq!(issue_get(ptr, 11, "filename"), 0);
+        ctx.pump_async();
+        match prop_event(&ctx) {
+            Some(engine_core::EngineEvent::SetPropertyReply { userdata, error }) => {
+                assert_eq!((userdata, error), (7, 0));
+            }
+            other => panic!("expected SetPropertyReply, got {other:?}"),
+        }
+        assert_eq!(ctx.property("volume"), Some(80.0));
+        match prop_event(&ctx) {
+            Some(engine_core::EngineEvent::GetPropertyReply {
+                userdata,
+                kind,
+                value,
+                error,
+            }) => {
+                assert_eq!(userdata, 8);
+                assert_eq!(kind, PropertyKind::Volume);
+                assert_eq!(value, PropertyValue::Double(80.0));
+                assert_eq!(error, 0);
+            }
+            other => panic!("expected GetPropertyReply, got {other:?}"),
+        }
+        match prop_event(&ctx) {
+            Some(engine_core::EngineEvent::GetPropertyReply { value, error, .. }) => {
+                assert_eq!(value, PropertyValue::Flag(false));
+                assert_eq!(error, 0);
+            }
+            other => panic!("expected GetPropertyReply, got {other:?}"),
+        }
+        // Unavailable reads reply the placeholder + status (sync sentinels).
+        match prop_event(&ctx) {
+            Some(engine_core::EngineEvent::GetPropertyReply {
+                userdata,
+                kind,
+                value,
+                error,
+            }) => {
+                assert_eq!(userdata, 10);
+                assert_eq!(kind, PropertyKind::Position);
+                assert_eq!(value, PropertyValue::Double(-1.0));
+                assert_eq!(error, -5);
+            }
+            other => panic!("expected GetPropertyReply, got {other:?}"),
+        }
+        match prop_event(&ctx) {
+            Some(engine_core::EngineEvent::GetPropertyReply { value, error, .. }) => {
+                assert_eq!(value, PropertyValue::String(String::new()));
+                assert_eq!(error, -5);
+            }
+            other => panic!("expected GetPropertyReply, got {other:?}"),
+        }
+        assert!(prop_event(&ctx).is_none());
+        // last_error names the unavailable property.
+        let err = unsafe { CStr::from_ptr(engine_last_error(ptr)) }
+            .to_string_lossy()
+            .into_owned();
+        assert!(err.contains("filename"), "last_error names the property: {err}");
+    }
+
+    #[test]
+    fn async_abort_suppresses_commands_only() {
+        let mut ctx = bare_ctx();
+        let ptr: *mut EngineCtx = &mut ctx;
+        // Same userdata across all three families (mpv aborts all matching).
+        // The command toggles mute so a skip-vs-run is observable even
+        // though the set runs right after it.
+        assert_eq!(issue_cmd(ptr, 9, &["cycle", "mute"]), 0);
+        assert_eq!(issue_set(ptr, 9, "volume", 44.0), 0);
+        assert_eq!(issue_get(ptr, 9, "volume"), 0);
+        unsafe {
+            assert_eq!(engine_abort_async_command(ptr, 9), 0);
+            // Double abort + unknown id are silent no-ops (mpv parity).
+            assert_eq!(engine_abort_async_command(ptr, 9), 0);
+            assert_eq!(engine_abort_async_command(ptr, 999_999), 0);
+        }
+        ctx.pump_async();
+        assert!(ctx.async_table.is_empty());
+        // The command never executed (mute untouched, no reply) …
+        assert_eq!(ctx.property("mute"), Some(0.0));
+        // … while the property asyncs (no abort entries, mpv parity) still
+        // reply in full.
+        match prop_event(&ctx) {
+            Some(engine_core::EngineEvent::SetPropertyReply { userdata, error }) => {
+                assert_eq!((userdata, error), (9, 0));
+            }
+            other => panic!("expected SetPropertyReply, got {other:?}"),
+        }
+        assert_eq!(ctx.property("volume"), Some(44.0));
+        match prop_event(&ctx) {
+            Some(engine_core::EngineEvent::GetPropertyReply { userdata, value, .. }) => {
+                assert_eq!(userdata, 9);
+                assert_eq!(value, PropertyValue::Double(44.0));
+            }
+            other => panic!("expected GetPropertyReply, got {other:?}"),
+        }
+        assert!(prop_event(&ctx).is_none());
+    }
+
+    #[test]
+    fn async_wait_requests_pumps_without_emptying_queue() {
+        let mut ctx = bare_ctx();
+        let ptr: *mut EngineCtx = &mut ctx;
+        // A queued bus event predates the async issue.
+        ctx.event_bus.push(engine_core::EngineEvent::Warning("pre-existing".into()));
+        assert_eq!(issue_set(ptr, 5, "mute", 1.0), 0);
+        assert_eq!(unsafe { engine_wait_async_requests(ptr) }, 0);
+        assert_eq!(ctx.property("mute"), Some(1.0));
+        // The queue was NOT emptied: the older warning still leads, and the
+        // pumped reply trails it.
+        match prop_event(&ctx) {
+            Some(engine_core::EngineEvent::Warning(msg)) => {
+                assert_eq!(msg, "pre-existing");
+            }
+            other => panic!("expected Warning first, got {other:?}"),
+        }
+        match prop_event(&ctx) {
+            Some(engine_core::EngineEvent::SetPropertyReply { userdata, error }) => {
+                assert_eq!((userdata, error), (5, 0));
+            }
+            other => panic!("expected SetPropertyReply second, got {other:?}"),
+        }
+        assert!(prop_event(&ctx).is_none());
+    }
+
+    #[test]
+    fn async_reply_mask_gated() {
+        let mut ctx = bare_ctx();
+        let ptr: *mut EngineCtx = &mut ctx;
+        assert_eq!(
+            unsafe { engine_request_event(ptr, ENGINE_EVENT_COMMAND_REPLY, 0) },
+            0
+        );
+        assert_eq!(issue_cmd(ptr, 3, &["stop"]), 0);
+        ctx.pump_async();
+        // Masked-off reply vanishes silently (mpv push-time filter parity)…
+        assert!(prop_event(&ctx).is_none());
+        assert!(ctx.async_table.is_empty());
+        // …and the reservation was still consumed (no leak: the next issue
+        // succeeds without any release call in between).
+        assert_eq!(
+            unsafe { engine_request_event(ptr, ENGINE_EVENT_COMMAND_REPLY, 1) },
+            0
+        );
+        assert_eq!(issue_cmd(ptr, 4, &["stop"]), 0);
+        ctx.pump_async();
+        assert!(matches!(
+            prop_event(&ctx),
+            Some(engine_core::EngineEvent::CommandReply { userdata: 4, .. })
+        ));
+    }
+
+    #[test]
+    fn async_choked_bus_fails_issue() {
+        let mut ctx = bare_ctx();
+        let ptr: *mut EngineCtx = &mut ctx;
+        // Fill the 64-deep bus, then drop one more to flag overflow (choked).
+        for _ in 0..64 {
+            ctx.event_bus.push(engine_core::EngineEvent::Shutdown);
+        }
+        ctx.event_bus.push(engine_core::EngineEvent::Shutdown);
+        assert_eq!(issue_set(ptr, 1, "volume", 10.0), -100);
+        assert!(ctx.async_table.is_empty());
+        let err = unsafe { CStr::from_ptr(engine_last_error(ptr)) }
+            .to_string_lossy()
+            .into_owned();
+        assert!(err.contains("full"), "last_error says queue-full: {err}");
+        // Drain the queue: still choked until the overflow marker is read
+        // (mpv `!choked` parity).
+        for _ in 0..64 {
+            assert!(prop_event(&ctx).is_some());
+        }
+        assert_eq!(issue_set(ptr, 1, "volume", 10.0), -100);
+        assert!(matches!(
+            prop_event(&ctx),
+            Some(engine_core::EngineEvent::EventQueueOverflow)
+        ));
+        // Unchoked: the issue succeeds and the reply follows the pump.
+        assert_eq!(issue_set(ptr, 1, "volume", 10.0), 0);
+        ctx.pump_async();
+        assert!(matches!(
+            prop_event(&ctx),
+            Some(engine_core::EngineEvent::SetPropertyReply { userdata: 1, error: 0 })
+        ));
+    }
+
+    #[test]
+    fn async_userdata_zero_replies() {
+        // 0 is a legal userdata (mpv `client.h:117-125`); the reply echoes
+        // it — consumers tell it apart from non-replies by the event id.
+        let mut ctx = bare_ctx();
+        let ptr: *mut EngineCtx = &mut ctx;
+        assert_eq!(issue_get(ptr, 0, "volume"), 0);
+        ctx.pump_async();
+        match prop_event(&ctx) {
+            Some(engine_core::EngineEvent::GetPropertyReply { userdata, .. }) => {
+                assert_eq!(userdata, 0);
+            }
+            other => panic!("expected GetPropertyReply, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn async_event_name_and_node_cover_replies() {
+        // Introspection names (mpv `mpv_event_name` parity, unknown ⇒ NULL).
+        unsafe {
+            for (code, want) in [
+                (ENGINE_EVENT_COMMAND_REPLY, "command-reply"),
+                (ENGINE_EVENT_SET_PROPERTY_REPLY, "set-property-reply"),
+                (ENGINE_EVENT_GET_PROPERTY_REPLY, "get-property-reply"),
+            ] {
+                let ptr = engine_event_name(code);
+                assert!(!ptr.is_null(), "name for {code}");
+                assert_eq!(CStr::from_ptr(ptr).to_str().unwrap(), want);
+            }
+        }
+        // C-struct → NODE serialisation for synthetic reply events.
+        let ev = synth_event(
+            ENGINE_EVENT_COMMAND_REPLY,
+            EngineEventData {
+                async_reply: AsyncReplyData {
+                    reply_userdata: 77,
+                    error: -6,
+                    _pad: 0,
+                },
+            },
+        );
+        let dst = malloc_node();
+        assert_eq!(unsafe { engine_event_to_node(dst, &ev) }, 0);
+        let owned = read_c_tree(dst).unwrap();
+        assert_eq!(
+            owned.find("event"),
+            Some(&CoreNode::String("command-reply".to_owned()))
+        );
+        assert_eq!(owned.find("id"), Some(&CoreNode::Int64(16)));
+        assert_eq!(owned.find("reply-userdata"), Some(&CoreNode::Int64(77)));
+        assert_eq!(owned.find("error"), Some(&CoreNode::Int64(-6)));
+        destroy_c_tree(dst);
+
+        let ev = synth_event(
+            ENGINE_EVENT_SET_PROPERTY_REPLY,
+            EngineEventData {
+                async_reply: AsyncReplyData {
+                    reply_userdata: 78,
+                    error: 0,
+                    _pad: 0,
+                },
+            },
+        );
+        let dst = malloc_node();
+        assert_eq!(unsafe { engine_event_to_node(dst, &ev) }, 0);
+        let owned = read_c_tree(dst).unwrap();
+        assert_eq!(
+            owned.find("event"),
+            Some(&CoreNode::String("set-property-reply".to_owned()))
+        );
+        assert_eq!(owned.find("id"), Some(&CoreNode::Int64(17)));
+        assert_eq!(owned.find("reply-userdata"), Some(&CoreNode::Int64(78)));
+        assert_eq!(owned.find("error"), Some(&CoreNode::Int64(0)));
+        destroy_c_tree(dst);
+
+        // DOUBLE/FLAG replies read the double; STRING replies read the
+        // pointer (NULL ⇒ synthetic `""`, never an error).
+        let ev = synth_event(
+            ENGINE_EVENT_GET_PROPERTY_REPLY,
+            EngineEventData {
+                get_property_reply: GetPropertyReplyData {
+                    reply_userdata: 79,
+                    property_kind: ENGINE_PROPERTY_MUTE,
+                    error: 0,
+                    value_double: 1.0,
+                    value_string: std::ptr::null(),
+                },
+            },
+        );
+        let dst = malloc_node();
+        assert_eq!(unsafe { engine_event_to_node(dst, &ev) }, 0);
+        let owned = read_c_tree(dst).unwrap();
+        assert_eq!(
+            owned.find("event"),
+            Some(&CoreNode::String("get-property-reply".to_owned()))
+        );
+        assert_eq!(owned.find("id"), Some(&CoreNode::Int64(18)));
+        assert_eq!(owned.find("reply-userdata"), Some(&CoreNode::Int64(79)));
+        assert_eq!(
+            owned.find("name"),
+            Some(&CoreNode::String("mute".to_owned()))
+        );
+        assert_eq!(owned.find("value"), Some(&CoreNode::Double(1.0)));
+        assert_eq!(owned.find("error"), Some(&CoreNode::Int64(0)));
+        destroy_c_tree(dst);
+
+        let text = CString::new("smoke.mp4").unwrap();
+        let ev = synth_event(
+            ENGINE_EVENT_GET_PROPERTY_REPLY,
+            EngineEventData {
+                get_property_reply: GetPropertyReplyData {
+                    reply_userdata: 80,
+                    property_kind: ENGINE_PROPERTY_FILENAME,
+                    error: 0,
+                    value_double: -1.0,
+                    value_string: text.as_ptr(),
+                },
+            },
+        );
+        let dst = malloc_node();
+        assert_eq!(unsafe { engine_event_to_node(dst, &ev) }, 0);
+        let owned = read_c_tree(dst).unwrap();
+        assert_eq!(
+            owned.find("value"),
+            Some(&CoreNode::String("smoke.mp4".to_owned()))
+        );
+        destroy_c_tree(dst);
+
+        // Unknown property kinds mirror the unknown-property `-6`.
+        let ev = synth_event(
+            ENGINE_EVENT_GET_PROPERTY_REPLY,
+            EngineEventData {
+                get_property_reply: GetPropertyReplyData {
+                    reply_userdata: 81,
+                    property_kind: 999,
+                    error: 0,
+                    value_double: 0.0,
+                    value_string: std::ptr::null(),
+                },
+            },
+        );
+        let dst = malloc_node();
+        assert_eq!(unsafe { engine_event_to_node(dst, &ev) }, -6);
+        destroy_c_tree(dst);
     }
 }

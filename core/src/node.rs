@@ -543,7 +543,8 @@ pub fn property_node_name(kind: PropertyKind) -> &'static str {
 /// `file-loaded = 3`, `seek-done = 4`, `warning = 5`, `error = 6`,
 /// `queue-overflow = 7`, `property-changed = 8`, `start-file = 9`,
 /// `playback-restart = 10`, `video-reconfig = 11`, `audio-reconfig = 12`,
-/// `seek-start = 13`, `hook = 14`, `log-message = 15`. (`ENGINE_EVENT_NONE = 0` has
+/// `seek-start = 13`, `hook = 14`, `log-message = 15`, `command-reply = 16`,
+/// `set-property-reply = 17`, `get-property-reply = 18`. (`ENGINE_EVENT_NONE = 0` has
 /// no core variant — there is no event to serialise.)
 pub fn event_node_id(event: &EngineEvent) -> i64 {
     match event {
@@ -562,6 +563,9 @@ pub fn event_node_id(event: &EngineEvent) -> i64 {
         EngineEvent::SeekStart => 13,
         EngineEvent::Hook { .. } => 14,
         EngineEvent::LogMessage(_) => 15,
+        EngineEvent::CommandReply { .. } => 16,
+        EngineEvent::SetPropertyReply { .. } => 17,
+        EngineEvent::GetPropertyReply { .. } => 18,
     }
     // NOTE: intentionally exhaustive with no wildcard. `EngineEvent` is
     // `#[non_exhaustive]` for downstream crates, but this same-crate match
@@ -575,7 +579,8 @@ pub fn event_node_id(event: &EngineEvent) -> i64 {
 /// `"end-of-file"`, `"shutdown"`, `"file-loaded"`, `"seek-done"`,
 /// `"warning"`, `"error"`, `"queue-overflow"`, `"property-changed"`,
 /// `"start-file"`, `"playback-restart"`, `"video-reconfig"`,
-/// `"audio-reconfig"`, `"seek-start"`, `"hook"`, `"log-message"`.
+/// `"audio-reconfig"`, `"seek-start"`, `"hook"`, `"log-message"`,
+/// `"command-reply"`, `"set-property-reply"`, `"get-property-reply"`.
 /// (mpv spells its siblings `END_FILE`/`FILE_LOADED`/`PROPERTY_CHANGE`; ours
 /// follow the `ENGINE_EVENT_*` names, lowercased with underscores as dashes.)
 pub fn event_node_name(event: &EngineEvent) -> &'static str {
@@ -595,6 +600,9 @@ pub fn event_node_name(event: &EngineEvent) -> &'static str {
         EngineEvent::SeekStart => "seek-start",
         EngineEvent::Hook { .. } => "hook",
         EngineEvent::LogMessage(_) => "log-message",
+        EngineEvent::CommandReply { .. } => "command-reply",
+        EngineEvent::SetPropertyReply { .. } => "set-property-reply",
+        EngineEvent::GetPropertyReply { .. } => "get-property-reply",
     }
     // NOTE: intentionally exhaustive — see `event_node_id`.
 }
@@ -621,6 +629,16 @@ pub fn event_node_name(event: &EngineEvent) -> &'static str {
 /// * `log-message`: `"prefix"` (string module), `"level"` (string level),
 ///   `"text"` (string, one line + trailing newline), `"log-level"` (int64
 ///   numeric level, mpv `mpv_log_level` values).
+/// * `command-reply` / `set-property-reply`: `"reply-userdata"` (int64 echo
+///   of the issue-time value) + `"error"` (int64 operation status, 0 on
+///   success — mpv's `mpv_event::error`). No result payload: commands return
+///   status only (the S6 empty-map precedent).
+/// * `get-property-reply`: `"reply-userdata"` (int64), `"name"` (canonical
+///   property string), `"value"` (the natural format — `Double`/`Flag` /
+///   `String` via the [`From<PropertyValue>`] image) + `"error"` (int64 read
+///   status; non-zero ⇒ `value` is the
+///   [`crate::async_req::unavailable_placeholder`] image).
+///   (mpv `mpv_event_property` parity: name + value + status.)
 /// * `end-of-file` / `shutdown` / `queue-overflow` / `start-file` /
 ///   `playback-restart` / `audio-reconfig` / `seek-start`: bare (no payload —
 ///   mpv likewise puts no `data` behind these).
@@ -705,6 +723,31 @@ pub fn event_to_node(event: &EngineEvent) -> EngineNode {
                 "reply-userdata".to_owned(),
                 EngineNode::Int64(*userdata as i64),
             ));
+        }
+        EngineEvent::CommandReply { userdata, error }
+        | EngineEvent::SetPropertyReply { userdata, error } => {
+            pairs.push((
+                "reply-userdata".to_owned(),
+                EngineNode::Int64(*userdata as i64),
+            ));
+            pairs.push(("error".to_owned(), EngineNode::Int64(i64::from(*error))));
+        }
+        EngineEvent::GetPropertyReply {
+            userdata,
+            kind,
+            value,
+            error,
+        } => {
+            pairs.push((
+                "reply-userdata".to_owned(),
+                EngineNode::Int64(*userdata as i64),
+            ));
+            pairs.push((
+                "name".to_owned(),
+                EngineNode::String(property_node_name(*kind).to_owned()),
+            ));
+            pairs.push(("value".to_owned(), EngineNode::from(value.clone())));
+            pairs.push(("error".to_owned(), EngineNode::Int64(i64::from(*error))));
         }
         EngineEvent::EndOfFile
         | EngineEvent::Shutdown
@@ -935,6 +978,26 @@ mod tests {
                 crate::log::LogLevel::Warn,
                 "fell back to swdec\n",
             )),
+            EngineEvent::CommandReply {
+                userdata: 11,
+                error: 0,
+            },
+            EngineEvent::SetPropertyReply {
+                userdata: 12,
+                error: -6,
+            },
+            EngineEvent::GetPropertyReply {
+                userdata: 13,
+                kind: PropertyKind::Volume,
+                value: PropertyValue::Double(75.0),
+                error: 0,
+            },
+            EngineEvent::GetPropertyReply {
+                userdata: 14,
+                kind: PropertyKind::Filename,
+                value: PropertyValue::String("smoke.mp4".to_owned()),
+                error: 0,
+            },
         ];
         let names = [
             "end-of-file",
@@ -953,8 +1016,12 @@ mod tests {
             "seek-start",
             "hook",
             "log-message",
+            "command-reply",
+            "set-property-reply",
+            "get-property-reply",
+            "get-property-reply",
         ];
-        let ids = [1i64, 2, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        let ids = [1i64, 2, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 18];
         for (event, (want_name, want_id)) in events.iter().zip(names.iter().zip(ids.iter())) {
             let node = event_to_node(event);
             assert!(
@@ -1046,6 +1113,49 @@ mod tests {
         );
         assert_eq!(hook.find("hook-id"), Some(&EngineNode::Int64(41)));
         assert_eq!(hook.find("reply-userdata"), Some(&EngineNode::Int64(7)));
+
+        // Async replies carry their userdata echo + status; the get-reply
+        // adds the canonical name + natural-format value.
+        let cmd = event_to_node(&EngineEvent::CommandReply {
+            userdata: 11,
+            error: -6,
+        });
+        assert_eq!(cmd.find("id"), Some(&EngineNode::Int64(16)));
+        assert_eq!(cmd.find("reply-userdata"), Some(&EngineNode::Int64(11)));
+        assert_eq!(cmd.find("error"), Some(&EngineNode::Int64(-6)));
+
+        let set = event_to_node(&EngineEvent::SetPropertyReply {
+            userdata: 12,
+            error: 0,
+        });
+        assert_eq!(set.find("id"), Some(&EngineNode::Int64(17)));
+        assert_eq!(set.find("reply-userdata"), Some(&EngineNode::Int64(12)));
+        assert_eq!(set.find("error"), Some(&EngineNode::Int64(0)));
+
+        let get = event_to_node(&EngineEvent::GetPropertyReply {
+            userdata: 13,
+            kind: PropertyKind::Mute,
+            value: PropertyValue::Flag(true),
+            error: 0,
+        });
+        assert_eq!(get.find("id"), Some(&EngineNode::Int64(18)));
+        assert_eq!(get.find("reply-userdata"), Some(&EngineNode::Int64(13)));
+        assert_eq!(
+            get.find("name"),
+            Some(&EngineNode::String("mute".to_owned()))
+        );
+        assert_eq!(get.find("value"), Some(&EngineNode::Flag(true)));
+        assert_eq!(get.find("error"), Some(&EngineNode::Int64(0)));
+
+        // A failed read still serialises (placeholder value + status).
+        let get_err = event_to_node(&EngineEvent::GetPropertyReply {
+            userdata: 14,
+            kind: PropertyKind::Position,
+            value: crate::async_req::unavailable_placeholder(PropertyKind::Position),
+            error: -5,
+        });
+        assert_eq!(get_err.find("value"), Some(&EngineNode::Double(-1.0)));
+        assert_eq!(get_err.find("error"), Some(&EngineNode::Int64(-5)));
 
         // Log-message carries its mpv_event_log_message shape.
         let log = event_to_node(&EngineEvent::LogMessage(

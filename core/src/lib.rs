@@ -20,6 +20,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
+pub mod async_req;
 pub mod clock;
 pub mod error;
 pub mod event;
@@ -34,6 +35,7 @@ pub mod sync;
 
 // ── Re-exports used by sibling crates ──────────────────────────────────────
 
+pub use async_req::{unavailable_placeholder, AsyncOp, AsyncRequest, AsyncRequestTable};
 pub use clock::{monotonic_ns, monotonic_us, MediaClock};
 pub use error::EngineError;
 pub use event::{EngineEvent, EventBus, MaskError, event_name};

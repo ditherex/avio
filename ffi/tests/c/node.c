@@ -15,6 +15,13 @@
  *   an on_load round trip (loader thread blocks, main thread continues),
  *   and a timeout soak pinning the 5 s auto-continue bound.
  *
+ * S10 async: reply codes 16/17/18 + names, synthetic reply event_to_node,
+ *   issue validation edges, set/get/command round trips with
+ *   reply_userdata echo (via wait_async_requests AND via wait_event
+ *   pumping), command-only abort (property abort still replies, command
+ *   abort suppresses), userdata-0 echo, an order-insensitive 3-reply soak,
+ *   and a STRING property read (filename) over a real load (argv[1]).
+ *
  * Inbound arg trees live on the stack (string pointers aim at literals):
  * the library copies-then-uses and never frees caller memory. Out-nodes
  * from event_to_node/command_ret are malloc'd: freed exactly once with
@@ -448,6 +455,410 @@ int main(int argc, char **argv)
                 saw_log_after_disable = 1;
         }
         CHECK(!saw_log_after_disable, "disable clears: no LOG_MESSAGE after off");
+    }
+
+    /* ── S10 async family: codes + names ── */
+    {
+        CHECK(ENGINE_EVENT_COMMAND_REPLY == 16 &&
+              ENGINE_EVENT_SET_PROPERTY_REPLY == 17 &&
+              ENGINE_EVENT_GET_PROPERTY_REPLY == 18,
+              "reply event codes are 16/17/18");
+        CHECK(engine_event_name(ENGINE_EVENT_COMMAND_REPLY) != NULL &&
+              strcmp(engine_event_name(ENGINE_EVENT_COMMAND_REPLY),
+                     "command-reply") == 0,
+              "event_name(COMMAND_REPLY) is \"command-reply\"");
+        CHECK(engine_event_name(ENGINE_EVENT_SET_PROPERTY_REPLY) != NULL &&
+              strcmp(engine_event_name(ENGINE_EVENT_SET_PROPERTY_REPLY),
+                     "set-property-reply") == 0,
+              "event_name(SET_PROPERTY_REPLY) is \"set-property-reply\"");
+        CHECK(engine_event_name(ENGINE_EVENT_GET_PROPERTY_REPLY) != NULL &&
+              strcmp(engine_event_name(ENGINE_EVENT_GET_PROPERTY_REPLY),
+                     "get-property-reply") == 0,
+              "event_name(GET_PROPERTY_REPLY) is \"get-property-reply\"");
+    }
+
+    /* ── S10: synthetic reply event_to_node ── */
+    {
+        engine_node_t node = { .format = 999, ._pad = 0, .data = { .int64 = 0 } };
+        struct engine_event_t ev;
+        ev.event_type = ENGINE_EVENT_COMMAND_REPLY;
+        ev._pad = 0;
+        ev.data.async_reply.reply_userdata = 77;
+        ev.data.async_reply.error = -6;
+        CHECK(engine_event_to_node(&node, &ev) == 0,
+              "event_to_node(COMMAND_REPLY) rc=0");
+        CHECK(check_str_node(map_find(&node, "event"), "command-reply"),
+              "COMMAND_REPLY node event=\"command-reply\"");
+        CHECK(check_i64_node(map_find(&node, "id"), 16),
+              "COMMAND_REPLY node id=16");
+        CHECK(check_i64_node(map_find(&node, "reply-userdata"), 77),
+              "COMMAND_REPLY node reply-userdata=77");
+        CHECK(check_i64_node(map_find(&node, "error"), -6),
+              "COMMAND_REPLY node error=-6");
+        engine_free_node_contents(&node);
+
+        ev.event_type = ENGINE_EVENT_SET_PROPERTY_REPLY;
+        ev.data.async_reply.reply_userdata = 78;
+        ev.data.async_reply.error = 0;
+        CHECK(engine_event_to_node(&node, &ev) == 0,
+              "event_to_node(SET_PROPERTY_REPLY) rc=0");
+        CHECK(check_str_node(map_find(&node, "event"), "set-property-reply"),
+              "SET_PROPERTY_REPLY node event=\"set-property-reply\"");
+        CHECK(check_i64_node(map_find(&node, "id"), 17),
+              "SET_PROPERTY_REPLY node id=17");
+        CHECK(check_i64_node(map_find(&node, "reply-userdata"), 78),
+              "SET_PROPERTY_REPLY node reply-userdata=78");
+        CHECK(check_i64_node(map_find(&node, "error"), 0),
+              "SET_PROPERTY_REPLY node error=0");
+        engine_free_node_contents(&node);
+
+        ev.event_type = ENGINE_EVENT_GET_PROPERTY_REPLY;
+        ev.data.get_property_reply.reply_userdata = 79;
+        ev.data.get_property_reply.property_kind = ENGINE_PROPERTY_MUTE;
+        ev.data.get_property_reply.error = 0;
+        ev.data.get_property_reply.value_double = 1.0;
+        ev.data.get_property_reply.value_string = NULL;
+        CHECK(engine_event_to_node(&node, &ev) == 0,
+              "event_to_node(GET_PROPERTY_REPLY) rc=0");
+        CHECK(check_str_node(map_find(&node, "event"), "get-property-reply"),
+              "GET_PROPERTY_REPLY node event=\"get-property-reply\"");
+        CHECK(check_i64_node(map_find(&node, "id"), 18),
+              "GET_PROPERTY_REPLY node id=18");
+        CHECK(check_i64_node(map_find(&node, "reply-userdata"), 79),
+              "GET_PROPERTY_REPLY node reply-userdata=79");
+        CHECK(check_str_node(map_find(&node, "name"), "mute"),
+              "GET_PROPERTY_REPLY node name=\"mute\"");
+        CHECK(check_f64_node(map_find(&node, "value"), 1.0),
+              "GET_PROPERTY_REPLY node value=1.0 (flag as double)");
+        CHECK(check_i64_node(map_find(&node, "error"), 0),
+              "GET_PROPERTY_REPLY node error=0");
+        engine_free_node_contents(&node);
+
+        ev.data.get_property_reply.reply_userdata = 80;
+        ev.data.get_property_reply.property_kind = ENGINE_PROPERTY_FILENAME;
+        ev.data.get_property_reply.value_double = -1.0;
+        ev.data.get_property_reply.value_string = "smoke.mp4";
+        CHECK(engine_event_to_node(&node, &ev) == 0,
+              "event_to_node(GET string) rc=0");
+        CHECK(check_str_node(map_find(&node, "value"), "smoke.mp4"),
+              "GET_PROPERTY_REPLY node value reads the string");
+        engine_free_node_contents(&node);
+
+        ev.data.get_property_reply.property_kind = 999;
+        CHECK(engine_event_to_node(&node, &ev) == -6,
+              "event_to_node(GET unknown kind) -> -6");
+        CHECK(node.format == ENGINE_NODE_NONE,
+              "failed event_to_node resets dst to NONE");
+    }
+
+    /* ── S10: live async round trips (own ctx, no fixture) ── */
+    struct engine_ctx *a = engine_create(ENGINE_BACKEND_VULKAN, NULL);
+    CHECK(a != NULL, "engine_create for async ctx");
+    if (a != NULL) {
+        /* Validation edges: every failure enqueues nothing (no reply). */
+        const char *argv_ok[] = { "set", "volume", "80" };
+        const char *argv_cycle[] = { "cycle", "mute" };
+        const char *argv_set55[] = { "set", "volume", "55" };
+        const char *argv_set77[] = { "set", "volume", "77" };
+        CHECK(engine_command_async(NULL, 1, argv_ok, 3) == -100,
+              "command_async null ctx -> -100");
+        CHECK(engine_command_node_async(NULL, 1, NULL) == -100,
+              "command_node_async null ctx -> -100");
+        CHECK(engine_set_property_async(NULL, 1, "volume", 1.0) == -100,
+              "set_property_async null ctx -> -100");
+        CHECK(engine_get_property_async(NULL, 1, "volume") == -100,
+              "get_property_async null ctx -> -100");
+        CHECK(engine_abort_async_command(NULL, 1) == -100,
+              "abort_async_command null ctx -> -100");
+        CHECK(engine_wait_async_requests(NULL) == -100,
+              "wait_async_requests null ctx -> -100");
+        CHECK(engine_command_async(a, 1, NULL, 3) == -100,
+              "command_async null argv -> -100");
+        CHECK(engine_command_async(a, 1, argv_ok, 0) == -100,
+              "command_async argc 0 -> -100");
+        CHECK(engine_command_node_async(a, 1, NULL) == -100,
+              "command_node_async null args -> -100");
+        CHECK(engine_set_property_async(a, 1, NULL, 1.0) == -100,
+              "set_property_async null name -> -100");
+        CHECK(engine_set_property_async(a, 1, "frobnicate", 1.0) == -6,
+              "set_property_async unknown name -> -6");
+        CHECK(engine_get_property_async(a, 1, NULL) == -100,
+              "get_property_async null name -> -100");
+        CHECK(engine_get_property_async(a, 1, "frobnicate") == -6,
+              "get_property_async unknown name -> -6");
+        /* Empty ARRAY node -> -100; named-arg MAP -> -6. */
+        {
+            engine_node_list_t empty_list = { .num = 0, ._pad = 0,
+                                              .values = NULL, .keys = NULL };
+            engine_node_t empty = { .format = ENGINE_NODE_ARRAY, ._pad = 0,
+                                    .data = { .list = &empty_list } };
+            CHECK(engine_command_node_async(a, 1, &empty) == -100,
+                  "command_node_async empty array -> -100");
+            engine_node_t mvals[2];
+            mvals[0].format = ENGINE_NODE_STRING; mvals[0]._pad = 0;
+            mvals[0].data.string = (char *)"set";
+            mvals[1].format = ENGINE_NODE_STRING; mvals[1]._pad = 0;
+            mvals[1].data.string = (char *)"50";
+            char *mkeys[2] = { "_name", "volume" };
+            engine_node_list_t mmap = { .num = 2, ._pad = 0,
+                                        .values = mvals, .keys = mkeys };
+            engine_node_t mnode = { .format = ENGINE_NODE_MAP, ._pad = 0,
+                                    .data = { .list = &mmap } };
+            CHECK(engine_command_node_async(a, 1, &mnode) == -6,
+                  "command_node_async named args -> -6");
+        }
+
+        /* set/get round trip with reply_userdata echo. */
+        CHECK(engine_set_property_async(a, 701, "volume", 80.0) == 0,
+              "set_property_async(volume 80) rc=0");
+        CHECK(engine_wait_async_requests(a) == 0,
+              "wait_async_requests rc=0");
+        {
+            int got = 0;
+            double deadline = mono_now() + 5.0;
+            while (mono_now() < deadline && !got) {
+                struct engine_event_t ev;
+                int r = engine_wait_event(a, &ev, 0.25);
+                if (r < 0)
+                    break;
+                if (r == 0)
+                    continue;
+                if (ev.event_type == ENGINE_EVENT_SET_PROPERTY_REPLY &&
+                    ev.data.async_reply.reply_userdata == 701 &&
+                    ev.data.async_reply.error == 0)
+                    got = 1;
+            }
+            CHECK(got, "SET_PROPERTY_REPLY echoes userdata 701, error 0");
+        }
+        CHECK(engine_get_property(a, "volume") == 80.0,
+              "volume==80.0 after async set");
+        CHECK(engine_get_property_async(a, 702, "mute") == 0,
+              "get_property_async(mute) rc=0");
+        CHECK(engine_wait_async_requests(a) == 0,
+              "wait_async_requests rc=0 (get)");
+        {
+            int got = 0;
+            double deadline = mono_now() + 5.0;
+            while (mono_now() < deadline && !got) {
+                struct engine_event_t ev;
+                int r = engine_wait_event(a, &ev, 0.25);
+                if (r < 0)
+                    break;
+                if (r == 0)
+                    continue;
+                if (ev.event_type == ENGINE_EVENT_GET_PROPERTY_REPLY &&
+                    ev.data.get_property_reply.reply_userdata == 702 &&
+                    ev.data.get_property_reply.property_kind ==
+                        ENGINE_PROPERTY_MUTE &&
+                    ev.data.get_property_reply.value_double == 0.0 &&
+                    ev.data.get_property_reply.value_string == NULL &&
+                    ev.data.get_property_reply.error == 0)
+                    got = 1;
+            }
+            CHECK(got, "GET_PROPERTY_REPLY mute: kind + 0.0 + NULL string");
+        }
+
+        /* command_async + command_node_async reply COMMAND_REPLY. */
+        CHECK(engine_command_async(a, 703, argv_cycle, 2) == 0,
+              "command_async [cycle mute] rc=0");
+        {
+            engine_node_t items[3];
+            const char *words[3] = { "set", "volume", "90" };
+            for (int i = 0; i < 3; i++) {
+                items[i].format = ENGINE_NODE_STRING;
+                items[i]._pad = 0;
+                items[i].data.string = (char *)words[i];
+            }
+            engine_node_list_t list = { .num = 3, ._pad = 0,
+                                        .values = items, .keys = NULL };
+            engine_node_t args = { .format = ENGINE_NODE_ARRAY, ._pad = 0,
+                                   .data = { .list = &list } };
+            CHECK(engine_command_node_async(a, 704, &args) == 0,
+                  "command_node_async [set volume 90] rc=0");
+        }
+        CHECK(engine_wait_async_requests(a) == 0,
+              "wait_async_requests rc=0 (commands)");
+        {
+            int got703 = 0, got704 = 0;
+            double deadline = mono_now() + 5.0;
+            while (mono_now() < deadline && !(got703 && got704)) {
+                struct engine_event_t ev;
+                int r = engine_wait_event(a, &ev, 0.25);
+                if (r < 0)
+                    break;
+                if (r == 0)
+                    continue;
+                if (ev.event_type == ENGINE_EVENT_COMMAND_REPLY &&
+                    ev.data.async_reply.error == 0) {
+                    if (ev.data.async_reply.reply_userdata == 703)
+                        got703 = 1;
+                    if (ev.data.async_reply.reply_userdata == 704)
+                        got704 = 1;
+                }
+            }
+            CHECK(got703 && got704,
+                  "COMMAND_REPLY arrives for 703 + 704 (error 0)");
+        }
+        CHECK(engine_get_property(a, "mute") == 1.0,
+              "mute==1.0 after async cycle");
+        CHECK(engine_get_property(a, "volume") == 90.0,
+              "volume==90.0 after async node set");
+
+        /* Abort: property asyncs have no abort entries (reply anyway);
+         * commands are suppressed (no reply, no side effect). */
+        CHECK(engine_get_property_async(a, 801, "volume") == 0,
+              "get_property_async(801) rc=0");
+        CHECK(engine_abort_async_command(a, 801) == 0,
+              "abort property id is a silent no-op (rc=0)");
+        CHECK(engine_command_async(a, 802, argv_set55, 3) == 0,
+              "command_async(802) rc=0");
+        CHECK(engine_abort_async_command(a, 802) == 0,
+              "abort command 802 rc=0");
+        CHECK(engine_abort_async_command(a, 802) == 0,
+              "double abort rc=0");
+        CHECK(engine_abort_async_command(a, 999999) == 0,
+              "abort unknown id rc=0");
+        CHECK(engine_wait_async_requests(a) == 0,
+              "wait_async_requests rc=0 (abort)");
+        {
+            int got801 = 0, got802 = 0;
+            double deadline = mono_now() + 2.0;
+            while (mono_now() < deadline) {
+                struct engine_event_t ev;
+                int r = engine_wait_event(a, &ev, 0.25);
+                if (r < 0)
+                    break;
+                if (r == 0)
+                    continue;
+                if (ev.event_type == ENGINE_EVENT_GET_PROPERTY_REPLY &&
+                    ev.data.get_property_reply.reply_userdata == 801)
+                    got801 = 1;
+                if (ev.event_type == ENGINE_EVENT_COMMAND_REPLY &&
+                    ev.data.async_reply.reply_userdata == 802)
+                    got802 = 1;
+            }
+            CHECK(got801, "aborted property async still replies (no-op)");
+            CHECK(!got802, "aborted command is suppressed (no reply)");
+        }
+        CHECK(engine_get_property(a, "volume") == 90.0,
+              "volume still 90.0 (aborted set never ran)");
+
+        /* wait_event itself pumps: no wait_async_requests call here. */
+        CHECK(engine_command_async(a, 803, argv_set77, 3) == 0,
+              "command_async(803) rc=0");
+        {
+            int got = 0;
+            double deadline = mono_now() + 5.0;
+            while (mono_now() < deadline && !got) {
+                struct engine_event_t ev;
+                int r = engine_wait_event(a, &ev, 0.25);
+                if (r < 0)
+                    break;
+                if (r == 0)
+                    continue;
+                if (ev.event_type == ENGINE_EVENT_COMMAND_REPLY &&
+                    ev.data.async_reply.reply_userdata == 803 &&
+                    ev.data.async_reply.error == 0)
+                    got = 1;
+            }
+            CHECK(got, "wait_event pumps async dispatch (803, no helper)");
+        }
+        CHECK(engine_get_property(a, "volume") == 77.0,
+              "volume==77.0 after wait_event-pumped command");
+
+        /* userdata 0 echoes (matched by event id, not by the 0). */
+        CHECK(engine_set_property_async(a, 0, "volume", 66.0) == 0,
+              "set_property_async userdata 0 rc=0");
+        CHECK(engine_wait_async_requests(a) == 0,
+              "wait_async_requests rc=0 (userdata 0)");
+        {
+            int got = 0;
+            double deadline = mono_now() + 5.0;
+            while (mono_now() < deadline && !got) {
+                struct engine_event_t ev;
+                int r = engine_wait_event(a, &ev, 0.25);
+                if (r < 0)
+                    break;
+                if (r == 0)
+                    continue;
+                if (ev.event_type == ENGINE_EVENT_SET_PROPERTY_REPLY &&
+                    ev.data.async_reply.reply_userdata == 0)
+                    got = 1;
+            }
+            CHECK(got, "SET_PROPERTY_REPLY echoes userdata 0");
+        }
+
+        /* Order-insensitive soak: all three arrive (no order asserted). */
+        CHECK(engine_get_property_async(a, 911, "volume") == 0,
+              "soak get 911 rc=0");
+        CHECK(engine_get_property_async(a, 912, "volume") == 0,
+              "soak get 912 rc=0");
+        CHECK(engine_get_property_async(a, 913, "volume") == 0,
+              "soak get 913 rc=0");
+        CHECK(engine_wait_async_requests(a) == 0,
+              "wait_async_requests rc=0 (soak)");
+        {
+            int got911 = 0, got912 = 0, got913 = 0;
+            double deadline = mono_now() + 5.0;
+            while (mono_now() < deadline && !(got911 && got912 && got913)) {
+                struct engine_event_t ev;
+                int r = engine_wait_event(a, &ev, 0.25);
+                if (r < 0)
+                    break;
+                if (r == 0)
+                    continue;
+                if (ev.event_type == ENGINE_EVENT_GET_PROPERTY_REPLY) {
+                    uint64_t ud = ev.data.get_property_reply.reply_userdata;
+                    if (ud == 911)
+                        got911 = 1;
+                    if (ud == 912)
+                        got912 = 1;
+                    if (ud == 913)
+                        got913 = 1;
+                }
+            }
+            CHECK(got911 && got912 && got913,
+                  "soak: all three GET replies arrive (order unasserted)");
+        }
+        engine_destroy(a);
+    }
+
+    /* ── S10: async STRING property read over a real load ── */
+    if (fixture != NULL) {
+        struct engine_ctx *s = engine_create(ENGINE_BACKEND_VULKAN, NULL);
+        CHECK(s != NULL, "engine_create for async-string ctx");
+        if (s != NULL) {
+            CHECK(engine_load_file(s, fixture) == 0, "async-string load rc=0");
+            double dur = -1.0;
+            CHECK(wait_file_loaded(s, &dur, 10.0) == 1,
+                  "FILE_LOADED arrives for async-string ctx");
+            CHECK(engine_get_property_async(s, 704, "filename") == 0,
+                  "get_property_async(filename) rc=0");
+            CHECK(engine_wait_async_requests(s) == 0,
+                  "wait_async_requests rc=0 (string)");
+            int got = 0;
+            double deadline = mono_now() + 5.0;
+            while (mono_now() < deadline && !got) {
+                struct engine_event_t ev;
+                int r = engine_wait_event(s, &ev, 0.25);
+                if (r < 0)
+                    break;
+                if (r == 0)
+                    continue;
+                if (ev.event_type == ENGINE_EVENT_GET_PROPERTY_REPLY &&
+                    ev.data.get_property_reply.reply_userdata == 704 &&
+                    ev.data.get_property_reply.property_kind ==
+                        ENGINE_PROPERTY_FILENAME &&
+                    ev.data.get_property_reply.value_double == -1.0 &&
+                    ev.data.get_property_reply.value_string != NULL &&
+                    strcmp(ev.data.get_property_reply.value_string,
+                           "smoke.mp4") == 0 &&
+                    ev.data.get_property_reply.error == 0)
+                    got = 1;
+            }
+            CHECK(got, "GET_PROPERTY_REPLY filename carries \"smoke.mp4\"");
+            engine_destroy(s);
+        }
     }
 
     if (fixture == NULL) {

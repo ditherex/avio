@@ -39,11 +39,12 @@ The brief's pre-counts were close but not exact. Verified numbers govern:
 | `stream_cb.h` exports | 1 | **1** ✓ (`mpv_stream_cb_add_ro`, `:233`) | §1e |
 | Ours: exported symbols | 39 `engine_*` | **35 `#[no_mangle]` items = 34 extern fns + `ENGINE_API_VERSION`** (`ffi/src/lib.rs:47,822–2048`); 9 `ENGINE_EVENT_*` ✓; 14 `ENGINE_PROPERTY_*` ✓ | §1f |
 
-Roll-up of the 45 `client.h` functions: **15 COVERED** (incl. documented
-partials/equivalents), **25 GAP-planned** (slices S1–S10 + S12a below), **5
-OUT-OF-SCOPE** (§3). Events 19: **7 COVERED**, **9 GAP-planned**, **3
-OUT-OF-SCOPE**. `render.h`: **0 covered by design** (deliberate divergence,
-§1c/S11).
+Roll-up of the 45 `client.h` functions: **40 COVERED** (15 at plan time +
+S1–S4's 7 + S5's 2 + S6's 2 + S7's 4 + S8's 1 + S9's 2 + S10's 6 + S12a's
+1), **0 GAP-planned**, **5 OUT-OF-SCOPE** (§3). Events 19: **16 COVERED**
+(7 at plan time + S8's 4 + `HOOK` + `LOG_MESSAGE` + 3 async replies), **0
+GAP-planned**, **3 OUT-OF-SCOPE**. `render.h`: **0 covered by design**
+(deliberate divergence, §1c/S11). `stream_cb.h`: **1 COVERED** (S12b).
 
 Status definitions:
 
@@ -67,8 +68,8 @@ mpv line = `../mpv/include/mpv/client.h`. Ours line = this repo at `4c69040`.
 | 1 | `mpv_client_api_version` (:266) | COVERED | `ENGINE_API_VERSION` (`ffi/src/lib.rs:47`; `(0<<16)\|7`) |
 | 2 | `mpv_error_string` (:390) | COVERED `[partial]` | `engine_last_error` (`ffi/src/lib.rs:2028`); partial: per-ctx string, no global static code→string table |
 | 3 | `mpv_free` (:399) | COVERED | `engine_free` (`ffi/src/lib.rs:1796`) |
-| 4 | `mpv_client_name` (:408) | GAP-planned → **S1** (`0.8`) | trivial: single ctx ⇒ static name string; no core work |
-| 5 | `mpv_client_id` (:425) | GAP-planned → **S1** (`0.8`) | trivial: single ctx ⇒ constant id; no core work |
+| 4 | `mpv_client_name` (:408) | COVERED | `engine_client_name` (`ffi/src/lib.rs`; static `"avio-engine"`, single-ctx) |
+| 5 | `mpv_client_id` (:425) | COVERED | `engine_client_id` (`ffi/src/lib.rs`; constant 1, single-ctx) |
 | 6 | `mpv_create` (:481) | COVERED `[partial]` | `engine_create` (`ffi/src/lib.rs:822`); partial: ours creates ready-to-configure (no separate `initialize` gate — see row 7) |
 | 7 | `mpv_initialize` (:503) | COVERED `[partial]` | `engine_init_renderer` (`ffi/src/lib.rs:866`); partial: init covers the render pipeline only; core needs no init call |
 | 8 | `mpv_destroy` (:515) | COVERED | `engine_destroy` (`ffi/src/lib.rs:840`) |
@@ -76,39 +77,39 @@ mpv line = `../mpv/include/mpv/client.h`. Ours line = this repo at `4c69040`.
 | 10 | `mpv_create_client` (:568) | OUT-OF-SCOPE | multi-client; §3a |
 | 11 | `mpv_create_weak_client` (:582) | OUT-OF-SCOPE | multi-client; §3a |
 | 12 | `mpv_load_config_file` (:602) | OUT-OF-SCOPE | config-frontend NEVER; §3b |
-| 13 | `mpv_get_time_ns` (:618) | GAP-planned → **S4** (`0.8`) | `core/src/clock.rs` read + thin extern; no core work |
-| 14 | `mpv_get_time_us` (:623) | GAP-planned → **S4** (`0.8`) | same slice as row 13 |
-| 15 | `mpv_free_node_contents` (:857) | GAP-planned → **S5** (`0.8`, NODE core) | needs the `EngineNode` ABI type first; frees what S5/S6 allocate |
+| 13 | `mpv_get_time_ns` (:618) | COVERED | `engine_get_time_ns` (`core/src/clock.rs` epoch + thin extern; null ctx ⇒ `-1`, documented) |
+| 14 | `mpv_get_time_us` (:623) | COVERED | `engine_get_time_us` (same slice as row 13) |
+| 15 | `mpv_free_node_contents` (:857) | COVERED | `engine_free_node_contents` (`ffi/src/lib.rs`; recursive free + shallow reset to NONE, NULL-safe) |
 | 16 | `mpv_set_option` (:883) | OUT-OF-SCOPE | full option layer cut; §3b (reopen hook documented there) |
 | 17 | `mpv_set_option_string` (:892) | OUT-OF-SCOPE | same as row 16 |
-| 18 | `mpv_command` (argv, :908) | GAP-planned → **S3** (`0.8`) | argv→string bridge over `engine_command` (`ffi/src/lib.rs:1634`); no NODE |
-| 19 | `mpv_command_node` (:948) | GAP-planned → **S6** (`0.8`, needs S5) | NODE in/out; command table shared with `engine_command` |
-| 20 | `mpv_command_ret` (:964) | GAP-planned → **S6** (`0.8`, needs S5) | argv in, NODE result out |
+| 18 | `mpv_command` (argv, :908) | COVERED | `engine_command_argv` (`ffi/src/lib.rs`; space-join + delegate to `engine_command` internals, explicit `argc`; Q1 edges ⇒ `-100`) |
+| 19 | `mpv_command_node` (:948) | COVERED | `engine_command_node` (`ffi/src/lib.rs`; NODE-array ⇒ argv, MAP `_name`-only per the `:948` caveat) |
+| 20 | `mpv_command_ret` (:964) | COVERED | `engine_command_ret` (`ffi/src/lib.rs`; argv in, empty-MAP result NODE out — no result-bearing commands yet) |
 | 21 | `mpv_command_string` (:973) | COVERED | `engine_command` (`ffi/src/lib.rs:1634`; `command.c:7485` table cited in its doc comment) |
-| 22 | `mpv_command_async` (:995) | GAP-planned → **S10** (`post-1.0`) | async family; §3 gate applies |
-| 23 | `mpv_command_node_async` (:1012) | GAP-planned → **S10** (`post-1.0`) | same slice |
-| 24 | `mpv_abort_async_command` (:1045) | GAP-planned → **S10** (`post-1.0`) | same slice (cancellation table) |
+| 22 | `mpv_command_async` (:995) | COVERED | `engine_command_async` (`ffi/src/lib.rs`; validate + reserve + enqueue, sync-in-wait dispatch, `COMMAND_REPLY` 16) |
+| 23 | `mpv_command_node_async` (:1012) | COVERED | `engine_command_node_async` (NODE validated + reduced to argv at issue; same table, `COMMAND_REPLY` 16) |
+| 24 | `mpv_abort_async_command` (:1045) | COVERED | `engine_abort_async_command` (command-only mark-cancelled, in-flight runs to completion with reply suppressed, property/unknown ids silent no-ops; returns 0/`-100` — mpv returns void) |
 | 25 | `mpv_set_property` (:1078) | COVERED | `engine_set_property` (`ffi/src/lib.rs:1579`; `client.c:1311` cited) |
 | 26 | `mpv_set_property_string` (:1086) | COVERED | `engine_set_property_string` (`ffi/src/lib.rs:1759`; `client.c:1345` cited) |
-| 27 | `mpv_del_property` (:1096) | GAP-planned → **S2** (`0.8`) | setter-table one-liner; `04-decisions.md` already proposed folding it in (2026-10 async entry) |
-| 28 | `mpv_set_property_async` (:1113) | GAP-planned → **S10** (`post-1.0`) | same slice |
+| 27 | `mpv_del_property` (:1096) | COVERED | `engine_del_property` (`ffi/src/lib.rs`; writable DOUBLE/FLAG reset to `PlaybackParams` defaults, read-only/unknown/`pause` ⇒ `-6`) |
+| 28 | `mpv_set_property_async` (:1113) | COVERED | `engine_set_property_async` (name-known validation at issue, write at pump, `SET_PROPERTY_REPLY` 17; double-valued — no `format`/`data` pair, documented) |
 | 29 | `mpv_get_property` (:1134) | COVERED `[partial]` | `engine_get_property` (`ffi/src/lib.rs:1480`) + `_string` (`:1703`) + `_format` (`:1670`); partial: DOUBLE/FLAG/STRING only, no NODE/INT64 read |
 | 30 | `mpv_get_property_string` (:1150) | COVERED | `engine_get_property_string` (`ffi/src/lib.rs:1703`; `client.c:1493` cited) |
-| 31 | `mpv_get_property_osd_string` (:1159) | GAP-planned → **S8** (`0.8`, needs OSD-format decision) | `ENGINE_FORMAT_OSD_STRING` reserved with no producers; needs display-format rules per property |
-| 32 | `mpv_get_property_async` (:1173) | GAP-planned → **S10** (`post-1.0`) | same slice |
+| 31 | `mpv_get_property_osd_string` (:1159) | COVERED | `engine_get_property_osd_string` (`ffi/src/lib.rs`; Q2 source-grounded rules: `H:MM:SS`, `%.0f` volume, trimmed `%.4f` speed) |
+| 32 | `mpv_get_property_async` (:1173) | COVERED | `engine_get_property_async` (name-known validation at issue, typed read at pump, `GET_PROPERTY_REPLY` 18 with natural-format value + status; no `format` param, documented) |
 | 33 | `mpv_observe_property` (:1231) | COVERED | `engine_observe_property` (`ffi/src/lib.rs:1516`; registry `core/src/property.rs`, initial-event + `to_bits` change detection) |
 | 34 | `mpv_unobserve_property` (:1244) | COVERED | `engine_unobserve_property` (`ffi/src/lib.rs:1556`; id `0` removes all, `client.c:1576–1594` parity) |
-| 35 | `mpv_event_name` (:1392) | GAP-planned → **S1** (`0.8`) | trivial static table over the 9 `ENGINE_EVENT_*`; unknown ⇒ NULL |
-| 36 | `mpv_event_to_node` (:1655) | GAP-planned → **S5** (`0.8`, NODE core) | serialises our `engine_event_t` into NODE; test against every event variant |
-| 37 | `mpv_request_event` (:1671) | GAP-planned → **S7** (`0.8`) | per-event enable mask checked in `engine_wait_event` mapping (`ffi/src/lib.rs:1924`); default-on for today's 9 |
-| 38 | `mpv_request_log_messages` (:1687) | GAP-planned → **S12a** (`post-1.0`, decision-gated) | `tracing` bridge + `LOG_MESSAGE` event; `04-decisions.md` keeps it out until a consumer proves need |
+| 35 | `mpv_event_name` (:1392) | COVERED | `engine_event_name` (`ffi/src/lib.rs` over the `core/src/event.rs` table; unknown ⇒ NULL) |
+| 36 | `mpv_event_to_node` (:1655) | COVERED | `engine_event_to_node` (`ffi/src/lib.rs`; lossless via additive union members, all event variants) |
+| 37 | `mpv_request_event` (:1671) | COVERED | `engine_request_event` (`ffi/src/lib.rs`; push-time mask, default all-ON, `SHUTDOWN` always-on) |
+| 38 | `mpv_request_log_messages` (:1687) | COVERED | `engine_request_log_messages` + `LOG_MESSAGE` 15 (wire levels minus `terminal-default`, default off, 1000/10000 bound, filter-at-push, `overflow`-prefix synthesis, `try_send`-only bridge) |
 | 39 | `mpv_wait_event` (:1720) | COVERED | `engine_wait_event` (`ffi/src/lib.rs:1924`; returns 1/0/neg, `*mut` ctx for 0.7 auto-advance) |
-| 40 | `mpv_wakeup` (:1735) | GAP-planned → **S7** (`0.8`) | interrupt the blocking `wait_event` (our bus already supports timeout; needs a wake slot distinct from events) |
-| 41 | `mpv_set_wakeup_callback` (:1773) | GAP-planned → **S7** (`0.8`) | C callback invoked on push; must not re-enter ABI (document the mpv restriction verbatim) |
-| 42 | `mpv_wait_async_requests` (:1784) | GAP-planned → **S10** (`post-1.0`) | no-op until S10 exists; ships in the async slice |
-| 43 | `mpv_hook_add` (:1821) | GAP-planned → **S9** (`post-1.0`) | needs hook points in demux/decode + `HOOK` event + continue protocol |
-| 44 | `mpv_hook_continue` (:1840) | GAP-planned → **S9** (`post-1.0`) | same slice |
-| 45 | `mpv_get_wakeup_pipe` (:1902) | GAP-planned → **S7** (`0.8`, platform-gated) | fd-pollable wakeup; Linux-first (`eventfd`/pipe), other OSes follow their primitives later; document headless-test seam (wake then `wait_event(0)` returns 0, never a fake event).
+| 40 | `mpv_wakeup` (:1735) | COVERED | `engine_wakeup` (`ffi/src/lib.rs`; coalesced wake slot, never a fake event; NULL-safe no-op) |
+| 41 | `mpv_set_wakeup_callback` (:1773) | COVERED | `engine_set_wakeup_callback` (`ffi/src/lib.rs`; fires on every push/wake, mpv no-ABI-calls restriction verbatim) |
+| 42 | `mpv_wait_async_requests` (:1784) | COVERED | `engine_wait_async_requests` (pumps log tap + pending requests synchronously without emptying the queue; returns 0/`-100` — mpv returns void) |
+| 43 | `mpv_hook_add` (:1821) | COVERED | `engine_hook_add` + `HOOK` 14 (v1 `on_load`/`on_preloaded`/`on_loaded`, caller-thread block, 5 s auto-continue + `WARNING`, priority/registration order, drain-first) |
+| 44 | `mpv_hook_continue` (:1840) | COVERED | `engine_hook_continue` (exactly-once; double/unknown-id ⇒ error, no cancel) |
+| 45 | `mpv_get_wakeup_pipe` (:1902) | COVERED | `engine_get_wakeup_pipe` (`ffi/src/lib.rs`; Unix `pipe`, lazily created, Q6 pipe-not-`eventfd`; `-1` on non-Unix) |
 
 ---
 
@@ -118,23 +119,23 @@ mpv line = `../mpv/include/mpv/client.h`. Ours line = this repo at `4c69040`.
 |---|---|---|
 | `NONE = 0` (:1250) | COVERED | `ENGINE_EVENT_NONE 0` (`ffi/include/engine.h:50`) |
 | `SHUTDOWN = 1` (:1257) | COVERED | `ENGINE_EVENT_SHUTDOWN 2` (`engine.h:54`; `EngineEvent::Shutdown`, `core/src/event.rs:67`) |
-| `LOG_MESSAGE = 2` (:1261) | GAP-planned → **S12a** (`post-1.0`) | needs `request_log_messages` (row 38) + level filter; §3 gate |
-| `GET_PROPERTY_REPLY = 3` (:1266) | GAP-planned → **S10** (`post-1.0`) | async reply envelope |
-| `SET_PROPERTY_REPLY = 4` (:1271) | GAP-planned → **S10** (`post-1.0`) | async reply envelope (no property payload, like mpv) |
-| `COMMAND_REPLY = 5` (:1276) | GAP-planned → **S10** (`post-1.0`) | async reply envelope |
-| `START_FILE = 6` (:1281) | GAP-planned → **S8** (`0.8`) | push in `load_path` before demux open; carries no payload (mpv's `mpv_event_start_file` playlist-entry pointer has no analog — single entry) |
+| `LOG_MESSAGE = 2` (:1261) | COVERED | `ENGINE_EVENT_LOG_MESSAGE 15` (level-filtered tap, default off; overflow synthesizes `prefix=overflow`) |
+| `GET_PROPERTY_REPLY = 3` (:1266) | COVERED | `ENGINE_EVENT_GET_PROPERTY_REPLY 18` (async reply envelope: userdata + kind + natural-format value + status) |
+| `SET_PROPERTY_REPLY = 4` (:1271) | COVERED | `ENGINE_EVENT_SET_PROPERTY_REPLY 17` (async reply envelope: userdata + status, no property payload, like mpv) |
+| `COMMAND_REPLY = 5` (:1276) | COVERED | `ENGINE_EVENT_COMMAND_REPLY 16` (async reply envelope: userdata + status; no result node — commands return status only) |
+| `START_FILE = 6` (:1281) | COVERED | `ENGINE_EVENT_START_FILE 9` (pushed pre-open; no payload — single entry, Q5 EOF-means-EOF) |
 | `END_FILE = 7` (:1286) | COVERED `[equiv]` | `ENGINE_EVENT_END_OF_FILE 1` (`engine.h:52`); renamed, no reason/flags payload (mpv's `mpv_event_end_file` reason + flags ⇒ S8 only if a consumer needs the distinction; default: EOF means EOF) |
 | `FILE_LOADED = 8` (:1291) | COVERED | `ENGINE_EVENT_FILE_LOADED 3` (`engine.h:56`; duration payload in union, `engine.h:207`) |
 | `IDLE = 11` (:1305) | OUT-OF-SCOPE | deprecated upstream; `state == IDLE` polling covers it; §3c |
 | `TICK = 14` (:1315) | OUT-OF-SCOPE | deprecated upstream; property observe covers it; §3c |
 | `CLIENT_MESSAGE = 16` (:1324) | OUT-OF-SCOPE | scripting/IPC NEVER; §3b |
-| `VIDEO_RECONFIG = 17` (:1335) | GAP-planned → **S8** (`0.8`, hardware-gated) | push on session (re)configure with new width/height/codec; headless harness asserts on fixture-size change (the 0.7 `playlist.c` 80-wide pattern) |
-| `AUDIO_RECONFIG = 18` (:1340) | GAP-planned → **S8** (`0.8`, backend-gated) | same, for the audio pipeline (still `NullBackend` — event ships with the backend) |
+| `VIDEO_RECONFIG = 17` (:1335) | COVERED | `ENGINE_EVENT_VIDEO_RECONFIG 11` (pushed per video configure with width/height; codec via `video-codec`) |
+| `AUDIO_RECONFIG = 18` (:1340) | COVERED | `ENGINE_EVENT_AUDIO_RECONFIG 12` (defined + mapped; backend-gated no-op while audio is `NullBackend`) |
 | `SEEK = 20` (:1345) | COVERED `[partial]` | `ENGINE_EVENT_SEEK_DONE 4` (`engine.h:58`) covers completion only; seek-start edge ⇒ S8 |
-| `PLAYBACK_RESTART = 21` (:1352) | GAP-planned → **S8** (`0.8`) | push after seek-flush + at play-from-paused discontinuity; lets clients detect seek completion without polling |
+| `PLAYBACK_RESTART = 21` (:1352) | COVERED | `ENGINE_EVENT_PLAYBACK_RESTART 10` (pushed on play transitions + first post-seek frame) |
 | `PROPERTY_CHANGE = 22` (:1357) | COVERED | `ENGINE_EVENT_PROPERTY_CHANGED 8` (`engine.h:74`; packed `PropertyChangedData`, `engine.h:181–195`) |
 | `QUEUE_OVERFLOW = 24` (:1367) | COVERED | `ENGINE_EVENT_QUEUE_OVERFLOW 7` (`engine.h:68`; `EventQueueOverflow`, `core/src/event.rs:49`) |
-| `HOOK = 25` (:1374) | GAP-planned → **S9** (`post-1.0`) | ships with the hooks slice, never alone |
+| `HOOK = 25` (:1374) | COVERED | `ENGINE_EVENT_HOOK 14` (name + continuation id + userdata; 5 s auto-continue) |
 
 Event roll-up: 7 covered / 9 gap-planned / 3 out-of-scope = 19. ✓
 
@@ -174,7 +175,7 @@ the S11 conditions; no slice references them directly.
 
 | mpv export (line) | Status |
 |---|---|
-| `mpv_stream_cb_add_ro` (`stream_cb.h:233`) | GAP-planned → **S12b** (`post-1.0`): custom-protocol demux source. Needs `open/read/seek/size/close` callback table + lifetime rules (stream valid until lib calls close; no lib calls from callbacks — `stream_cb.h` usage notes) + a demux-registry in `decode/`. After hooks/async; custom I/O is the last extensibility frontier. |
+| `mpv_stream_cb_add_ro` (`stream_cb.h:233`) | COVERED | `engine_stream_cb_add_ro` + AVIO bridge (read-only table, no in-tree network code, colliding schemes rejected, decode-thread contract, seek-to-0 probe, drop-is-close) |
 
 ## §1f — Ours: what has no mpv analog (engine-only surface, stays)
 
@@ -416,23 +417,31 @@ we already have the recommended replacement (`state` observe, position
 poll/observe). No decision entry can justify mirroring a deprecated API;
 this is the only item in the doc that is closed without a reopen hook.
 
-### 3d. Post-1.0 gates (GAP-planned; S9/S10/S12a now APPROVED WITH CONDITIONS)
+### 3d. Post-1.0 gates (all LANDED — S9/S10/S12a/S12b; S11 stays gated)
 
 - **S10 async family:** APPROVED WITH CONDITIONS — `04-decisions.md`
   2026-10-10 async gate (wake-slot dispatch, no new threads, reserve-first,
   command-only abort, no ordering). Code still waits for slice sequencing
   (hotspot rule: `lib.rs` + new `core/src/async_req.rs`), not for design.
+  → **LANDED (`agent/s9s12`):** 6 externs + reply events 16–18, `node.c`
+  +81 (198/198), §7 matrix green.
 - **S12a log stream:** APPROVED WITH CONDITIONS — `04-decisions.md`
   2026-10-10 log gate (wire levels, 1000/10000 bound, existing-overflow
   reuse, default-off, non-blocking bridge). Same sequencing caveat.
+  → **LANDED (`agent/s9s12`):** `engine_request_log_messages` +
+  `LOG_MESSAGE` 15, `node.c` +26 (95/95), §7 matrix green.
 - **S9 hooks:** APPROVED WITH CONDITIONS — `04-decisions.md` 2026-10-10 hooks
   gate (`on_load`/`on_preloaded`/`on_loaded` v1, caller-thread block, 5 s
   auto-continue, property-drain-first, no invented hook points).
+  → **LANDED (`agent/s9s12`):** `engine_hook_add/continue` + `HOOK` 14,
+  `node.c` +31 (69/69), §7 matrix green.
 - **S12b custom protocols:** APPROVED WITH CONDITIONS — `04-decisions.md`
   2026-10-10 stream-protocols gate (read-only table, no in-tree network
   code, no colliding schemes, decode-thread callback contract with flat
   no-ABI-reentry rule, URL redaction). Last in merge order: the S5–S10
   alloc/thread discipline it builds on must be proven first (§1e stands).
+  → **LANDED (`agent/s9s12`):** `engine_stream_cb_add_ro` + AVIO bridge,
+  `node.c` +22 end-to-end (117/117), §7 matrix green.
 - **S11 render parity:** the pull-model divergence stands until conditions
   (a)–(d) all hold; the retiring entry cites measured evidence, not intent.
 
@@ -520,16 +529,16 @@ this is the only item in the doc that is closed without a reopen hook.
 
 - [x] Inventory verified against `../mpv` + tree at `4c69040` (2026-10-10;
       §0 corrections recorded, not silently absorbed).
-- [ ] S1 names (`event.rs` table + 3 externs + header regen + `smoke.c` asserts).
-- [ ] S2 `del_property` (setter-table arm + `props.c` round-trip).
-- [ ] S3 `command_argv` (join + delegate + `smoke.c` asserts).
-- [ ] S4 time (clock read + 2 externs + `smoke.c` asserts).
+- [x] S1 names (`event.rs` table + 3 externs + header regen + `smoke.c` asserts).
+- [x] S2 `del_property` (setter-table arm + `props.c` round-trip).
+- [x] S3 `command_argv` (join + delegate + `smoke.c` asserts).
+- [x] S4 time (clock read + 2 externs + `smoke.c` asserts).
 - [x] S5 NODE core (`core/src/node.rs` + free + event_to_node + NEW `node.c`).
 - [x] S6 command_node/ret (`node.c` extension).
 - [x] S7 wakeup + mask (`event.rs` slot + 4 externs + `eof.c` extension).
 - [x] S8 lifecycle/reconfig + OSD (`playback.rs` push sites + `playlist.c` extension).
-- [ ] §3 decision entries for S9/S10/S12a before any post-1.0 code.
-- [ ] S9/S10/S12 on their own tracks when gated entries land; S11 when (a)–(d) hold.
+- [x] §3 decision entries for S9/S10/S12a/S12b (all four gates landed in `04-decisions.md` 2026-10-10).
+- [x] S9 hooks + S10 async + S12a log tap + S12b custom protocols (all landed; S11 when (a)–(d) hold).
 - [ ] Each slice: §7-style verification matrix green
       (`cargo check --workspace --no-default-features`,
       `--all-targets`, `cargo test --workspace --no-default-features`,

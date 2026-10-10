@@ -12,7 +12,7 @@ cargo test -p engine-core --no-default-features
 ## Boundaries
 
 - `src/property.rs` + `src/params.rs` are hotspots (`docs/13-parallel-agents.md`): sequence with `ffi/src/lib.rs` — one agent at a time, never parallel with an FFI property change.
-- `src/clock.rs`, `src/state.rs`, `src/event.rs`, `src/sync.rs` are parallelizable with care (shared `core` API surface).
+- `src/clock.rs`, `src/state.rs`, `src/event.rs`, `src/sync.rs`, `src/async_req.rs` are parallelizable with care (shared `core` API surface).
 - The single threading model lives in `ffi/src/playback.rs`; `core/thread_model.rs` was deleted (2G-2) — do not reintroduce a second one.
 
 ## Do NOT do here

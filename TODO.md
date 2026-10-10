@@ -17,6 +17,8 @@
 - [x] libmpv parity S1–S4 (`agent/s1s4`, `docs/16-libmpv-parity.md` §2): introspection names + `del_property` + `command_argv` + wall clock (`core/src/event.rs` table, `core/src/clock.rs` epoch, 8 `engine-ffi` externs; Rust unit per slice + `smoke.c`/`props.c` extensions; full §7 matrix green) — sequenced hotspots, landed; S5+ open.
 - [x] libmpv parity S6–S8 (`agent/s6s8`, `docs/16-libmpv-parity.md` §2): NODE FFI + wakeup/mask + lifecycle/OSD (14 `engine-ffi` externs; Rust unit per slice + NEW `node.c` 38/38 + `eof.c`/`playlist.c` extensions 38/38 + 45/45; full §7 matrix green; §4 Q2/Q5/Q6/Q7 resolved with evidence) — sequenced hotspots, landed; S9+ post-1.0 gated.
 - [x] CI workflow (`.github/workflows/ci.yml` + `cargo xtask ci-matrix`; not yet run on a runner) — one-agent-sized, landed.
+- [x] libmpv parity S9/S12a/S12b, post-1.0 gated (`agent/s9s12`): hooks (`engine_hook_add/continue` + `HOOK` 14; `node.c` 69/69) + log tap (`engine_request_log_messages` + `LOG_MESSAGE` 15; `node.c` 95/95) + custom protocols (`engine_stream_cb_add_ro` + AVIO bridge; `node.c` 117/117) — full §7 matrix green per slice; `ENGINE_API_VERSION` stays 0.7.
+- [x] libmpv parity S10, post-1.0 gated (`agent/s9s12`, gate `04-decisions.md` 2026-10-10 async): 6 externs + reply events 16–18 (`core/src/async_req.rs` + `EventBus` reservation + `AsyncReplyData`/`GetPropertyReplyData`); Rust unit per layer + `node.c` +81 (198/198); full §7 matrix green.
 - [x] Design docs: audio (`08`), subtitles (`10`), Tier-1 fallback (`14`), ecosystem verdicts (`04-decisions.md` 2026-10) — landed, no code.
 
 ## IN PROGRESS
