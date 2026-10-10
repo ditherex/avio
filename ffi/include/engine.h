@@ -102,6 +102,10 @@
 
 #define ENGINE_PROPERTY_AUDIO_CODEC 12
 
+#define ENGINE_PROPERTY_PLAYLIST_POS 13
+
+#define ENGINE_PROPERTY_PLAYLIST_COUNT 14
+
 /**
  * Playback state discriminants, exposed to C as `ENGINE_STATE_*` `#define`s.
  * Returned by `engine_state`; order matches `PlaybackState::to_c_code`.
@@ -132,9 +136,9 @@ typedef enum EngineBackend {
 
 /**
  * Declared value type of a property (mpv `mpv_format` analog, scoped to
- * ABI 0.6).
+ * ABI 0.7).
  *
- * `INT64`/`NODE` are reserved for the 0.7/0.8 playlist/track-list work and
+ * `INT64`/`NODE` are reserved for the 0.8 playlist/track-list work and
  * have no producers yet; `OSD_STRING` is reserved for display-prettified
  * strings (parity verified on a real file later).
  */
@@ -313,9 +317,60 @@ int engine_renderer_ready(const struct engine_ctx *ctx);
  * is attempted first and falls back to software if unavailable (mpv
  * `--hwdec=auto` behaviour), emitting a `ENGINE_EVENT_WARNING` on fallback.
  *
+ * Playlist bookkeeping (ABI 0.7, mpv `loadfile` default `replace`): an empty
+ * queue gains the path at index 0; otherwise the current entry is replaced
+ * in place (the queue never grows across repeated direct loads, and
+ * `playlist-pos` keeps pointing at what is playing).
+ *
  * Returns 0 on success, a negative error code on failure.
  */
 int engine_load_file(struct engine_ctx *ctx, const char *path);
+
+/**
+ * Append `path` to the play queue (mpv `loadfile … append`).
+ *
+ * Never interrupts playback. Returns the new entry's index (>= 0), or a
+ * negative error code: `-100` on null ctx / null path, `-5` on non-UTF-8 or
+ * empty path (an entry that can never open is queue poison — rejected here).
+ */
+int engine_playlist_append(struct engine_ctx *ctx, const char *path);
+
+/**
+ * Load + auto-play the next entry relative to the current position
+ * (mpv `playlist-next`).
+ *
+ * From an empty queue: `-6` (`NotFound`, "playlist is empty"). Already at
+ * the last entry: `-5` (`InvalidState`, "already at last playlist entry") —
+ * the two cases need different consumer recovery, so they get different
+ * codes. On success returns 0; when the target fails to open, returns the
+ * `load_path` code and the queue position has still moved (recovery is
+ * `prev`, not retry).
+ */
+int engine_playlist_next(struct engine_ctx *ctx);
+
+/**
+ * Load + auto-play the previous entry relative to the current position
+ * (mpv `playlist-prev`). Error codes mirror [`engine_playlist_next`].
+ */
+int engine_playlist_prev(struct engine_ctx *ctx);
+
+/**
+ * Stop playback, drop the session, empty the queue (mpv `playlist-clear`).
+ *
+ * Always returns 0 — even with no session and an empty queue (idempotent).
+ * Observed `playlist-pos`/`playlist-count` flush to `-1`/`0`.
+ */
+int engine_playlist_clear(struct engine_ctx *ctx);
+
+/**
+ * Path of entry `index` as a malloc'd NUL-terminated string (the 0.6 getter
+ * contract: caller frees with `engine_free`).
+ *
+ * Returns 0 on success, or a negative error code: `-100` on null ctx,
+ * `-5` (`InvalidState`) on null `out`, `-6` (`NotFound`) when `index` is
+ * `< 0` or `>=` the queue length.
+ */
+int engine_playlist_get(const struct engine_ctx *ctx, int index, char **out);
 
 /**
  * Start or resume playback.
@@ -366,7 +421,8 @@ int engine_state(const struct engine_ctx *ctx);
  * Read a property by name.
  *
  * Supported names: `"position"` / `"time-pos"`, `"duration"`, `"state"`,
- * `"volume"`, `"speed"` / `"playback-speed"`, `"mute"`.
+ * `"volume"`, `"speed"` / `"playback-speed"`, `"mute"`,
+ * `"playlist-pos"`, `"playlist-count"`.
  *
  * String-typed properties (`"filename"`, `"path"`, `"media-title"`,
  * `"format"`, `"video-codec"`, `"audio-codec"`) are NOT double-readable:
@@ -391,7 +447,8 @@ double engine_get_property(const struct engine_ctx *ctx, const char *property_na
  * `ENGINE_EVENT_PROPERTY_CHANGED` event (mpv `reply_userdata`). `property_name`
  * is one of: `"position"` / `"time-pos"`, `"duration"`, `"state"`,
  * `"volume"`, `"speed"` / `"playback-speed"`, `"mute"`, `"filename"`,
- * `"path"`, `"media-title"`, `"format"`, `"video-codec"`, `"audio-codec"`.
+ * `"path"`, `"media-title"`, `"format"`, `"video-codec"`, `"audio-codec"`,
+ * `"playlist-pos"`, `"playlist-count"`.
  * String-typed properties observe as a constant 0.0 placeholder (events stay
  * `f64`); read their text with `engine_get_property_string`. The observer receives an
  * initial event with the current value, then an event on every subsequent
@@ -444,6 +501,10 @@ int engine_set_property(struct engine_ctx *ctx, const char *property_name, doubl
  * | `seek <seconds>`              | Seek to absolute position                      |
  * | `seek <seconds> relative`     | Seek relative to current position              |
  * | `stop`                        | Pause and seek to 0                            |
+ * | `playlist-next`               | Load + auto-play the next queue entry          |
+ * | `playlist-prev`               | Load + auto-play the previous queue entry      |
+ * | `playlist-clear`              | Stop playback and empty the queue              |
+ * | `loadfile <path> [append]`    | Load `path` (replace current) or queue it      |
  *
  * `cycle` is deliberately scoped to the two *flag* properties (pause, mute).
  * mpv's range-cycle semantics for numeric properties (e.g. `cycle volume`
@@ -567,7 +628,29 @@ void engine_release_frame(struct engine_ctx *ctx, struct engine_frame *frame);
  * Wait for an event, blocking for at most `timeout_seconds`.
  *
  * Writes the event into `*out`. Returns 1 if an event was available, 0 on
- * timeout, negative on error.
+ * timeout, negative on error (-100 on null ctx/out).
+ *
+ * EOF auto-advance (ABI 0.7): the call that dequeues an `EndOfFile` also
+ * performs the playlist advance — when the state is still `Ended` (the
+ * stale-EOF guard, §4c) and a next entry exists, that entry is loaded and
+ * auto-played *before* the `EndOfFile` is mapped into `*out`, so the
+ * consumer-visible sequence is `END_OF_FILE` (entry N) → `FILE_LOADED`
+ * (entry N+1, already `Playing`). This is a documented divergence from mpv
+ * (whose core thread drives the advance; `loadfile.c:2281–2294`): the
+ * one-threading-model rule forbids a background advance thread and the
+ * render thread must never open a demuxer, so the advance executes on the
+ * thread that dequeues the EOF. Consequences, stated plainly:
+ * * **Event delivery drives the advance** — a consumer that only pops frames
+ *   and never drains events sees no advance (the bounded bus already
+ *   requires draining).
+ * * The dequeuing call pays a synchronous demux open (same cost class as
+ *   `engine_load_file`); `timeout == 0` polling callers pay it too.
+ * * An advance target that fails to open leaves state `Error` with an `Error`
+ *   event queued behind the in-hand `EndOfFile` (no skip-broken-entry).
+ * * Frames acquired but not released across an advance hit the pre-existing
+ *   cross-session release hazard (same as an `engine_load_file` reload):
+ *   drain or release all frames before advancing; behaviour on violation is
+ *   best-effort recycle, never memory-unsafety.
  */
 int engine_wait_event(struct engine_ctx *ctx, struct engine_event_t *out, double timeout_seconds);
 

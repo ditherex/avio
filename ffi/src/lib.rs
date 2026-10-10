@@ -719,9 +719,9 @@ pub const ENGINE_PROPERTY_PLAYLIST_POS: i32 = 13; // mpv `playlist-pos`
 pub const ENGINE_PROPERTY_PLAYLIST_COUNT: i32 = 14; // mpv `playlist-count`
 
 /// Declared value type of a property (mpv `mpv_format` analog, scoped to
-/// ABI 0.6).
+/// ABI 0.7).
 ///
-/// `INT64`/`NODE` are reserved for the 0.7/0.8 playlist/track-list work and
+/// `INT64`/`NODE` are reserved for the 0.8 playlist/track-list work and
 /// have no producers yet; `OSD_STRING` is reserved for display-prettified
 /// strings (parity verified on a real file later).
 #[repr(C)]
