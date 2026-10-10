@@ -11,14 +11,29 @@ engine-decode = { path = "../decode" }
 engine-core   = { path = "../core" }
 thiserror     = { workspace = true }
 tracing       = { workspace = true }
+# Interim audible backend (2026-10: cpal + rubato first, native backends after
+# per docs/08-audio-design.md). Optional so default builds never need system
+# audio headers (ALSA) — see the `cpal-output` feature below.
+cpal   = { workspace = true, optional = true }
+rubato = { workspace = true, optional = true }
 
 [features]
 default = []
 # Pass through the decode crate's FFmpeg feature so integration tests can
 # decode real media headlessly (A/V sync round-trip).
 ffmpeg = ["engine-decode/ffmpeg"]
+# Interim audible output: default output device via cpal + device-rate
+# resampling via rubato. DEFAULT OFF — enabling it requires system audio
+# headers at build time (ALSA on Linux).
+cpal-output = ["dep:cpal", "dep:rubato"]
 
 [[test]]
 name = "av_sync_roundtrip"
 # Requires real decoding; skipped entirely without the feature.
 required-features = ["ffmpeg"]
+
+[[test]]
+name = "cpal_probe"
+# Requires the interim audible backend; skipped entirely without the feature.
+# The test itself skips gracefully when no audio device exists (headless VM).
+required-features = ["cpal-output"]

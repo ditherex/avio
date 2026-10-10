@@ -59,6 +59,10 @@ objc2-foundation = "0.3.2"
 # --- Decode ---
 ffmpeg-sys-next = "8.1.0"
 
+# --- Audio (interim audible backend, 2026-10: cpal + rubato first) ---
+cpal = "0.18.2"
+rubato = "5.0.1"
+
 # --- System / C runtime ---
 libc = "0.2.189"
 
