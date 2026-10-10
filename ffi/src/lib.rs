@@ -2271,6 +2271,34 @@ pub extern "C" fn engine_event_name(event_type: u32) -> *const c_char {
     s.as_ptr()
 }
 
+// ── Wall clock (libmpv parity S4) ────────────────────────────────────────────
+
+/// Monotonic microseconds (mpv `mpv_get_time_us`, `client.h:623` analog).
+///
+/// The *global* clock, not the playback position (use `engine_position` for
+/// that). Null ctx ⇒ `-1` — a documented divergence: mpv returns the time
+/// regardless of handle validity, but without a context we report no clock
+/// rather than fabricate instance-independent state.
+#[no_mangle]
+pub extern "C" fn engine_get_time_us(ctx: *const EngineCtx) -> i64 {
+    if ctx.is_null() {
+        return -1;
+    }
+    engine_core::monotonic_us()
+}
+
+/// Monotonic nanoseconds (mpv `mpv_get_time_ns`, `client.h:618` analog).
+///
+/// Same epoch as [`engine_get_time_us`]; equals `us * 1000` ± scheduling
+/// jitter. Null ctx ⇒ `-1` (same divergence as `engine_get_time_us`).
+#[no_mangle]
+pub extern "C" fn engine_get_time_ns(ctx: *const EngineCtx) -> i64 {
+    if ctx.is_null() {
+        return -1;
+    }
+    engine_core::monotonic_ns()
+}
+
 // ── ABI 0.5 tests ────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -2738,6 +2766,31 @@ mod tests {
         assert_eq!(null_name, "avio-engine");
         assert_eq!(engine_client_id(ptr), 1);
         assert_eq!(engine_client_id(std::ptr::null()), 1);
+    }
+
+    // ── libmpv parity S4: wall clock ─────────────────────────────────────
+
+    #[test]
+    fn get_time_units_agree_and_null_ctx_gives_minus_one() {
+        let ctx = bare_ctx();
+        let ptr: *const EngineCtx = &ctx;
+        let us = engine_get_time_us(ptr);
+        let ns = engine_get_time_ns(ptr);
+        // Non-negative (0 is valid: the first read can land in the same
+        // microsecond as the epoch init).
+        assert!(us >= 0, "us clock must be non-negative, got {us}");
+        assert!(ns >= 0, "ns clock must be non-negative, got {ns}");
+        // Same epoch: ns == us*1000 ± scheduling jitter (1 ms bound).
+        assert!(
+            (ns - us * 1000).abs() < 1_000_000,
+            "ns {ns} should match us {us} * 1000 within 1 ms"
+        );
+        // Monotonic across calls.
+        assert!(engine_get_time_us(ptr) >= us);
+        assert!(engine_get_time_ns(ptr) >= ns);
+        // Documented divergence: mpv returns time regardless; we need a ctx.
+        assert_eq!(engine_get_time_us(std::ptr::null()), -1);
+        assert_eq!(engine_get_time_ns(std::ptr::null()), -1);
     }
 
     // ── ABI 0.6 tests ────────────────────────────────────────────────────

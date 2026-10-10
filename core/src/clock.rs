@@ -4,7 +4,28 @@
 //! position. Both the audio and video pipelines are slaved to it.
 
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+/// Process-wide monotonic epoch for the libmpv-parity wall clock
+/// (`mpv_get_time_us` / `mpv_get_time_ns`, `client.h:618/623` analogs).
+///
+/// This is the *global* clock (mpv: "global clock"), not the playback
+/// position — that stays [`MediaClock::now_us`]. One `Instant` per process,
+/// initialised on first read; every read is `epoch.elapsed()`, so the clock
+/// is monotonic and shared by all contexts.
+static BOOT: OnceLock<Instant> = OnceLock::new();
+
+/// Monotonic microseconds since a process-local epoch. Always `>= 0`.
+pub fn monotonic_us() -> i64 {
+    BOOT.get_or_init(Instant::now).elapsed().as_micros() as i64
+}
+
+/// Monotonic nanoseconds since the same epoch as [`monotonic_us`].
+/// Always `>= 0`; equals `monotonic_us() * 1000` ± scheduling jitter.
+pub fn monotonic_ns() -> i64 {
+    BOOT.get_or_init(Instant::now).elapsed().as_nanos() as i64
+}
 
 /// Atomic media clock backed by a monotonic wall clock.
 ///
@@ -122,5 +143,34 @@ impl MediaClock {
 impl Default for MediaClock {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ns_matches_us_within_tolerance() {
+        // Same underlying epoch: ns == us*1000 ± scheduling jitter between
+        // the two reads (1 ms bound is generous — real jitter is ~µs).
+        let us = monotonic_us();
+        let ns = monotonic_ns();
+        assert!(us >= 0, "us clock must be non-negative");
+        assert!(ns >= 0, "ns clock must be non-negative");
+        assert!(
+            (ns - us * 1000).abs() < 1_000_000,
+            "ns {ns} should match us {us} * 1000 within 1 ms"
+        );
+    }
+
+    #[test]
+    fn wall_clock_is_monotonic_non_decreasing() {
+        let a_us = monotonic_us();
+        let a_ns = monotonic_ns();
+        let b_us = monotonic_us();
+        let b_ns = monotonic_ns();
+        assert!(b_us >= a_us, "us went backwards: {a_us} -> {b_us}");
+        assert!(b_ns >= a_ns, "ns went backwards: {a_ns} -> {b_ns}");
     }
 }

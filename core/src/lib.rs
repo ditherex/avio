@@ -31,7 +31,7 @@ pub mod sync;
 
 // ── Re-exports used by sibling crates ──────────────────────────────────────
 
-pub use clock::MediaClock;
+pub use clock::{monotonic_ns, monotonic_us, MediaClock};
 pub use error::EngineError;
 pub use event::{EngineEvent, EventBus, event_name};
 pub use params::PlaybackParams;

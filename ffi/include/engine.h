@@ -737,6 +737,24 @@ int64_t engine_client_id(const struct engine_ctx *_ctx);
  */
 const char *engine_event_name(uint32_t event_type);
 
+/**
+ * Monotonic microseconds (mpv `mpv_get_time_us`, `client.h:623` analog).
+ *
+ * The *global* clock, not the playback position (use `engine_position` for
+ * that). Null ctx ⇒ `-1` — a documented divergence: mpv returns the time
+ * regardless of handle validity, but without a context we report no clock
+ * rather than fabricate instance-independent state.
+ */
+int64_t engine_get_time_us(const struct engine_ctx *ctx);
+
+/**
+ * Monotonic nanoseconds (mpv `mpv_get_time_ns`, `client.h:618` analog).
+ *
+ * Same epoch as [`engine_get_time_us`]; equals `us * 1000` ± scheduling
+ * jitter. Null ctx ⇒ `-1` (same divergence as `engine_get_time_us`).
+ */
+int64_t engine_get_time_ns(const struct engine_ctx *ctx);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus

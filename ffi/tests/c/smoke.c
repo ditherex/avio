@@ -124,5 +124,23 @@ int main(int argc, char **argv)
         CHECK(engine_command_argv(NULL, toggle, 2) == -100, "command_argv null ctx -> -100");
     }
 
+    /* S4 wall clock (libmpv parity rows 13-14): global monotonic clock, not
+     * playback position. Two reads ordered; ns ~= us*1000; null ctx -> -1
+     * (documented divergence: mpv answers regardless of handle). */
+    {
+        int64_t t_us = engine_get_time_us(ctx);
+        int64_t t_ns = engine_get_time_ns(ctx);
+        CHECK(t_us > 0 && t_ns > 0, "wall clock positive (us=%" PRId64 " ns=%" PRId64 ")",
+              t_us, t_ns);
+        int64_t drift = t_ns - t_us * 1000;
+        if (drift < 0)
+            drift = -drift;
+        CHECK(drift < 1000000, "ns ~= us*1000 (drift %" PRId64 " ns < 1ms)", drift);
+        CHECK(engine_get_time_us(ctx) >= t_us, "us non-decreasing");
+        CHECK(engine_get_time_ns(ctx) >= t_ns, "ns non-decreasing");
+        CHECK(engine_get_time_us(NULL) == -1, "null ctx us -> -1");
+        CHECK(engine_get_time_ns(NULL) == -1, "null ctx ns -> -1");
+    }
+
     return finish(ctx, "smoke");
 }
