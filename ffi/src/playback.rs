@@ -51,7 +51,8 @@ use std::time::Duration;
 
 use crossbeam_channel::{bounded, Receiver, Sender};
 use engine_core::{
-    EngineError, EngineEvent, EventBus, MediaClock, PlaybackState, PropertyRegistry,
+    EngineError, EngineEvent, EventBus, MediaClock, PlaybackParams, PlaybackState,
+    PropertyRegistry,
 };
 use engine_decode::{DecodeError, HwFrame, VideoDecoder};
 use parking_lot::Mutex;
@@ -207,6 +208,10 @@ struct Shared {
     /// render thread can compute values without owning the session.
     properties: Arc<Mutex<PropertyRegistry>>,
     duration_us: Option<i64>,
+    /// Mutable playback parameters (volume, speed, mute).
+    /// Written by the C layer via `engine_set_property`; read by the render
+    /// thread for property observation flushes.
+    params: Arc<Mutex<PlaybackParams>>,
 }
 
 // ── Decode source ───────────────────────────────────────────────────────────
@@ -744,11 +749,12 @@ impl RenderThread {
             return;
         }
         let state = *self.shared.state.lock();
+        let params = self.shared.params.lock().clone();
         let changes = self
             .shared
             .properties
             .lock()
-            .pump(&self.clock, &state, self.shared.duration_us);
+            .pump(&self.clock, &state, self.shared.duration_us, &params);
         for change in changes {
             self.shared.event_bus.push(EngineEvent::PropertyChanged {
                 id: change.id,
@@ -908,6 +914,7 @@ impl PlaybackSession {
         duration_us: Option<i64>,
         interrupt: Arc<AtomicBool>,
         clock: Arc<MediaClock>,
+        params: Arc<Mutex<PlaybackParams>>,
     ) -> Self {
         let (frame_tx, frame_rx) = bounded(8);
         let (ctrl_tx, ctrl_rx) = bounded(8);
@@ -924,6 +931,7 @@ impl PlaybackSession {
             clock,
             properties,
             duration_us,
+            params,
         });
 
         Self {
@@ -1166,6 +1174,7 @@ mod tests {
             Some(1_000_000),
             Arc::new(AtomicBool::new(false)),
             Arc::new(MediaClock::new()),
+            Arc::new(Mutex::new(PlaybackParams::default())),
         );
 
         session.set_playing(true);
@@ -1258,6 +1267,7 @@ mod tests {
             Some(1_000_000),
             Arc::new(AtomicBool::new(false)),
             Arc::new(MediaClock::new()),
+            Arc::new(Mutex::new(PlaybackParams::default())),
         );
 
         session.set_playing(true);
@@ -1390,6 +1400,7 @@ mod tests {
             Some(1_000_000),
             Arc::new(AtomicBool::new(false)),
             Arc::clone(&clock),
+            Arc::new(Mutex::new(PlaybackParams::default())),
         );
 
         session.set_playing(true);
@@ -1470,6 +1481,7 @@ mod tests {
             Some(1_000_000),
             Arc::new(AtomicBool::new(false)),
             Arc::new(MediaClock::new()),
+            Arc::new(Mutex::new(PlaybackParams::default())),
         );
 
         session.set_playing(true);
@@ -1560,6 +1572,7 @@ mod tests {
             Some(1_000_000),
             Arc::new(AtomicBool::new(false)),
             Arc::clone(&clock),
+            Arc::new(Mutex::new(PlaybackParams::default())),
         );
 
         session.set_playing(true);
@@ -1658,6 +1671,7 @@ mod tests {
             Some(1_000_000),
             Arc::new(AtomicBool::new(false)),
             Arc::clone(&clock),
+            Arc::new(Mutex::new(PlaybackParams::default())),
         );
 
         session.set_playing(true);
@@ -1743,6 +1757,7 @@ mod tests {
             Some(1_000_000),
             Arc::new(AtomicBool::new(false)),
             Arc::clone(&clock),
+            Arc::new(Mutex::new(PlaybackParams::default())),
         );
 
         session.set_playing(true);
@@ -1819,6 +1834,7 @@ mod tests {
             Some(1_000_000),
             Arc::clone(&interrupt),
             Arc::new(MediaClock::new()),
+            Arc::new(Mutex::new(PlaybackParams::default())),
         );
 
         session.set_playing(true);

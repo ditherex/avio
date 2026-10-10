@@ -84,6 +84,12 @@
 
 #define ENGINE_PROPERTY_STATE 3
 
+#define ENGINE_PROPERTY_VOLUME 4
+
+#define ENGINE_PROPERTY_SPEED 5
+
+#define ENGINE_PROPERTY_MUTE 6
+
 /**
  * Playback state discriminants, exposed to C as `ENGINE_STATE_*` `#define`s.
  * Returned by `engine_state`; order matches `PlaybackState::to_c_code`.
@@ -320,11 +326,30 @@ double engine_duration(const struct engine_ctx *ctx);
 int engine_state(const struct engine_ctx *ctx);
 
 /**
+ * Read a property by name.
+ *
+ * Supported names: `"position"` / `"time-pos"`, `"duration"`, `"state"`,
+ * `"volume"`, `"speed"` / `"playback-speed"`, `"mute"`.
+ *
+ * Returns the value on success, or -1.0 when the property is unavailable
+ * (null ctx, null/unparseable name, no file loaded for position/duration,
+ * unknown name).
+ *
+ * The per-property helpers (`engine_position`, `engine_duration`,
+ * `engine_state`) remain available for existing consumers.
+ *
+ * **Null-safe from the start** (mpv `mpv_get_property` returns
+ * `MPV_ERROR_INVALID_PARAMETER` for a null ctx); do not use `.expect()` here.
+ */
+double engine_get_property(const struct engine_ctx *ctx, const char *property_name);
+
+/**
  * Register an observer for a property (mpv `mpv_observe_property` analog).
  *
  * `id` is an opaque caller-chosen value that is echoed back on every
  * `ENGINE_EVENT_PROPERTY_CHANGED` event (mpv `reply_userdata`). `property_name`
- * is one of: `"position"`, `"duration"`, `"state"`. The observer receives an
+ * is one of: `"position"` / `"time-pos"`, `"duration"`, `"state"`,
+ * `"volume"`, `"speed"` / `"playback-speed"`, `"mute"`. The observer receives an
  * initial event with the current value, then an event on every subsequent
  * change. Events are delivered over the same bounded bus as `engine_wait_event`.
  *
@@ -341,6 +366,52 @@ int engine_observe_property(struct engine_ctx *ctx, uint64_t id, const char *pro
  * `ctx` is NULL.
  */
 int engine_unobserve_property(struct engine_ctx *ctx, uint64_t id);
+
+/**
+ * Set a property by name.
+ *
+ * Supported writable properties:
+ * - `"volume"` — soft volume 0.0–200.0, default 100.0 (mpv `volume`)
+ * - `"speed"` / `"playback-speed"` — playback rate 0.01–100.0 (mpv `speed`)
+ * - `"mute"` — 0.0 = unmuted, non-zero = muted (mpv `mute`)
+ * - `"pause"` — 0.0 = play, non-zero = pause (alias; calls `do_play`/`do_pause`)
+ *
+ * Returns 0 on success, or a negative error code:
+ *   -5  ENGINE_ERR_INVALID_STATE  (e.g. set pause with no file loaded)
+ *   -6  ENGINE_ERR_NOT_FOUND      (unknown property name)
+ * -100  out-of-range value, or null ctx
+ *
+ * mpv reference: `mpv_set_property`, `player/client.c:1311`;
+ * property table `player/command.c:4609–4693`.
+ */
+int engine_set_property(struct engine_ctx *ctx, const char *property_name, double value);
+
+/**
+ * Execute a command from a string (mpv `mpv_command_string` analog).
+ *
+ * Supported commands (same spelling as mpv):
+ *
+ * | Command                        | Effect                                         |
+ * |-------------------------------|------------------------------------------------|
+ * | `cycle pause`                 | Toggle play ↔ pause                            |
+ * | `cycle mute`                  | Toggle mute on/off                             |
+ * | `set <property> <value>`      | Set a property (via `set_property`)            |
+ * | `add <property> <delta>`      | Add delta to a numeric property                |
+ * | `seek <seconds>`              | Seek to absolute position                      |
+ * | `seek <seconds> relative`     | Seek relative to current position              |
+ * | `stop`                        | Pause and seek to 0                            |
+ *
+ * `cycle` is deliberately scoped to the two *flag* properties (pause, mute).
+ * mpv's range-cycle semantics for numeric properties (e.g. `cycle volume`
+ * stepping through [min,max]) need per-property cycle ranges our ABI does not
+ * define yet — return `NotFound` rather than fake a 0↔1 toggle.
+ *
+ * Returns 0 on success, negative error code on failure.
+ *
+ * mpv reference: `mpv_command_string` → `mp_input_parse_cmd` →
+ * `run_command`; command table at `command.c:7485`.
+ */
+int engine_command(struct engine_ctx *ctx, const char *command);
 
 /**
  * Acquire the next presentable frame.

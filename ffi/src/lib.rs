@@ -28,7 +28,7 @@ use crossbeam_channel::Sender;
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 
-use engine_core::{EngineError, EventBus, PlaybackState, PropertyKind, PropertyRegistry};
+use engine_core::{EngineError, EventBus, PlaybackParams, PlaybackState, PropertyKind, PropertyRegistry};
 
 mod playback;
 
@@ -41,7 +41,7 @@ use playback::PlaybackSession;
 ///
 /// Format: `(major << 16) | minor`
 #[no_mangle]
-pub static ENGINE_API_VERSION: u32 = (0 << 16) | 4; // 0.4 — pre-stable
+pub static ENGINE_API_VERSION: u32 = (0 << 16) | 5; // 0.5
 
 // ── Backend selector ────────────────────────────────────────────────────────
 
@@ -97,6 +97,10 @@ pub struct EngineCtx {
     /// with the render thread so position ticks flush while playing, and
     /// flushed directly by the state-mutating FFI functions.
     properties: Arc<Mutex<PropertyRegistry>>,
+    /// Mutable playback parameters (volume, speed, mute).
+    /// Shared with the render thread's `Shared` so both sides see the same
+    /// values.
+    params: Arc<Mutex<PlaybackParams>>,
     /// Phase 1: optional libplacebo render pipeline (Vulkan backend). The
     /// handle is moved into the render thread at `engine_play` so the pipeline
     /// is dropped on that thread.
@@ -118,6 +122,7 @@ impl EngineCtx {
             clock: Arc::new(engine_core::MediaClock::new()),
             session: None,
             properties: Arc::new(Mutex::new(PropertyRegistry::new())),
+            params: Arc::new(Mutex::new(PlaybackParams::default())),
             #[cfg(feature = "libplacebo")]
             render: Mutex::new(None),
             #[cfg(feature = "libplacebo")]
@@ -142,10 +147,11 @@ impl EngineCtx {
         }
         let duration_us = self.session.as_ref().and_then(|s| s.duration_us);
         let state = *self.state.lock();
+        let params = self.params.lock().clone();
         let changes = self
             .properties
             .lock()
-            .pump(&self.clock, &state, duration_us);
+            .pump(&self.clock, &state, duration_us, &params);
         for change in changes {
             self.event_bus
                 .push(engine_core::EngineEvent::PropertyChanged {
@@ -153,6 +159,291 @@ impl EngineCtx {
                     kind: change.kind,
                     value: change.value,
                 });
+        }
+    }
+
+    /// Read a property by name as `f64` (no FFI, no C strings). `None` when
+    /// unavailable (unknown name, or no session for position/duration).
+    fn property(&self, name: &str) -> Option<f64> {
+        let kind = PropertyKind::from_name(name)?;
+        if matches!(kind, PropertyKind::Position | PropertyKind::Duration)
+            && self.session.is_none()
+        {
+            return None;
+        }
+        let duration_us = self.session.as_ref().and_then(|s| s.duration_us);
+        Some(engine_core::value_for(
+            kind,
+            &self.clock,
+            &self.state.lock(),
+            duration_us,
+            &self.params.lock(),
+        ))
+    }
+
+    /// Body of `engine_play`. Never re-enters the extern surface.
+    /// Requires `&mut self` (spawns session threads / moves the pipeline).
+    fn do_play(&mut self) -> c_int {
+        let state = *self.state.lock();
+        if !state.can_play() {
+            let err = EngineError::InvalidState(format!("cannot play in state {state}"));
+            self.set_error(&err);
+            return err.c_code();
+        }
+        if self.session.is_none() {
+            let err = EngineError::InvalidState("no file loaded".into());
+            self.set_error(&err);
+            return err.c_code();
+        }
+
+        let session = self.session.as_ref().expect("checked above");
+        if state == PlaybackState::Ended {
+            // Replay from the start.
+            self.clock.seek(Duration::ZERO);
+            session.set_seek_target(0);
+            session.send_seek(0);
+        } else if state == PlaybackState::Seeking {
+            // Mid-seek play: leave the clock frozen at the seek target. The first
+            // post-seek frame unpauses and re-anchors it, so playback resumes from
+            // the seek target once the seek completes (mpv resumes from
+            // `last_seek_pts` after `mp_seek`).
+        } else {
+            match self.clock.now() {
+                Some(_) => self.clock.resume(),
+                None => self.clock.start(Duration::ZERO),
+            }
+        }
+
+        session.set_playing(true);
+        *self.state.lock() = PlaybackState::Playing;
+        session.wake_threads();
+
+        // First play: move the render pipeline (if any) into the render thread and
+        // spawn the workers.
+        let session = self.session.as_mut().expect("checked above");
+        #[cfg(feature = "libplacebo")]
+        session.attach_pipeline(self.render.lock().take());
+        session.spawn();
+        self.flush_properties();
+        0
+    }
+
+    /// Body of `engine_pause`. `&self` is enough (locks internally).
+    fn do_pause(&self) -> c_int {
+        let state = *self.state.lock();
+        if !state.can_pause() {
+            let err = EngineError::InvalidState(format!("cannot pause in state {state}"));
+            self.set_error(&err);
+            return err.c_code();
+        }
+        self.clock.pause();
+        *self.state.lock() = PlaybackState::Paused;
+        if let Some(session) = &self.session {
+            session.set_playing(false);
+            session.wake_threads();
+        }
+        self.flush_properties();
+        0
+    }
+
+    /// Body of `engine_seek`. `&self` is enough (locks internally).
+    fn do_seek(&self, seconds: f64) -> c_int {
+        let state = *self.state.lock();
+        if !state.can_seek() {
+            let err = EngineError::InvalidState(format!("cannot seek in state {state}"));
+            self.set_error(&err);
+            return err.c_code();
+        }
+        let Some(session) = &self.session else {
+            let err = EngineError::InvalidState("no file loaded".into());
+            self.set_error(&err);
+            return err.c_code();
+        };
+
+        let target_us = crate::playback::clamp_seek_us(
+            seconds,
+            self.session.as_ref().and_then(|s| s.duration_us),
+        );
+        // Freeze the clock at the target for the duration of the seek. mpv reports
+        // `last_seek_pts` (the target) as position while seeking and only advances
+        // it once the first post-seek frame is displayed (`get_playback_time`,
+        // `playloop.c:550-552`); without the freeze the runaway clock would report
+        // a position past the target by the time the seek completes.
+        self.clock.seek(Duration::from_micros(target_us.max(0) as u64));
+        self.clock.pause();
+        session.set_seek_target(target_us);
+        *self.state.lock() = PlaybackState::Seeking;
+        // Gate the render thread's pacing until the seek's flush marker is
+        // processed (see `Shared::seek_in_flight`): pre-seek frames past the
+        // frozen clock must be discarded, not paced.
+        session.begin_seek();
+        session.send_seek(target_us);
+        self.flush_properties();
+        0
+    }
+
+    /// Set a property by name (no FFI, no C strings). Returns the ABI error code (0 on success).
+    /// Flushes observers so `PropertyChanged` events fire immediately, like mpv.
+    ///
+    /// `&mut self` (not `&self`): the `"pause"` alias delegates to `do_play`,
+    /// which spawns/attaches the session threads.
+    fn set_property(&mut self, name: &str, value: f64) -> c_int {
+        match name {
+            "volume" => {
+                if !(0.0..=200.0).contains(&value) {
+                    let e = EngineError::Other(anyhow::anyhow!("volume out of range [0, 200]"));
+                    self.set_error(&e);
+                    return e.c_code();
+                }
+                self.params.lock().volume = value;
+                self.flush_properties();
+                0
+            }
+            "speed" | "playback-speed" => {
+                if !(0.01..=100.0).contains(&value) {
+                    let e = EngineError::Other(anyhow::anyhow!("speed out of range [0.01, 100]"));
+                    self.set_error(&e);
+                    return e.c_code();
+                }
+                self.params.lock().speed = value;
+                // Apply immediately to the clock so position advances at the new
+                // rate (mirrors mpv `mp_property_playback_speed` →
+                // `handle_playback_time`, `player/command.c`).
+                self.clock.set_rate(value);
+                self.flush_properties();
+                0
+            }
+            "mute" => {
+                self.params.lock().mute = value != 0.0;
+                self.flush_properties();
+                0
+            }
+            "pause" => {
+                // Alias for the `pause` property: non-zero pauses, 0 plays.
+                // Delegates to the internal methods so the state machine and clock
+                // update identically to `engine_pause`/`engine_play` — and does NOT
+                // re-enter the extern surface (see Step 6½).
+                if value != 0.0 {
+                    self.do_pause()
+                } else {
+                    self.do_play()
+                }
+            }
+            _ => {
+                // Read-only or unknown.
+                let e =
+                    EngineError::NotFound(format!("property '{name}' is read-only or unknown"));
+                self.set_error(&e);
+                e.c_code()
+            }
+        }
+    }
+
+    /// Parse and run a command string (no FFI). Returns the ABI error code.
+    fn command(&mut self, cmd: &str) -> c_int {
+        // Tokenise: split on ASCII whitespace, same as mpv's `bstr_split_tok`.
+        let tokens: Vec<&str> = cmd.split_ascii_whitespace().collect();
+        if tokens.is_empty() {
+            return 0; // no-op, matches mpv behaviour on empty string
+        }
+
+        match tokens[0] {
+            "cycle" if tokens.len() == 2 => match tokens[1] {
+                "pause" => {
+                    // Same decision tree as mpv's `cycle` on a flag property.
+                    let state = *self.state.lock();
+                    if state.can_pause() {
+                        self.do_pause()
+                    } else if state.can_play() {
+                        self.do_play()
+                    } else {
+                        0 // no-op in Idle/Loading/Error
+                    }
+                }
+                "mute" => {
+                    let cur = self.property("mute").unwrap_or(0.0);
+                    self.set_property("mute", if cur == 0.0 { 1.0 } else { 0.0 })
+                }
+                other => {
+                    // mpv's numeric `cycle` uses per-property cycle ranges
+                    // (min/step/max, `m_option.c`); not defined in our ABI yet.
+                    let e = EngineError::NotFound(format!(
+                        "cycle: '{other}' is not a flag property"
+                    ));
+                    self.set_error(&e);
+                    e.c_code()
+                }
+            },
+
+            "set" if tokens.len() == 3 => {
+                let prop_val: f64 = match tokens[2].parse() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        let e = EngineError::InvalidState(format!(
+                            "set: '{}' is not a valid number",
+                            tokens[2]
+                        ));
+                        self.set_error(&e);
+                        return e.c_code();
+                    }
+                };
+                self.set_property(tokens[1], prop_val)
+            }
+
+            "add" if tokens.len() == 3 => {
+                let delta: f64 = match tokens[2].parse() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        let e = EngineError::InvalidState(format!(
+                            "add: '{}' is not a valid number",
+                            tokens[2]
+                        ));
+                        self.set_error(&e);
+                        return e.c_code();
+                    }
+                };
+                // Read current → add delta → write back (mpv `cmd_add`).
+                let Some(cur) = self.property(tokens[1]) else {
+                    let e = EngineError::NotFound(format!(
+                        "add: property '{}' unavailable",
+                        tokens[1]
+                    ));
+                    self.set_error(&e);
+                    return e.c_code();
+                };
+                self.set_property(tokens[1], cur + delta)
+            }
+
+            "seek" if tokens.len() >= 2 => {
+                let secs: f64 = match tokens[1].parse() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        let e = EngineError::InvalidState("seek: invalid seconds".into());
+                        self.set_error(&e);
+                        return e.c_code();
+                    }
+                };
+                let relative = tokens.get(2).map(|t| *t == "relative").unwrap_or(false);
+                let target = if relative {
+                    (self.property("position").unwrap_or(0.0) + secs).max(0.0)
+                } else {
+                    secs
+                };
+                self.do_seek(target)
+            }
+
+            "stop" => {
+                // Pause + seek to 0 (mpv `cmd_stop`: sets `stop_play = PT_STOP`,
+                // which flushes the queue and seeks to 0; `command.c:7556`).
+                self.do_pause();
+                self.do_seek(0.0)
+            }
+
+            other => {
+                let e = EngineError::NotFound(format!("unknown command '{other}'"));
+                self.set_error(&e);
+                e.c_code()
+            }
         }
     }
 }
@@ -218,6 +509,10 @@ pub const ENGINE_EVENT_PROPERTY_CHANGED: u32 = 8;
 pub const ENGINE_PROPERTY_POSITION: i32 = 1;
 pub const ENGINE_PROPERTY_DURATION: i32 = 2;
 pub const ENGINE_PROPERTY_STATE: i32 = 3;
+// --- new in ABI 0.5 ---
+pub const ENGINE_PROPERTY_VOLUME: i32 = 4; // mpv `volume`
+pub const ENGINE_PROPERTY_SPEED: i32 = 5; // mpv `speed` / `playback-speed`
+pub const ENGINE_PROPERTY_MUTE: i32 = 6; // mpv `mute`
 
 /// Playback state discriminants, exposed to C as `ENGINE_STATE_*` `#define`s.
 /// Returned by `engine_state`; order matches `PlaybackState::to_c_code`.
@@ -521,6 +816,7 @@ pub unsafe extern "C" fn engine_load_file(ctx: *mut EngineCtx, path: *const c_ch
         duration_us,
         interrupt,
         Arc::clone(&ctx.clock),
+        Arc::clone(&ctx.params),
     ));
 
     // New file → position 0, paused (mpv resets `playback_pts` on file load,
@@ -554,69 +850,19 @@ pub unsafe extern "C" fn engine_load_file(ctx: *mut EngineCtx, path: *const c_ch
 /// across pause/resume. Playing from `Ended` restarts from the beginning.
 #[no_mangle]
 pub unsafe extern "C" fn engine_play(ctx: *mut EngineCtx) -> c_int {
-    let ctx = unsafe { ctx.as_mut() }.expect("engine_play: null ctx");
-    let state = *ctx.state.lock();
-    if !state.can_play() {
-        let err = EngineError::InvalidState(format!("cannot play in state {state}"));
-        ctx.set_error(&err);
-        return err.c_code();
-    }
-    if ctx.session.is_none() {
-        let err = EngineError::InvalidState("no file loaded".into());
-        ctx.set_error(&err);
-        return err.c_code();
-    }
-
-    let session = ctx.session.as_ref().expect("checked above");
-    if state == PlaybackState::Ended {
-        // Replay from the start.
-        ctx.clock.seek(Duration::ZERO);
-        session.set_seek_target(0);
-        session.send_seek(0);
-    } else if state == PlaybackState::Seeking {
-        // Mid-seek play: leave the clock frozen at the seek target. The first
-        // post-seek frame unpauses and re-anchors it, so playback resumes from
-        // the seek target once the seek completes (mpv resumes from
-        // `last_seek_pts` after `mp_seek`).
-    } else {
-        match ctx.clock.now() {
-            Some(_) => ctx.clock.resume(),
-            None => ctx.clock.start(Duration::ZERO),
-        }
-    }
-
-    session.set_playing(true);
-    *ctx.state.lock() = PlaybackState::Playing;
-    session.wake_threads();
-
-    // First play: move the render pipeline (if any) into the render thread and
-    // spawn the workers.
-    let session = ctx.session.as_mut().expect("checked above");
-    #[cfg(feature = "libplacebo")]
-    session.attach_pipeline(ctx.render.lock().take());
-    session.spawn();
-    ctx.flush_properties();
-    0
+    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+        return -100;
+    };
+    ctx.do_play()
 }
 
 /// Pause playback. A no-op if already paused.
 #[no_mangle]
 pub unsafe extern "C" fn engine_pause(ctx: *mut EngineCtx) -> c_int {
-    let ctx = unsafe { ctx.as_ref() }.expect("engine_pause: null ctx");
-    let state = *ctx.state.lock();
-    if !state.can_pause() {
-        let err = EngineError::InvalidState(format!("cannot pause in state {state}"));
-        ctx.set_error(&err);
-        return err.c_code();
-    }
-    ctx.clock.pause();
-    *ctx.state.lock() = PlaybackState::Paused;
-    if let Some(session) = &ctx.session {
-        session.set_playing(false);
-        session.wake_threads();
-    }
-    ctx.flush_properties();
-    0
+    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+        return -100;
+    };
+    ctx.do_pause()
 }
 
 /// Seek to `seconds` from the beginning of the file.
@@ -626,39 +872,10 @@ pub unsafe extern "C" fn engine_pause(ctx: *mut EngineCtx) -> c_int {
 /// frame is rendered. Pre-seek frames still in the pipeline are discarded.
 #[no_mangle]
 pub unsafe extern "C" fn engine_seek(ctx: *mut EngineCtx, seconds: c_double) -> c_int {
-    let ctx = unsafe { ctx.as_ref() }.expect("engine_seek: null ctx");
-    let state = *ctx.state.lock();
-    if !state.can_seek() {
-        let err = EngineError::InvalidState(format!("cannot seek in state {state}"));
-        ctx.set_error(&err);
-        return err.c_code();
-    }
-    let Some(session) = &ctx.session else {
-        let err = EngineError::InvalidState("no file loaded".into());
-        ctx.set_error(&err);
-        return err.c_code();
+    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+        return -100;
     };
-
-    let target_us = crate::playback::clamp_seek_us(
-        seconds,
-        ctx.session.as_ref().and_then(|s| s.duration_us),
-    );
-    // Freeze the clock at the target for the duration of the seek. mpv reports
-    // `last_seek_pts` (the target) as position while seeking and only advances
-    // it once the first post-seek frame is displayed (`get_playback_time`,
-    // `playloop.c:550-552`); without the freeze the runaway clock would report
-    // a position past the target by the time the seek completes.
-    ctx.clock.seek(Duration::from_micros(target_us.max(0) as u64));
-    ctx.clock.pause();
-    session.set_seek_target(target_us);
-    *ctx.state.lock() = PlaybackState::Seeking;
-    // Gate the render thread's pacing until the seek's flush marker is
-    // processed (see `Shared::seek_in_flight`): pre-seek frames past the
-    // frozen clock must be discarded, not paced.
-    session.begin_seek();
-    session.send_seek(target_us);
-    ctx.flush_properties();
-    0
+    ctx.do_seek(seconds)
 }
 
 // ── Property queries ─────────────────────────────────────────────────────────
@@ -682,6 +899,7 @@ pub unsafe extern "C" fn engine_position(ctx: *const EngineCtx) -> c_double {
         &ctx.clock,
         &ctx.state.lock(),
         session.duration_us,
+        &ctx.params.lock(),
     )
 }
 
@@ -700,6 +918,7 @@ pub unsafe extern "C" fn engine_duration(ctx: *const EngineCtx) -> c_double {
         &ctx.clock,
         &ctx.state.lock(),
         session.duration_us,
+        &ctx.params.lock(),
     )
 }
 
@@ -711,14 +930,56 @@ pub unsafe extern "C" fn engine_state(ctx: *const EngineCtx) -> c_int {
     let Some(ctx) = (unsafe { ctx.as_ref() }) else {
         return -1;
     };
-    engine_core::value_for(PropertyKind::State, &ctx.clock, &ctx.state.lock(), None) as c_int
+    engine_core::value_for(
+        PropertyKind::State,
+        &ctx.clock,
+        &ctx.state.lock(),
+        None,
+        &ctx.params.lock(),
+    ) as c_int
+}
+
+/// Read a property by name.
+///
+/// Supported names: `"position"` / `"time-pos"`, `"duration"`, `"state"`,
+/// `"volume"`, `"speed"` / `"playback-speed"`, `"mute"`.
+///
+/// Returns the value on success, or -1.0 when the property is unavailable
+/// (null ctx, null/unparseable name, no file loaded for position/duration,
+/// unknown name).
+///
+/// The per-property helpers (`engine_position`, `engine_duration`,
+/// `engine_state`) remain available for existing consumers.
+///
+/// **Null-safe from the start** (mpv `mpv_get_property` returns
+/// `MPV_ERROR_INVALID_PARAMETER` for a null ctx); do not use `.expect()` here.
+#[no_mangle]
+pub unsafe extern "C" fn engine_get_property(
+    ctx: *const EngineCtx,
+    property_name: *const c_char,
+) -> c_double {
+    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+        return -1.0;
+    };
+    if property_name.is_null() {
+        return -1.0;
+    }
+
+    let name = match unsafe { CStr::from_ptr(property_name) }.to_str() {
+        Ok(n) => n,
+        Err(_) => return -1.0,
+    };
+
+    // Delegate to the internal, non-FFI reader (Step 6½ uses it too).
+    ctx.property(name).unwrap_or(-1.0)
 }
 
 /// Register an observer for a property (mpv `mpv_observe_property` analog).
 ///
 /// `id` is an opaque caller-chosen value that is echoed back on every
 /// `ENGINE_EVENT_PROPERTY_CHANGED` event (mpv `reply_userdata`). `property_name`
-/// is one of: `"position"`, `"duration"`, `"state"`. The observer receives an
+/// is one of: `"position"` / `"time-pos"`, `"duration"`, `"state"`,
+/// `"volume"`, `"speed"` / `"playback-speed"`, `"mute"`. The observer receives an
 /// initial event with the current value, then an event on every subsequent
 /// change. Events are delivered over the same bounded bus as `engine_wait_event`.
 ///
@@ -770,6 +1031,95 @@ pub unsafe extern "C" fn engine_unobserve_property(ctx: *mut EngineCtx, id: u64)
         return EngineError::InvalidState("null ctx".into()).c_code();
     };
     ctx.properties.lock().unobserve(id) as c_int
+}
+
+/// Set a property by name.
+///
+/// Supported writable properties:
+/// - `"volume"` — soft volume 0.0–200.0, default 100.0 (mpv `volume`)
+/// - `"speed"` / `"playback-speed"` — playback rate 0.01–100.0 (mpv `speed`)
+/// - `"mute"` — 0.0 = unmuted, non-zero = muted (mpv `mute`)
+/// - `"pause"` — 0.0 = play, non-zero = pause (alias; calls `do_play`/`do_pause`)
+///
+/// Returns 0 on success, or a negative error code:
+///   -5  ENGINE_ERR_INVALID_STATE  (e.g. set pause with no file loaded)
+///   -6  ENGINE_ERR_NOT_FOUND      (unknown property name)
+/// -100  out-of-range value, or null ctx
+///
+/// mpv reference: `mpv_set_property`, `player/client.c:1311`;
+/// property table `player/command.c:4609–4693`.
+#[no_mangle]
+pub unsafe extern "C" fn engine_set_property(
+    ctx: *mut EngineCtx,
+    property_name: *const c_char,
+    value: c_double,
+) -> c_int {
+    // A null ctx cannot be reported through `set_error`; return the code.
+    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+        return -100;
+    };
+    if property_name.is_null() {
+        let e = EngineError::Other(anyhow::anyhow!("null property name"));
+        ctx.set_error(&e);
+        return e.c_code();
+    }
+
+    let name = match unsafe { CStr::from_ptr(property_name) }.to_str() {
+        Ok(n) => n.to_owned(),
+        Err(_) => {
+            let e = EngineError::InvalidState("property name not UTF-8".into());
+            ctx.set_error(&e);
+            return e.c_code();
+        }
+    };
+
+    ctx.set_property(&name, value)
+}
+
+/// Execute a command from a string (mpv `mpv_command_string` analog).
+///
+/// Supported commands (same spelling as mpv):
+///
+/// | Command                        | Effect                                         |
+/// |-------------------------------|------------------------------------------------|
+/// | `cycle pause`                 | Toggle play ↔ pause                            |
+/// | `cycle mute`                  | Toggle mute on/off                             |
+/// | `set <property> <value>`      | Set a property (via `set_property`)            |
+/// | `add <property> <delta>`      | Add delta to a numeric property                |
+/// | `seek <seconds>`              | Seek to absolute position                      |
+/// | `seek <seconds> relative`     | Seek relative to current position              |
+/// | `stop`                        | Pause and seek to 0                            |
+///
+/// `cycle` is deliberately scoped to the two *flag* properties (pause, mute).
+/// mpv's range-cycle semantics for numeric properties (e.g. `cycle volume`
+/// stepping through [min,max]) need per-property cycle ranges our ABI does not
+/// define yet — return `NotFound` rather than fake a 0↔1 toggle.
+///
+/// Returns 0 on success, negative error code on failure.
+///
+/// mpv reference: `mpv_command_string` → `mp_input_parse_cmd` →
+/// `run_command`; command table at `command.c:7485`.
+#[no_mangle]
+pub unsafe extern "C" fn engine_command(ctx: *mut EngineCtx, command: *const c_char) -> c_int {
+    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+        return -100;
+    };
+    if command.is_null() {
+        let e = EngineError::Other(anyhow::anyhow!("null command string"));
+        ctx.set_error(&e);
+        return e.c_code();
+    }
+
+    let cmd_str = match unsafe { CStr::from_ptr(command) }.to_str() {
+        Ok(s) => s.to_owned(),
+        Err(_) => {
+            let e = EngineError::InvalidState("command string not UTF-8".into());
+            ctx.set_error(&e);
+            return e.c_code();
+        }
+    };
+
+    ctx.command(&cmd_str)
 }
 
 // ── Frame acquisition ────────────────────────────────────────────────────────
@@ -977,4 +1327,301 @@ pub extern "C" fn engine_backend_name(backend: engine_backend_t) -> *const c_cha
         _ => &*UNKNOWN,
     };
     s.as_ptr()
+}
+
+// ── ABI 0.5 tests ────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+
+    /// A [`crate::playback::DecodeSource`] that blocks in `next_frame` until
+    /// its sender is dropped — parks the decode thread without racing EOF, so
+    /// play/pause/seek state assertions are deterministic.
+    struct PendingSource {
+        rx: crossbeam_channel::Receiver<engine_decode::HwFrame>,
+    }
+
+    impl crate::playback::DecodeSource for PendingSource {
+        fn next_frame(&mut self) -> Result<Option<engine_decode::HwFrame>, engine_decode::DecodeError> {
+            match self.rx.recv() {
+                Ok(frame) => Ok(Some(frame)),
+                Err(_) => Ok(None),
+            }
+        }
+
+        fn seek(&mut self, _target_us: i64) -> Result<(), engine_decode::DecodeError> {
+            Ok(())
+        }
+    }
+
+    /// Fresh context with no file loaded (state Idle, default params).
+    fn bare_ctx() -> EngineCtx {
+        EngineCtx::new(EngineBackend::Vulkan)
+    }
+
+    /// Context with a stub session attached and state Paused (as after
+    /// `engine_load_file`). Returns the ctx plus the sender that must be
+    /// dropped before shutdown so the parked decode thread can exit.
+    fn loaded_ctx() -> (EngineCtx, crossbeam_channel::Sender<engine_decode::HwFrame>) {
+        let mut ctx = EngineCtx::new(EngineBackend::Vulkan);
+        let (tx, rx) = crossbeam_channel::bounded(8);
+        ctx.session = Some(PlaybackSession::new(
+            Box::new(PendingSource { rx }),
+            Arc::clone(&ctx.event_bus),
+            Arc::clone(&ctx.state),
+            Arc::clone(&ctx.properties),
+            1,
+            0,
+            Some(10_000_000),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&ctx.clock),
+            Arc::clone(&ctx.params),
+        ));
+        *ctx.state.lock() = PlaybackState::Paused;
+        (ctx, tx)
+    }
+
+    fn shutdown(mut ctx: EngineCtx, tx: crossbeam_channel::Sender<engine_decode::HwFrame>) {
+        drop(tx);
+        if let Some(session) = ctx.session.as_mut() {
+            session.shutdown();
+        }
+    }
+
+    fn prop_event(ctx: &EngineCtx) -> Option<engine_core::EngineEvent> {
+        ctx.event_bus.try_recv()
+    }
+
+    #[test]
+    fn set_volume_notifies_observers() {
+        let mut ctx = bare_ctx();
+        assert!(ctx.properties.lock().observe(7, PropertyKind::Volume));
+        // Observe forces the initial event on the next flush (mpv
+        // `change_ts = 1 // force initial event`).
+        ctx.flush_properties();
+        let ev = prop_event(&ctx).expect("initial volume event");
+        match ev {
+            engine_core::EngineEvent::PropertyChanged { id, kind, value } => {
+                assert_eq!(id, 7);
+                assert_eq!(kind, PropertyKind::Volume);
+                assert_eq!(value, 100.0);
+            }
+            other => panic!("expected PropertyChanged, got {other:?}"),
+        }
+        assert_eq!(ctx.set_property("volume", 75.0), 0);
+        assert_eq!(ctx.params.lock().volume, 75.0);
+        let ev = prop_event(&ctx).expect("volume change event");
+        match ev {
+            engine_core::EngineEvent::PropertyChanged { id, kind, value } => {
+                assert_eq!(id, 7);
+                assert_eq!(kind, PropertyKind::Volume);
+                assert_eq!(value, 75.0);
+            }
+            other => panic!("expected PropertyChanged, got {other:?}"),
+        }
+        // No duplicate event when nothing changed.
+        assert!(prop_event(&ctx).is_none());
+    }
+
+    #[test]
+    fn set_volume_rejects_out_of_range() {
+        let mut ctx = bare_ctx();
+        assert_eq!(ctx.set_property("volume", 300.0), -100);
+        assert_eq!(ctx.set_property("volume", -1.0), -100);
+        assert_eq!(ctx.params.lock().volume, 100.0);
+        // Boundary values are accepted.
+        assert_eq!(ctx.set_property("volume", 0.0), 0);
+        assert_eq!(ctx.set_property("volume", 200.0), 0);
+        assert_eq!(ctx.params.lock().volume, 200.0);
+    }
+
+    #[test]
+    fn set_speed_applies_to_clock() {
+        let (mut ctx, tx) = loaded_ctx();
+        assert_eq!(ctx.do_play(), 0);
+        assert_eq!(*ctx.state.lock(), PlaybackState::Playing);
+        assert_eq!(ctx.set_property("speed", 2.0), 0);
+        assert_eq!(ctx.params.lock().speed, 2.0);
+        // The clock must now advance at 2×: after 200ms of wall time the
+        // position is ~0.4s (wide bounds — CI load varies).
+        std::thread::sleep(Duration::from_millis(200));
+        let pos = ctx.clock.now_us() as f64 / 1_000_000.0;
+        assert!(
+            (0.25..0.65).contains(&pos),
+            "2× clock should read ~0.4s after 200ms, got {pos}"
+        );
+        // Out-of-range speeds are rejected and leave the old value alone.
+        assert_eq!(ctx.set_property("speed", 0.0), -100);
+        assert_eq!(ctx.set_property("speed", 101.0), -100);
+        assert_eq!(ctx.params.lock().speed, 2.0);
+        shutdown(ctx, tx);
+    }
+
+    #[test]
+    fn command_cycle_pause_toggles_playback() {
+        let (mut ctx, tx) = loaded_ctx();
+        assert_eq!(ctx.do_play(), 0);
+        assert_eq!(*ctx.state.lock(), PlaybackState::Playing);
+        assert_eq!(ctx.command("cycle pause"), 0);
+        assert_eq!(*ctx.state.lock(), PlaybackState::Paused);
+        assert_eq!(ctx.command("cycle pause"), 0);
+        assert_eq!(*ctx.state.lock(), PlaybackState::Playing);
+        shutdown(ctx, tx);
+    }
+
+    #[test]
+    fn command_cycle_pause_noop_when_idle() {
+        let mut ctx = bare_ctx();
+        assert_eq!(ctx.command("cycle pause"), 0);
+        assert_eq!(*ctx.state.lock(), PlaybackState::Idle);
+    }
+
+    #[test]
+    fn command_add_volume() {
+        let mut ctx = bare_ctx();
+        assert_eq!(ctx.set_property("volume", 50.0), 0);
+        assert_eq!(ctx.command("add volume 10"), 0);
+        assert_eq!(ctx.property("volume"), Some(60.0));
+    }
+
+    #[test]
+    fn command_set_pause_alias() {
+        let (mut ctx, tx) = loaded_ctx();
+        assert_eq!(ctx.do_play(), 0);
+        assert_eq!(ctx.command("set pause 1"), 0);
+        assert_eq!(*ctx.state.lock(), PlaybackState::Paused);
+        assert_eq!(ctx.command("set pause 0"), 0);
+        assert_eq!(*ctx.state.lock(), PlaybackState::Playing);
+        shutdown(ctx, tx);
+    }
+
+    #[test]
+    fn command_cycle_mute_toggles() {
+        let mut ctx = bare_ctx();
+        assert_eq!(ctx.property("mute"), Some(0.0));
+        assert_eq!(ctx.command("cycle mute"), 0);
+        assert_eq!(ctx.property("mute"), Some(1.0));
+        assert_eq!(ctx.command("cycle mute"), 0);
+        assert_eq!(ctx.property("mute"), Some(0.0));
+    }
+
+    #[test]
+    fn command_seek_relative_and_absolute() {
+        let (mut ctx, tx) = loaded_ctx();
+        assert_eq!(ctx.do_play(), 0);
+        // Absolute seek freezes the clock at the target (Seeking state).
+        assert_eq!(ctx.command("seek 4"), 0);
+        assert_eq!(*ctx.state.lock(), PlaybackState::Seeking);
+        assert_eq!(ctx.property("position"), Some(4.0));
+        shutdown(ctx, tx);
+
+        // Relative seek adds to the current position.
+        let (mut ctx, tx) = loaded_ctx();
+        ctx.clock.seek(Duration::from_millis(500));
+        ctx.clock.pause();
+        assert_eq!(ctx.do_play(), 0);
+        // `do_play` resumes the clock from 0.5s; freeze it back for determinism.
+        ctx.clock.pause();
+        let before = ctx.property("position").unwrap();
+        assert_eq!(ctx.command("seek 0.3 relative"), 0);
+        let after = ctx.property("position").unwrap();
+        assert!(
+            (after - (before + 0.3)).abs() < 0.05,
+            "relative seek should add 0.3s: {before} -> {after}"
+        );
+        shutdown(ctx, tx);
+    }
+
+    #[test]
+    fn command_stop_pauses_and_seeks_to_zero() {
+        let (mut ctx, tx) = loaded_ctx();
+        assert_eq!(ctx.do_play(), 0);
+        ctx.clock.seek(Duration::from_secs(5));
+        assert_eq!(ctx.command("stop"), 0);
+        // The seek is async: state is Seeking until the first post-seek frame
+        // completes it, but the clock is already frozen at 0.
+        assert_eq!(*ctx.state.lock(), PlaybackState::Seeking);
+        assert_eq!(ctx.property("position"), Some(0.0));
+        shutdown(ctx, tx);
+    }
+
+    #[test]
+    fn command_rejects_bad_input() {
+        let mut ctx = bare_ctx();
+        // Unknown command.
+        assert_eq!(ctx.command("frobnicate"), -6);
+        // `cycle` on a numeric property has no ABI-defined ranges.
+        assert_eq!(ctx.command("cycle volume"), -6);
+        assert_eq!(ctx.command("cycle speed"), -6);
+        // Non-numeric values.
+        assert_eq!(ctx.command("set volume abc"), -5);
+        assert_eq!(ctx.command("add volume xyz"), -5);
+        assert_eq!(ctx.command("seek nope"), -5);
+        // Unknown / read-only property targets.
+        assert_eq!(ctx.command("set nonexistent 1"), -6);
+        assert_eq!(ctx.command("add nonexistent 1"), -6);
+        assert_eq!(ctx.command("set state 1"), -6);
+        // Seek / pause need a loaded file.
+        assert_eq!(ctx.command("seek 3"), -5);
+        assert_eq!(ctx.command("stop"), -5);
+        assert_eq!(ctx.command("set pause 1"), -5);
+        // Empty command is a no-op.
+        assert_eq!(ctx.command(""), 0);
+        assert_eq!(ctx.command("   "), 0);
+    }
+
+    #[test]
+    fn get_property_unknown_returns_none_internally() {
+        let ctx = bare_ctx();
+        assert_eq!(ctx.property("nonexistent"), None);
+        // Position/duration need a loaded file.
+        assert_eq!(ctx.property("time-pos"), None);
+        assert_eq!(ctx.property("duration"), None);
+        // Session-independent properties resolve without a file.
+        assert_eq!(ctx.property("playback-speed"), Some(1.0));
+        assert_eq!(ctx.property("volume"), Some(100.0));
+        assert_eq!(ctx.property("state"), Some(PlaybackState::Idle.to_c_code() as f64));
+        let (loaded, tx) = loaded_ctx();
+        assert_eq!(loaded.property("duration"), Some(10.0));
+        assert_eq!(loaded.property("time-pos"), Some(0.0));
+        shutdown(loaded, tx);
+    }
+
+    #[test]
+    fn set_property_unknown_returns_not_found() {
+        let mut ctx = bare_ctx();
+        assert_eq!(ctx.set_property("nonexistent", 1.0), -6);
+        // Read-only properties cannot be written.
+        assert_eq!(ctx.set_property("position", 1.0), -6);
+        assert_eq!(ctx.set_property("duration", 1.0), -6);
+        assert_eq!(ctx.set_property("state", 1.0), -6);
+    }
+
+    #[test]
+    fn extern_wrappers_are_null_safe() {
+        let volume = CString::new("volume").unwrap();
+        let cmd = CString::new("cycle mute").unwrap();
+        unsafe {
+            assert_eq!(engine_get_property(std::ptr::null(), volume.as_ptr()), -1.0);
+            assert_eq!(engine_set_property(std::ptr::null_mut(), volume.as_ptr(), 1.0), -100);
+            assert_eq!(engine_command(std::ptr::null_mut(), cmd.as_ptr()), -100);
+        }
+        let mut ctx = bare_ctx();
+        let ctx_ptr: *mut EngineCtx = &mut ctx;
+        unsafe {
+            let bad = CString::new("nonexistent").unwrap();
+            assert_eq!(engine_get_property(ctx_ptr, bad.as_ptr()), -1.0);
+            assert_eq!(engine_get_property(ctx_ptr, std::ptr::null()), -1.0);
+            assert_eq!(engine_set_property(ctx_ptr, bad.as_ptr(), 1.0), -6);
+            assert_eq!(engine_set_property(ctx_ptr, std::ptr::null(), 1.0), -100);
+            assert_eq!(engine_command(ctx_ptr, std::ptr::null()), -100);
+            // Round-trip through the real extern surface.
+            assert_eq!(engine_set_property(ctx_ptr, volume.as_ptr(), 75.0), 0);
+            assert_eq!(engine_get_property(ctx_ptr, volume.as_ptr()), 75.0);
+            assert_eq!(engine_command(ctx_ptr, cmd.as_ptr()), 0);
+            assert_eq!(engine_get_property(ctx_ptr, CString::new("mute").unwrap().as_ptr()), 1.0);
+        }
+    }
 }
