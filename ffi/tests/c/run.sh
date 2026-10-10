@@ -202,7 +202,7 @@ done < <(cat "$ROOT"/target/debug/build/*/output 2>/dev/null)
 echo "run.sh: native link flags: ${NATIVE_LINK[*]:-<none found>}"
 
 # 5. Compile the harnesses against the generated header + fresh cdylib.
-for t in smoke props eof playlist; do
+for t in smoke props eof playlist node; do
     "$CC_BIN" -std=c11 -Wall -Wextra -I"$ROOT/ffi/include" \
         "$HERE/$t.c" -o "$BIN/$t" \
         -L"$ROOT/target/debug" -lengine_ffi "${NATIVE_LINK[@]}" \
@@ -210,7 +210,7 @@ for t in smoke props eof playlist; do
     echo "run.sh: compiled $BIN/$t"
 done
 
-# 6. Run all three. Block-buffered stdout is line-flushed so progress is
+# 6. Run all five. Block-buffered stdout is line-flushed so progress is
 #    visible even if timeout kills a hung harness.
 run_one() {
     if command -v stdbuf >/dev/null 2>&1; then
@@ -222,6 +222,7 @@ run_one() {
 run_one smoke || fail "smoke exited $?"
 run_one props || fail "props exited $?"
 run_one eof   || fail "eof exited $?"
+run_one node  || fail "node exited $?"
 # playlist takes the two-fixture pair (1 s each, different frame sizes).
 if command -v stdbuf >/dev/null 2>&1; then
     LD_LIBRARY_PATH="$RUN_LP" timeout 120 stdbuf -oL -eL \
@@ -231,4 +232,4 @@ else
         "$BIN/playlist" "$FIX/playA.mp4" "$FIX/playB.mp4" || fail "playlist exited $?"
 fi
 
-echo "run.sh: ALL C HARNESSES GREEN (smoke, props, eof, playlist)"
+echo "run.sh: ALL C HARNESSES GREEN (smoke, props, eof, playlist, node)"

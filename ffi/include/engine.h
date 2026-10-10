@@ -125,6 +125,41 @@
 #define ENGINE_STATE_ERROR 6
 
 /**
+ * No value (`MPV_FORMAT_NONE`). The 0-init state, like mpv (`:633-634`).
+ */
+#define ENGINE_NODE_NONE 0
+
+/**
+ * Owned UTF-8 text (`MPV_FORMAT_STRING`).
+ */
+#define ENGINE_NODE_STRING 1
+
+/**
+ * Boolean (`MPV_FORMAT_FLAG`; mpv uses `int` 0/1).
+ */
+#define ENGINE_NODE_FLAG 3
+
+/**
+ * 64-bit integer (`MPV_FORMAT_INT64`).
+ */
+#define ENGINE_NODE_INT64 4
+
+/**
+ * Double (`MPV_FORMAT_DOUBLE`).
+ */
+#define ENGINE_NODE_DOUBLE 5
+
+/**
+ * Ordered values (`MPV_FORMAT_NODE_ARRAY`).
+ */
+#define ENGINE_NODE_ARRAY 7
+
+/**
+ * Ordered key/value pairs (`MPV_FORMAT_NODE_MAP`).
+ */
+#define ENGINE_NODE_MAP 8
+
+/**
  * GPU backend selector. Passed to `engine_create`.
  */
 typedef enum EngineBackend {
@@ -175,6 +210,29 @@ typedef struct engine_frame engine_frame;
 typedef enum EngineBackend engine_backend_t;
 
 /**
+ * Payload for `ENGINE_EVENT_FILE_LOADED` (S6 addition, additive).
+ *
+ * First field `duration_seconds` sits at offset 0, so C consumers that read
+ * the legacy `data.duration_seconds` member keep working unchanged — the new
+ * `file_loaded` member only appends the stream counts the S5 core payload
+ * already carries (lossless `engine_event_to_node`). Union size stays 64 B.
+ */
+typedef struct FileLoadedData {
+  /**
+   * Loaded file duration in seconds (or -1.0 if unknown).
+   */
+  double duration_seconds;
+  /**
+   * Number of video streams.
+   */
+  uint32_t video_streams;
+  /**
+   * Number of audio streams.
+   */
+  uint32_t audio_streams;
+} FileLoadedData;
+
+/**
  * Payload for `ENGINE_EVENT_PROPERTY_CHANGED` (our analogue of mpv's
  * `mpv_event_property`, which `mpv_event::data` points to).
  */
@@ -205,6 +263,19 @@ typedef union engine_event_data_t {
    * Loaded file duration in seconds (or -1.0 if unknown).
    */
   double duration_seconds;
+  /**
+   * Full file-loaded payload (duration + stream counts). Shares offset 0
+   * with `duration_seconds`, so legacy readers are unaffected.
+   */
+  struct FileLoadedData file_loaded;
+  /**
+   * Message text for `ENGINE_EVENT_WARNING` / `ENGINE_EVENT_ERROR`.
+   * Points at context-owned storage (see `EngineCtx::event_message`):
+   * valid until the next `engine_wait_event` call (mpv `mpv_event::data`
+   * lifetime); copy before then, never free it. NULL when the event carries
+   * no message (including synthetic events built by the caller).
+   */
+  const char *message;
   /**
    * Post-seek position in seconds (valid for `ENGINE_EVENT_SEEK_DONE`).
    */
@@ -240,12 +311,96 @@ typedef struct engine_event_t {
 } engine_event_t;
 
 /**
+ * An array or map payload (mpv `mpv_node_list` analog).
+ */
+typedef struct EngineNodeList {
+  /**
+   * Number of entries. Negative values are never valid.
+   */
+  int num;
+  /**
+   * Explicit padding so the layout is stable across compilers.
+   */
+  uint32_t _pad;
+  /**
+   * Array: `values[0..num]` are the items (`keys` unused, typically NULL).
+   * Map: `values[N]` belongs to key `keys[N]`; no NULL keys.
+   * `num == 0` ⇒ may be NULL.
+   */
+  struct EngineNodeC *values;
+  /**
+   * Array: unused. Map: `keys[0..num]` (no NULL entries). May be NULL iff
+   * `num == 0`.
+   */
+  char **keys;
+} EngineNodeList;
+
+/**
+ * Value payload of an [`EngineNodeC`] node (mpv `mpv_node::u`).
+ */
+typedef union EngineNodeData {
+  /**
+   * Valid if `format == ENGINE_NODE_STRING`.
+   */
+  char *string;
+  /**
+   * Valid if `format == ENGINE_NODE_FLAG` (0/1).
+   */
+  int flag;
+  /**
+   * Valid if `format == ENGINE_NODE_INT64`.
+   */
+  int64_t int64;
+  /**
+   * Valid if `format == ENGINE_NODE_DOUBLE`.
+   */
+  double double_;
+  /**
+   * Valid if `format == ENGINE_NODE_ARRAY` or `ENGINE_NODE_MAP`.
+   */
+  struct EngineNodeList *list;
+} EngineNodeData;
+
+/**
+ * A generic value node (mpv `mpv_node` analog, covered subset).
+ */
+typedef struct EngineNodeC {
+  /**
+   * Type discriminant (see `ENGINE_NODE_*` constants).
+   */
+  uint32_t format;
+  /**
+   * Explicit padding so the layout is stable across compilers.
+   */
+  uint32_t _pad;
+  /**
+   * Value payload (interpretation depends on `format`).
+   */
+  union EngineNodeData data;
+} EngineNodeC;
+
+/**
  * Stable C ABI name for the format selector.
  *
  * cbindgen emits this as `typedef EngineFormat engine_format_t;` while the
  * variant names render as `ENGINE_FORMAT_STRING`, etc.
  */
 typedef enum EngineFormat engine_format_t;
+
+/**
+ * Stable C ABI name for the node struct.
+ */
+typedef struct EngineNodeC engine_node_t;
+
+/**
+ * Stable C ABI name for the node list struct.
+ */
+typedef struct EngineNodeList engine_node_list_t;
+
+/**
+ * Stable C ABI name for the node payload union.
+ */
+typedef union EngineNodeData engine_node_data_t;
 
 #ifdef __cplusplus
 extern "C" {
@@ -754,6 +909,95 @@ int64_t engine_get_time_us(const struct engine_ctx *ctx);
  * jitter. Null ctx ⇒ `-1` (same divergence as `engine_get_time_us`).
  */
 int64_t engine_get_time_ns(const struct engine_ctx *ctx);
+
+/**
+ * Free the data referenced by a NODE the library handed out (mpv
+ * `mpv_free_node_contents`, `client.h:857` analog).
+ *
+ * Recursively frees every string/list reachable from `node`, then resets
+ * `node.format = ENGINE_NODE_NONE` — a shallow reset that keeps the struct
+ * (mpv `:850-856` parity). NULL-safe and NONE-is-no-op. Pair exactly once
+ * with each out-node from `engine_event_to_node` / `engine_command_node` /
+ * `engine_command_ret`; anything else is a caller bug (double-free /
+ * foreign pointer — same contract as `engine_free`).
+ */
+void engine_free_node_contents(struct EngineNodeC *node);
+
+/**
+ * Serialise one event into a NODE map (mpv `mpv_event_to_node`,
+ * `client.h:1655` analog).
+ *
+ * `*dst` is fully overwritten (never read) with `libc::malloc`'d allocations
+ * in the [`c_event_to_node`] key layout; release with
+ * `engine_free_node_contents`. `src` is not modified (mpv's "not const due
+ * to prejudice" is not repeated — ours is `*const`). Must handle all 9
+ * current events (VM-doable test matrix: one NODE per event variant, plus
+ * the S6 `file_loaded`/`message` members for lossless payloads).
+ *
+ * Returns 0 on success, or a negative error code: `-100` on null `dst`/`src`
+ * or OOM, `-6` on unknown `event_type` / unknown `property_kind`. On error
+ * `*dst` is reset to an empty (`NONE`) node (mpv: "may be left as an empty
+ * node").
+ *
+ * mpv reference: `mpv_event_to_node`, `client.h:1606-1638` (+ impl
+ * `player/client.c:1951`).
+ */
+int engine_event_to_node(struct EngineNodeC *dst, const struct engine_event_t *src);
+
+/**
+ * Execute a command from a NODE (mpv `mpv_command_node`, `client.h:948`
+ * analog).
+ *
+ * * `NODE_ARRAY` ⇒ positional argv: each element stringifies via
+ *   [`node_scalar_to_arg`], then follows the S3 join path into the
+ *   `engine_command` internals (never re-enters the extern). Empty array ⇒
+ *   `-100` (mirrors `argc <= 0`).
+ * * `NODE_MAP` ⇒ named args **only where the command table supports them**
+ *   (mpv `:948` named-arg caveat verbatim — most commands take positional
+ *   arrays, and ours currently take none): requires `"_name"` (else `"name"`
+ *   fallback) holding the command string; the optional `"_flags"` array must
+ *   be absent or empty (prefixes unsupported); any other key ⇒ `-6`. A
+ *   bare `{_name}` map therefore runs zero-arg commands (`playlist-next`,
+ *   `stop`, …).
+ *
+ * `result` is optional (NULL ⇒ ignored, like mpv); on success a non-NULL
+ * `*result` receives an empty MAP (see [`fill_empty_map`]); on error it is
+ * left untouched (mpv: "not set on error").
+ *
+ * Returns 0 on success, or a negative error code: `-100` on null ctx/args,
+ * reserved formats 2/6/9, over-deep nesting, null members, `num < 0`,
+ * missing/non-string `_name`, non-array `_flags`, non-scalar array elements
+ * (plus whatever the command itself returns); `-5` on non-UTF-8 strings;
+ * `-6` on unknown commands / named args / non-empty `_flags` / unknown event
+ * payloads surfaced through commands.
+ *
+ * Inbound NODEs are copied-then-used with [`node_c_to_owned`] (depth-checked
+ * at 64 first); caller memory is never freed.
+ *
+ * mpv reference: `mpv_command_node`, `client.h:920-948`.
+ */
+int engine_command_node(struct engine_ctx *ctx,
+                        const struct EngineNodeC *args,
+                        struct EngineNodeC *result);
+
+/**
+ * Execute a command from argv and return a result NODE (mpv `mpv_command_ret`,
+ * `client.h:964` analog).
+ *
+ * `argv[0..argc]` follows the S3 join path into the `engine_command`
+ * internals (same codes as `engine_command_argv`: null ctx/argv, `argc <= 0`,
+ * null element ⇒ `-100`; non-UTF-8 ⇒ `-5`). `result` is optional (NULL ⇒
+ * ignored); on success a non-NULL `*result` receives an empty MAP (see
+ * [`fill_empty_map`] — no result-bearing commands exist yet); on error it is
+ * left untouched.
+ *
+ * mpv reference: `mpv_command_ret`, `client.h:964` (NULL-terminated `args`;
+ * ours takes explicit `argc` like `engine_command_argv`).
+ */
+int engine_command_ret(struct engine_ctx *ctx,
+                       const char *const *argv,
+                       int argc,
+                       struct EngineNodeC *result);
 
 #ifdef __cplusplus
 }  // extern "C"

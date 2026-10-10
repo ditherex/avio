@@ -29,8 +29,8 @@ use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 
 use engine_core::{
-    EngineError, EventBus, MediaInfo, PlaybackParams, PlaybackState, PlaylistQueue,
-    PropertyFormat, PropertyKind, PropertyRegistry, PropertyValue,
+    EngineError, EngineNode as CoreNode, EventBus, MediaInfo, PlaybackParams, PlaybackState,
+    PlaylistQueue, PropertyFormat, PropertyKind, PropertyRegistry, PropertyValue,
 };
 
 mod playback;
@@ -109,6 +109,11 @@ pub struct EngineCtx {
     /// `Some` exactly when a file is loaded (set by `engine_load_file`
     /// alongside the session).
     media: Option<MediaInfo>,
+    /// Last `Warning`/`Error` message surfaced through `engine_wait_event`.
+    /// Backs the `message` pointer in the delivered `engine_event_t` (mpv
+    /// `mpv_event::data` lifetime: valid until the next `wait_event` call,
+    /// which overwrites it — copy before then; never free it).
+    event_message: Option<CString>,
     /// Ordered play queue (ABI 0.7). Touched only on the calling thread —
     /// never shared with the decode/render threads (§4): every accessor
     /// (`append`/`next`/`prev`/`clear`/`get`, the property readers, the
@@ -139,6 +144,7 @@ impl EngineCtx {
             properties: Arc::new(Mutex::new(PropertyRegistry::new())),
             params: Arc::new(Mutex::new(PlaybackParams::default())),
             media: None,
+            event_message: None,
             playlist: PlaylistQueue::new(),
             #[cfg(feature = "libplacebo")]
             render: Mutex::new(None),
@@ -833,6 +839,23 @@ pub struct PropertyChangedData {
     pub property_value: f64,
 }
 
+/// Payload for `ENGINE_EVENT_FILE_LOADED` (S6 addition, additive).
+///
+/// First field `duration_seconds` sits at offset 0, so C consumers that read
+/// the legacy `data.duration_seconds` member keep working unchanged — the new
+/// `file_loaded` member only appends the stream counts the S5 core payload
+/// already carries (lossless `engine_event_to_node`). Union size stays 64 B.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FileLoadedData {
+    /// Loaded file duration in seconds (or -1.0 if unknown).
+    pub duration_seconds: f64,
+    /// Number of video streams.
+    pub video_streams: u32,
+    /// Number of audio streams.
+    pub audio_streams: u32,
+}
+
 /// Union of event payloads. Consumers switch on `event_type` to pick the
 /// correct field.
 #[repr(C)]
@@ -841,6 +864,15 @@ pub union EngineEventData {
     pub error_code: i32,
     /// Loaded file duration in seconds (or -1.0 if unknown).
     pub duration_seconds: f64,
+    /// Full file-loaded payload (duration + stream counts). Shares offset 0
+    /// with `duration_seconds`, so legacy readers are unaffected.
+    pub file_loaded: FileLoadedData,
+    /// Message text for `ENGINE_EVENT_WARNING` / `ENGINE_EVENT_ERROR`.
+    /// Points at context-owned storage (see `EngineCtx::event_message`):
+    /// valid until the next `engine_wait_event` call (mpv `mpv_event::data`
+    /// lifetime); copy before then, never free it. NULL when the event carries
+    /// no message (including synthetic events built by the caller).
+    pub message: *const c_char,
     /// Post-seek position in seconds (valid for `ENGINE_EVENT_SEEK_DONE`).
     pub seek_position_seconds: f64,
     /// Observer id, property kind, and new value (valid for
@@ -2116,10 +2148,18 @@ pub unsafe extern "C" fn engine_wait_event(
                     out.event_type = ENGINE_EVENT_SHUTDOWN;
                     out.data = EngineEventData { none: 0 };
                 }
-                engine_core::EngineEvent::FileLoaded { duration, .. } => {
+                engine_core::EngineEvent::FileLoaded {
+                    duration,
+                    video_streams,
+                    audio_streams,
+                } => {
                     out.event_type = ENGINE_EVENT_FILE_LOADED;
                     out.data = EngineEventData {
-                        duration_seconds: duration.map(|d| d.as_secs_f64()).unwrap_or(-1.0),
+                        file_loaded: FileLoadedData {
+                            duration_seconds: duration.map(|d| d.as_secs_f64()).unwrap_or(-1.0),
+                            video_streams,
+                            audio_streams,
+                        },
                     };
                 }
                 engine_core::EngineEvent::SeekComplete { position } => {
@@ -2128,13 +2168,25 @@ pub unsafe extern "C" fn engine_wait_event(
                         seek_position_seconds: position.as_secs_f64(),
                     };
                 }
-                engine_core::EngineEvent::Warning(_) => {
+                engine_core::EngineEvent::Warning(message) => {
                     out.event_type = ENGINE_EVENT_WARNING;
-                    out.data = EngineEventData { none: 0 };
+                    // Back the `message` pointer with context-owned storage so
+                    // it stays valid until the next `wait_event` (mpv
+                    // `mpv_event::data` lifetime). NUL-lossy: a message with
+                    // an interior NUL is truncated rather than rejected.
+                    let owned =
+                        CString::new(message.as_str()).unwrap_or_default();
+                    let ptr = owned.as_ptr();
+                    ctx.event_message = Some(owned);
+                    out.data = EngineEventData { message: ptr };
                 }
-                engine_core::EngineEvent::Error(_) => {
+                engine_core::EngineEvent::Error(message) => {
                     out.event_type = ENGINE_EVENT_ERROR;
-                    out.data = EngineEventData { none: 0 };
+                    let owned =
+                        CString::new(message.as_str()).unwrap_or_default();
+                    let ptr = owned.as_ptr();
+                    ctx.event_message = Some(owned);
+                    out.data = EngineEventData { message: ptr };
                 }
                 engine_core::EngineEvent::EventQueueOverflow => {
                     out.event_type = ENGINE_EVENT_QUEUE_OVERFLOW;
@@ -2297,6 +2349,860 @@ pub extern "C" fn engine_get_time_ns(ctx: *const EngineCtx) -> i64 {
         return -1;
     }
     engine_core::monotonic_ns()
+}
+
+// ── NODE values (libmpv parity S6) ─────────────────────────────────────────
+// `EngineNode` FFI mirror + `engine_free_node_contents` /
+// `engine_event_to_node` / `engine_command_node` / `engine_command_ret`.
+//
+// Mirrors mpv's `mpv_node` / `mpv_node_list` / `mpv_format`
+// (`../mpv/include/mpv/client.h:630-857`, verified 2026-10-10) with the
+// covered subset only. Discriminant codes reuse the mpv values verbatim so a
+// reader can compare against `client.h` field by field:
+//
+// | `ENGINE_NODE_*` | value | mpv |
+// |---|---|---|
+// | `NONE` | 0 | `MPV_FORMAT_NONE` (empty, 0-init) |
+// | `STRING` | 1 | `MPV_FORMAT_STRING` (NUL-terminated `char*`) |
+// | `FLAG` | 3 | `MPV_FORMAT_FLAG` (`int` 0/1) |
+// | `INT64` | 4 | `MPV_FORMAT_INT64` |
+// | `DOUBLE` | 5 | `MPV_FORMAT_DOUBLE` |
+// | `ARRAY` | 7 | `MPV_FORMAT_NODE_ARRAY` (`values`, `keys` unused/NULL) |
+// | `MAP` | 8 | `MPV_FORMAT_NODE_MAP` (`values` + `keys`, no NULL keys) |
+//
+// Codes 2 (`OSD_STRING`), 6 (`NODE`), 9 (`BYTE_ARRAY`) stay **reserved**
+// (never produced; inbound ⇒ parameter error): OSD formatting is an S8
+// display-layer concern, bare `NODE` is a call-convention pseudo-format, and
+// no 0.8 producer emits byte arrays (commands return status only).
+//
+// Layout mirrors `mpv_node` (`:764-808`): `format` discriminant plus a `data`
+// union of `{ string, flag, int64, double_, list }`, with explicit `_pad` for
+// cross-compiler stability (ABI contract). `EngineNodeList` mirrors
+// `mpv_node_list` (`:813-843`): `num` + `values` (+ `keys` for maps);
+// `num == 0` ⇒ both pointers may be NULL; `num < 0` is always an error.
+//
+// Alloc discipline (the 0.6 `engine_get_property_string` precedent,
+// answering §4 Q7 with the uniform rule): **the library allocates every C
+// string / list it hands out with `libc::malloc`, and the caller frees the
+// whole tree with `engine_free_node_contents`**. Inbound NODEs (S6 command
+// entry points) are **copied then used** — the library never frees caller
+// memory (mpv `:717-720` write-path rule, verbatim) — and every inbound NODE
+// is depth-checked against [`engine_core::MAX_NODE_DEPTH`] (64) **before**
+// recursing, so a hostile 10 000-deep tree aborts at depth 65 instead of
+// overflowing the stack (real payloads are ≤ 2 levels).
+
+/// No value (`MPV_FORMAT_NONE`). The 0-init state, like mpv (`:633-634`).
+pub const ENGINE_NODE_NONE: u32 = 0;
+/// Owned UTF-8 text (`MPV_FORMAT_STRING`).
+pub const ENGINE_NODE_STRING: u32 = 1;
+/// Boolean (`MPV_FORMAT_FLAG`; mpv uses `int` 0/1).
+pub const ENGINE_NODE_FLAG: u32 = 3;
+/// 64-bit integer (`MPV_FORMAT_INT64`).
+pub const ENGINE_NODE_INT64: u32 = 4;
+/// Double (`MPV_FORMAT_DOUBLE`).
+pub const ENGINE_NODE_DOUBLE: u32 = 5;
+/// Ordered values (`MPV_FORMAT_NODE_ARRAY`).
+pub const ENGINE_NODE_ARRAY: u32 = 7;
+/// Ordered key/value pairs (`MPV_FORMAT_NODE_MAP`).
+pub const ENGINE_NODE_MAP: u32 = 8;
+
+/// Value payload of an [`EngineNodeC`] node (mpv `mpv_node::u`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union EngineNodeData {
+    /// Valid if `format == ENGINE_NODE_STRING`.
+    pub string: *mut c_char,
+    /// Valid if `format == ENGINE_NODE_FLAG` (0/1).
+    pub flag: c_int,
+    /// Valid if `format == ENGINE_NODE_INT64`.
+    pub int64: i64,
+    /// Valid if `format == ENGINE_NODE_DOUBLE`.
+    pub double_: f64,
+    /// Valid if `format == ENGINE_NODE_ARRAY` or `ENGINE_NODE_MAP`.
+    pub list: *mut EngineNodeList,
+}
+
+/// A generic value node (mpv `mpv_node` analog, covered subset).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct EngineNodeC {
+    /// Type discriminant (see `ENGINE_NODE_*` constants).
+    pub format: u32,
+    /// Explicit padding so the layout is stable across compilers.
+    pub _pad: u32,
+    /// Value payload (interpretation depends on `format`).
+    pub data: EngineNodeData,
+}
+
+/// An array or map payload (mpv `mpv_node_list` analog).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct EngineNodeList {
+    /// Number of entries. Negative values are never valid.
+    pub num: c_int,
+    /// Explicit padding so the layout is stable across compilers.
+    pub _pad: u32,
+    /// Array: `values[0..num]` are the items (`keys` unused, typically NULL).
+    /// Map: `values[N]` belongs to key `keys[N]`; no NULL keys.
+    /// `num == 0` ⇒ may be NULL.
+    pub values: *mut EngineNodeC,
+    /// Array: unused. Map: `keys[0..num]` (no NULL entries). May be NULL iff
+    /// `num == 0`.
+    pub keys: *mut *mut c_char,
+}
+
+/// Stable C ABI name for the node struct.
+#[allow(non_camel_case_types)]
+pub type engine_node_t = EngineNodeC;
+
+/// Stable C ABI name for the node list struct.
+#[allow(non_camel_case_types)]
+pub type engine_node_list_t = EngineNodeList;
+
+/// Stable C ABI name for the node payload union.
+#[allow(non_camel_case_types)]
+pub type engine_node_data_t = EngineNodeData;
+
+/// Reset `slot` to NONE (shallow, keeps the struct). The slot is never read,
+/// only overwritten — safe on garbage or partially-filled memory.
+fn reset_node_none(slot: &mut EngineNodeC) {
+    slot.format = ENGINE_NODE_NONE;
+    slot._pad = 0;
+    // SAFETY: overwriting a union field; the old payload is either already
+    // freed by the caller of this helper or was never valid.
+    unsafe {
+        slot.data.string = std::ptr::null_mut();
+    }
+}
+
+/// Fill `slot` (never read, only overwritten) with an array/map payload of
+/// `n` entries from `iter`, allocating the list + arrays with `libc`.
+/// See [`alloc_node_into`] for the OOM contract (partial tree freed, NONE).
+fn fill_list(
+    slot: &mut EngineNodeC,
+    is_map: bool,
+    n: usize,
+    iter: &mut dyn Iterator<Item = (Option<&str>, &CoreNode)>,
+    depth: usize,
+) -> c_int {
+    if n > c_int::MAX as usize {
+        reset_node_none(slot);
+        return -100;
+    }
+    // SAFETY: `malloc`'d below and freed by `engine_free_node_contents`.
+    unsafe {
+        let list =
+            libc::malloc(std::mem::size_of::<EngineNodeList>()) as *mut EngineNodeList;
+        if list.is_null() {
+            reset_node_none(slot);
+            return -100;
+        }
+        // `calloc`: unfilled tail stays NONE/NULL so a mid-fill OOM frees
+        // cleanly via `free_node_contents_inner`.
+        let values = if n == 0 {
+            std::ptr::null_mut()
+        } else {
+            libc::calloc(n, std::mem::size_of::<EngineNodeC>()) as *mut EngineNodeC
+        };
+        if n > 0 && values.is_null() {
+            libc::free(list as *mut c_void);
+            reset_node_none(slot);
+            return -100;
+        }
+        let keys = if !is_map || n == 0 {
+            std::ptr::null_mut()
+        } else {
+            libc::calloc(n, std::mem::size_of::<*mut c_char>()) as *mut *mut c_char
+        };
+        if is_map && n > 0 && keys.is_null() {
+            if !values.is_null() {
+                libc::free(values as *mut c_void);
+            }
+            libc::free(list as *mut c_void);
+            reset_node_none(slot);
+            return -100;
+        }
+        (*list).num = n as c_int;
+        (*list)._pad = 0;
+        (*list).values = values;
+        (*list).keys = keys;
+        slot.format = if is_map {
+            ENGINE_NODE_MAP
+        } else {
+            ENGINE_NODE_ARRAY
+        };
+        slot._pad = 0;
+        slot.data = EngineNodeData { list };
+        // Fill element by element. Any failure frees the partial tree (tail
+        // is still NONE/NULL) and resets to NONE.
+        for (i, (key, value)) in iter.enumerate() {
+            if let Some(k) = key {
+                let kptr = malloc_cstring(k);
+                if kptr.is_null() {
+                    free_node_contents_inner(slot);
+                    reset_node_none(slot);
+                    return -100;
+                }
+                *keys.add(i) = kptr;
+            }
+            if alloc_node_into(values.add(i), value, depth + 1) != 0 {
+                free_node_contents_inner(slot);
+                reset_node_none(slot);
+                return -100;
+            }
+        }
+    }
+    0
+}
+
+/// Fill `*dst` from the owned `src`, allocating every string/list with
+/// `libc::malloc` (caller frees with `engine_free_node_contents`).
+///
+/// `*dst` is fully overwritten, never read (safe on caller stack garbage).
+/// On OOM returns `-100` with `*dst` reset to NONE (partial allocations are
+/// freed inline — the values array is `calloc`'d so unfilled tail elements
+/// are NONE/NULL and free cleanly).
+fn alloc_node_into(dst: *mut EngineNodeC, src: &CoreNode, depth: usize) -> c_int {
+    if depth > engine_core::MAX_NODE_DEPTH {
+        return -100;
+    }
+    // SAFETY: the caller guarantees `dst` is writable.
+    let slot = unsafe { &mut *dst };
+    match src {
+        CoreNode::Null => {
+            reset_node_none(slot);
+            0
+        }
+        CoreNode::Flag(b) => {
+            slot.format = ENGINE_NODE_FLAG;
+            slot._pad = 0;
+            slot.data = EngineNodeData {
+                flag: if *b { 1 } else { 0 },
+            };
+            0
+        }
+        CoreNode::Int64(v) => {
+            slot.format = ENGINE_NODE_INT64;
+            slot._pad = 0;
+            slot.data = EngineNodeData { int64: *v };
+            0
+        }
+        CoreNode::Double(v) => {
+            slot.format = ENGINE_NODE_DOUBLE;
+            slot._pad = 0;
+            slot.data = EngineNodeData { double_: *v };
+            0
+        }
+        CoreNode::String(s) => {
+            let ptr = malloc_cstring(s);
+            if ptr.is_null() {
+                reset_node_none(slot);
+                return -100;
+            }
+            slot.format = ENGINE_NODE_STRING;
+            slot._pad = 0;
+            slot.data = EngineNodeData { string: ptr };
+            0
+        }
+        CoreNode::Array(items) => {
+            let n = items.len();
+            fill_list(slot, false, n, &mut items.iter().map(|v| (None, v)), depth)
+        }
+        CoreNode::Map(pairs) => {
+            let n = pairs.len();
+            fill_list(
+                slot,
+                true,
+                n,
+                &mut pairs.iter().map(|(k, v)| (Some(k.as_str()), v)),
+                depth,
+            )
+        }
+    }
+}
+
+/// Copy an inbound caller-owned NODE into owned memory (copy-then-use: the
+/// library never frees caller memory).
+///
+/// Returns `-100` on structural errors (null root/strings/lists, `num < 0`,
+/// reserved/unknown format 2/6/9/garbage, depth past 64) and `-5` on
+/// non-UTF-8 strings (mirrors the `command_argv` non-UTF-8 element code).
+/// Recursion aborts at depth 65, so a hostile 10 000-deep tree can never
+/// overflow the stack — the bound is enforced *before* recursing deeper.
+fn node_c_to_owned(ptr: *const EngineNodeC, depth: usize) -> Result<CoreNode, c_int> {
+    if depth > engine_core::MAX_NODE_DEPTH {
+        return Err(-100);
+    }
+    if ptr.is_null() {
+        return Err(-100);
+    }
+    // SAFETY: the caller guarantees a readable node (validated chain from a
+    // non-null root the caller owns); only `depth`-bounded recursion follows.
+    let node = unsafe { &*ptr };
+    match node.format {
+        ENGINE_NODE_NONE => Ok(CoreNode::Null),
+        // SAFETY: union field matches the discriminant by contract.
+        ENGINE_NODE_STRING => {
+            let p = unsafe { node.data.string };
+            if p.is_null() {
+                return Err(-100);
+            }
+            let s = unsafe { CStr::from_ptr(p) }
+                .to_str()
+                .map_err(|_| -5)?
+                .to_owned();
+            Ok(CoreNode::String(s))
+        }
+        ENGINE_NODE_FLAG => Ok(CoreNode::Flag(unsafe { node.data.flag } != 0)),
+        ENGINE_NODE_INT64 => Ok(CoreNode::Int64(unsafe { node.data.int64 })),
+        ENGINE_NODE_DOUBLE => Ok(CoreNode::Double(unsafe { node.data.double_ })),
+        ENGINE_NODE_ARRAY | ENGINE_NODE_MAP => {
+            let is_map = node.format == ENGINE_NODE_MAP;
+            let list = unsafe { node.data.list };
+            if list.is_null() {
+                return Err(-100);
+            }
+            // SAFETY: validated non-null above; `num`/pointers are read now.
+            let (num, values, keys) = unsafe {
+                ((*list).num, (*list).values, (*list).keys)
+            };
+            if num < 0 {
+                return Err(-100);
+            }
+            let n = num as usize;
+            if n == 0 {
+                return Ok(if is_map {
+                    CoreNode::Map(Vec::new())
+                } else {
+                    CoreNode::Array(Vec::new())
+                });
+            }
+            if values.is_null() || (is_map && keys.is_null()) {
+                return Err(-100);
+            }
+            // Incremental push (no giant upfront reserve on hostile `num`).
+            let mut items = Vec::new();
+            let mut pairs = Vec::new();
+            for i in 0..n {
+                // SAFETY: caller contract guarantees `n` readable entries.
+                let child = unsafe { values.add(i) };
+                let owned = node_c_to_owned(child, depth + 1)?;
+                if is_map {
+                    let kptr = unsafe { *keys.add(i) };
+                    if kptr.is_null() {
+                        return Err(-100);
+                    }
+                    let k = unsafe { CStr::from_ptr(kptr) }
+                        .to_str()
+                        .map_err(|_| -5)?
+                        .to_owned();
+                    pairs.push((k, owned));
+                } else {
+                    items.push(owned);
+                }
+            }
+            Ok(if is_map {
+                CoreNode::Map(pairs)
+            } else {
+                CoreNode::Array(items)
+            })
+        }
+        // Reserved 2/6/9 and garbage: never produced, inbound ⇒ error.
+        _ => Err(-100),
+    }
+}
+
+/// Recursively free every string/list reachable from `node` (all
+/// `libc::malloc`-allocated by us), then shallow-reset to NONE, keeping the
+/// struct (mpv `mpv_free_node_contents`, `client.h:857` parity: `:850-856`
+/// NULL-safe, NONE-is-no-op).
+///
+/// Contract: call ONLY on nodes the library allocated (out-params of
+/// `engine_event_to_node` / `engine_command_node` / `engine_command_ret`).
+/// Our trees are ≤ 2 levels, so recursion is safe; freeing caller-built or
+/// already-freed trees is a caller bug (same caveat as mpv).
+fn free_node_contents_inner(node: *mut EngineNodeC) {
+    if node.is_null() {
+        return;
+    }
+    // SAFETY: non-null by the check above; contract guarantees a
+    // library-allocated tree (or NONE/scalar, handled below).
+    let slot = unsafe { &mut *node };
+    match slot.format {
+        ENGINE_NODE_STRING => {
+            let p = unsafe { slot.data.string };
+            if !p.is_null() {
+                // SAFETY: `p` came from `malloc_cstring`, freed exactly once.
+                unsafe {
+                    libc::free(p as *mut c_void);
+                }
+            }
+        }
+        ENGINE_NODE_ARRAY | ENGINE_NODE_MAP => {
+            let is_map = slot.format == ENGINE_NODE_MAP;
+            let list = unsafe { slot.data.list };
+            if !list.is_null() {
+                // SAFETY: `list` came from `alloc_node_into` (`malloc`).
+                let (num, values, keys) = unsafe {
+                    ((*list).num, (*list).values, (*list).keys)
+                };
+                if num > 0 && !values.is_null() {
+                    for i in 0..num as usize {
+                        if is_map && !keys.is_null() {
+                            // SAFETY: `keys[i]` came from `malloc_cstring`.
+                            let k = unsafe { *keys.add(i) };
+                            if !k.is_null() {
+                                unsafe {
+                                    libc::free(k as *mut c_void);
+                                }
+                            }
+                        }
+                        // SAFETY: `values[i]` is a library-filled node.
+                        free_node_contents_inner(unsafe { values.add(i) });
+                    }
+                    // SAFETY: arrays came from `calloc` (or NULL when `n==0`,
+                    // guarded by `num > 0` + null checks above).
+                    unsafe {
+                        libc::free(values as *mut c_void);
+                    }
+                }
+                if is_map && !keys.is_null() {
+                    unsafe {
+                        libc::free(keys as *mut c_void);
+                    }
+                }
+                unsafe {
+                    libc::free(list as *mut c_void);
+                }
+            }
+        }
+        // NONE/FLAG/INT64/DOUBLE/reserved: nothing heap-allocated.
+        _ => {}
+    }
+    reset_node_none(slot);
+}
+
+/// Free the data referenced by a NODE the library handed out (mpv
+/// `mpv_free_node_contents`, `client.h:857` analog).
+///
+/// Recursively frees every string/list reachable from `node`, then resets
+/// `node.format = ENGINE_NODE_NONE` — a shallow reset that keeps the struct
+/// (mpv `:850-856` parity). NULL-safe and NONE-is-no-op. Pair exactly once
+/// with each out-node from `engine_event_to_node` / `engine_command_node` /
+/// `engine_command_ret`; anything else is a caller bug (double-free /
+/// foreign pointer — same contract as `engine_free`).
+#[no_mangle]
+pub unsafe extern "C" fn engine_free_node_contents(node: *mut EngineNodeC) {
+    free_node_contents_inner(node);
+}
+
+/// Resolve a stable `ENGINE_PROPERTY_*` code to its kind (inverse of
+/// `PropertyKind::to_c_code`, codes 1–14). `None` for anything else.
+fn property_kind_from_code(code: i32) -> Option<PropertyKind> {
+    match code {
+        1 => Some(PropertyKind::Position),
+        2 => Some(PropertyKind::Duration),
+        3 => Some(PropertyKind::State),
+        4 => Some(PropertyKind::Volume),
+        5 => Some(PropertyKind::Speed),
+        6 => Some(PropertyKind::Mute),
+        7 => Some(PropertyKind::Filename),
+        8 => Some(PropertyKind::Path),
+        9 => Some(PropertyKind::MediaTitle),
+        10 => Some(PropertyKind::Format),
+        11 => Some(PropertyKind::VideoCodec),
+        12 => Some(PropertyKind::AudioCodec),
+        13 => Some(PropertyKind::PlaylistPos),
+        14 => Some(PropertyKind::PlaylistCount),
+        _ => None,
+    }
+}
+
+/// Build the owned NODE for one C event — the same key layout as core
+/// [`engine_core::event_to_node`] (`"event"` + `"id"` plus per-variant
+/// payload keys), read off the C struct so synthetic caller-built events
+/// convert losslessly:
+///
+/// * `FILE_LOADED`: `"duration"` (double, null when unknown), plus
+///   `"video-streams"` / `"audio-streams"` (int64) from the S6 `file_loaded`
+///   member (legacy `duration_seconds` readers share offset 0, unaffected).
+/// * `SEEK_DONE`: `"position"` (double).
+/// * `WARNING` / `ERROR`: `"message"` (string; NULL pointer ⇒ `""` — synthetic
+///   events carry no context storage; lossy read via `to_string_lossy`, never
+///   an error).
+/// * `PROPERTY_CHANGED`: `"reply-userdata"` (int64), `"name"` (canonical
+///   property string), `"value"` (double). Unknown `property_kind` ⇒ `-6`.
+/// * `END_OF_FILE` / `SHUTDOWN` / `QUEUE_OVERFLOW` / `NONE`: bare (no payload
+///   — mpv likewise puts no `data` behind these).
+fn c_event_to_node(ev: &EngineEvent) -> Result<CoreNode, c_int> {
+    // SAFETY: every union read below matches the discriminant by construction
+    // (each arm reads only its own event's member).
+    match ev.event_type {
+        ENGINE_EVENT_NONE => Ok(CoreNode::map([
+            ("event".to_owned(), CoreNode::String("none".to_owned())),
+            ("id".to_owned(), CoreNode::Int64(0)),
+        ])),
+        ENGINE_EVENT_END_OF_FILE => Ok(CoreNode::map([
+            ("event".to_owned(), CoreNode::String("end-of-file".to_owned())),
+            ("id".to_owned(), CoreNode::Int64(1)),
+        ])),
+        ENGINE_EVENT_SHUTDOWN => Ok(CoreNode::map([
+            ("event".to_owned(), CoreNode::String("shutdown".to_owned())),
+            ("id".to_owned(), CoreNode::Int64(2)),
+        ])),
+        ENGINE_EVENT_FILE_LOADED => {
+            let fl = unsafe { ev.data.file_loaded };
+            let duration = if fl.duration_seconds.is_finite() && fl.duration_seconds >= 0.0 {
+                CoreNode::Double(fl.duration_seconds)
+            } else {
+                CoreNode::Null
+            };
+            Ok(CoreNode::map([
+                ("event".to_owned(), CoreNode::String("file-loaded".to_owned())),
+                ("id".to_owned(), CoreNode::Int64(3)),
+                ("duration".to_owned(), duration),
+                (
+                    "video-streams".to_owned(),
+                    CoreNode::Int64(i64::from(fl.video_streams)),
+                ),
+                (
+                    "audio-streams".to_owned(),
+                    CoreNode::Int64(i64::from(fl.audio_streams)),
+                ),
+            ]))
+        }
+        ENGINE_EVENT_SEEK_DONE => {
+            let pos = unsafe { ev.data.seek_position_seconds };
+            Ok(CoreNode::map([
+                ("event".to_owned(), CoreNode::String("seek-done".to_owned())),
+                ("id".to_owned(), CoreNode::Int64(4)),
+                ("position".to_owned(), CoreNode::Double(pos)),
+            ]))
+        }
+        ENGINE_EVENT_WARNING | ENGINE_EVENT_ERROR => {
+            let (name, id) = if ev.event_type == ENGINE_EVENT_WARNING {
+                ("warning", 5)
+            } else {
+                ("error", 6)
+            };
+            let p = unsafe { ev.data.message };
+            let text = if p.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+            };
+            Ok(CoreNode::map([
+                ("event".to_owned(), CoreNode::String(name.to_owned())),
+                ("id".to_owned(), CoreNode::Int64(id)),
+                ("message".to_owned(), CoreNode::String(text)),
+            ]))
+        }
+        ENGINE_EVENT_QUEUE_OVERFLOW => Ok(CoreNode::map([
+            ("event".to_owned(), CoreNode::String("queue-overflow".to_owned())),
+            ("id".to_owned(), CoreNode::Int64(7)),
+        ])),
+        ENGINE_EVENT_PROPERTY_CHANGED => {
+            let pc = unsafe { ev.data.property };
+            let Some(kind) = property_kind_from_code(pc.property_kind) else {
+                return Err(-6);
+            };
+            Ok(CoreNode::map([
+                (
+                    "event".to_owned(),
+                    CoreNode::String("property-change".to_owned()),
+                ),
+                ("id".to_owned(), CoreNode::Int64(8)),
+                (
+                    "reply-userdata".to_owned(),
+                    CoreNode::Int64(pc.property_id as i64),
+                ),
+                (
+                    "name".to_owned(),
+                    CoreNode::String(engine_core::node::property_node_name(kind).to_owned()),
+                ),
+                ("value".to_owned(), CoreNode::Double(pc.property_value)),
+            ]))
+        }
+        // Unknown event codes (future S8 ids read by an old caller, garbage):
+        // mirror the unknown-property `-6`, not a generic `-100`.
+        _ => Err(-6),
+    }
+}
+
+/// Serialise one event into a NODE map (mpv `mpv_event_to_node`,
+/// `client.h:1655` analog).
+///
+/// `*dst` is fully overwritten (never read) with `libc::malloc`'d allocations
+/// in the [`c_event_to_node`] key layout; release with
+/// `engine_free_node_contents`. `src` is not modified (mpv's "not const due
+/// to prejudice" is not repeated — ours is `*const`). Must handle all 9
+/// current events (VM-doable test matrix: one NODE per event variant, plus
+/// the S6 `file_loaded`/`message` members for lossless payloads).
+///
+/// Returns 0 on success, or a negative error code: `-100` on null `dst`/`src`
+/// or OOM, `-6` on unknown `event_type` / unknown `property_kind`. On error
+/// `*dst` is reset to an empty (`NONE`) node (mpv: "may be left as an empty
+/// node").
+///
+/// mpv reference: `mpv_event_to_node`, `client.h:1606-1638` (+ impl
+/// `player/client.c:1951`).
+#[no_mangle]
+pub unsafe extern "C" fn engine_event_to_node(
+    dst: *mut EngineNodeC,
+    src: *const EngineEvent,
+) -> c_int {
+    if dst.is_null() || src.is_null() {
+        return -100;
+    }
+    // SAFETY: both pointers null-checked above; `src` is only read.
+    let ev = unsafe { &*src };
+    let owned = match c_event_to_node(ev) {
+        Ok(n) => n,
+        Err(code) => {
+            let slot = unsafe { &mut *dst };
+            reset_node_none(slot);
+            return code;
+        }
+    };
+    alloc_node_into(dst, &owned, 0)
+}
+
+/// Convert a scalar NODE into a command argv token (mpv per-command format
+/// compatibility, scoped to what our command table parses): `String` as-is,
+/// `Flag` → `"1"`/`"0"`, `Int64` → decimal, `Double` → [`stringify_double`].
+/// `Null`/containers are not argv tokens (mpv would route them per-command;
+/// our table takes strings) ⇒ `-100`.
+fn node_scalar_to_arg(node: &CoreNode) -> Result<String, c_int> {
+    match node {
+        CoreNode::String(s) => Ok(s.clone()),
+        CoreNode::Flag(b) => Ok(if *b { "1" } else { "0" }.to_owned()),
+        CoreNode::Int64(v) => Ok(v.to_string()),
+        CoreNode::Double(v) => Ok(stringify_double(*v)),
+        CoreNode::Null | CoreNode::Array(_) | CoreNode::Map(_) => Err(-100),
+    }
+}
+
+/// Fill `*result` (non-null) with an empty MAP node via the S5 allocator.
+///
+/// Result payloads in 0.8: none yet — commands return status only, so the NODE
+/// result is an empty map until a result-bearing command exists (documented,
+/// no invented payloads). Callers free with `engine_free_node_contents`
+/// (even the empty map: its list struct is `malloc`'d). OOM ⇒ `-100` (the
+/// command already executed — no rollback; documented).
+fn fill_empty_map(result: *mut EngineNodeC) -> c_int {
+    // SAFETY: `malloc`'d here, freed by `engine_free_node_contents`.
+    unsafe {
+        let list = libc::malloc(std::mem::size_of::<EngineNodeList>()) as *mut EngineNodeList;
+        if list.is_null() {
+            return -100;
+        }
+        (*list).num = 0;
+        (*list)._pad = 0;
+        (*list).values = std::ptr::null_mut();
+        (*list).keys = std::ptr::null_mut();
+        let slot = &mut *result;
+        slot.format = ENGINE_NODE_MAP;
+        slot._pad = 0;
+        slot.data = EngineNodeData { list };
+    }
+    0
+}
+
+/// Execute a command from a NODE (mpv `mpv_command_node`, `client.h:948`
+/// analog).
+///
+/// * `NODE_ARRAY` ⇒ positional argv: each element stringifies via
+///   [`node_scalar_to_arg`], then follows the S3 join path into the
+///   `engine_command` internals (never re-enters the extern). Empty array ⇒
+///   `-100` (mirrors `argc <= 0`).
+/// * `NODE_MAP` ⇒ named args **only where the command table supports them**
+///   (mpv `:948` named-arg caveat verbatim — most commands take positional
+///   arrays, and ours currently take none): requires `"_name"` (else `"name"`
+///   fallback) holding the command string; the optional `"_flags"` array must
+///   be absent or empty (prefixes unsupported); any other key ⇒ `-6`. A
+///   bare `{_name}` map therefore runs zero-arg commands (`playlist-next`,
+///   `stop`, …).
+///
+/// `result` is optional (NULL ⇒ ignored, like mpv); on success a non-NULL
+/// `*result` receives an empty MAP (see [`fill_empty_map`]); on error it is
+/// left untouched (mpv: "not set on error").
+///
+/// Returns 0 on success, or a negative error code: `-100` on null ctx/args,
+/// reserved formats 2/6/9, over-deep nesting, null members, `num < 0`,
+/// missing/non-string `_name`, non-array `_flags`, non-scalar array elements
+/// (plus whatever the command itself returns); `-5` on non-UTF-8 strings;
+/// `-6` on unknown commands / named args / non-empty `_flags` / unknown event
+/// payloads surfaced through commands.
+///
+/// Inbound NODEs are copied-then-used with [`node_c_to_owned`] (depth-checked
+/// at 64 first); caller memory is never freed.
+///
+/// mpv reference: `mpv_command_node`, `client.h:920-948`.
+#[no_mangle]
+pub unsafe extern "C" fn engine_command_node(
+    ctx: *mut EngineCtx,
+    args: *const EngineNodeC,
+    result: *mut EngineNodeC,
+) -> c_int {
+    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+        return -100;
+    };
+    if args.is_null() {
+        let e = EngineError::Other(anyhow::anyhow!("null node args"));
+        ctx.set_error(&e);
+        return e.c_code();
+    }
+    let owned = match node_c_to_owned(args, 0) {
+        Ok(n) => n,
+        Err(code) => {
+            let e = if code == -5 {
+                EngineError::InvalidState("node string is not valid UTF-8".into())
+            } else {
+                EngineError::Other(anyhow::anyhow!("invalid node args"))
+            };
+            ctx.set_error(&e);
+            return e.c_code();
+        }
+    };
+    let argv: Vec<String> = match &owned {
+        CoreNode::Array(items) => {
+            if items.is_empty() {
+                let e = EngineError::Other(anyhow::anyhow!("empty node array"));
+                ctx.set_error(&e);
+                return e.c_code();
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match node_scalar_to_arg(item) {
+                    Ok(s) => out.push(s),
+                    Err(_) => {
+                        let e = EngineError::Other(anyhow::anyhow!(
+                            "command array takes scalar args only"
+                        ));
+                        ctx.set_error(&e);
+                        return e.c_code();
+                    }
+                }
+            }
+            out
+        }
+        CoreNode::Map(_) => {
+            let name_node = owned.find("_name").or_else(|| owned.find("name"));
+            let Some(name_node) = name_node else {
+                let e = EngineError::Other(anyhow::anyhow!(
+                    "node map needs \"_name\" (or \"name\")"
+                ));
+                ctx.set_error(&e);
+                return e.c_code();
+            };
+            let CoreNode::String(name) = name_node else {
+                let e = EngineError::Other(anyhow::anyhow!("\"_name\" must be a string"));
+                ctx.set_error(&e);
+                return e.c_code();
+            };
+            if let Some(flags) = owned.find("_flags") {
+                let CoreNode::Array(flags) = flags else {
+                    let e = EngineError::Other(anyhow::anyhow!("\"_flags\" must be an array"));
+                    ctx.set_error(&e);
+                    return e.c_code();
+                };
+                if !flags.is_empty() {
+                    let e = EngineError::NotFound("command prefixes unsupported".into());
+                    ctx.set_error(&e);
+                    return e.c_code();
+                }
+            }
+            if let CoreNode::Map(pairs) = &owned {
+                if pairs
+                    .iter()
+                    .any(|(k, _)| k != "_name" && k != "name" && k != "_flags")
+                {
+                    let e = EngineError::NotFound(
+                        "named command args unsupported (use positional arrays)".into(),
+                    );
+                    ctx.set_error(&e);
+                    return e.c_code();
+                }
+            }
+            vec![name.clone()]
+        }
+        _ => {
+            let e = EngineError::Other(anyhow::anyhow!("command node must be an array or map"));
+            ctx.set_error(&e);
+            return e.c_code();
+        }
+    };
+    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let rc = ctx.command_argv(&refs);
+    if rc != 0 || result.is_null() {
+        return rc;
+    }
+    let fill = fill_empty_map(result);
+    if fill != 0 {
+        let e = EngineError::Other(anyhow::anyhow!("out of memory for result node"));
+        ctx.set_error(&e);
+        return e.c_code();
+    }
+    rc
+}
+
+/// Execute a command from argv and return a result NODE (mpv `mpv_command_ret`,
+/// `client.h:964` analog).
+///
+/// `argv[0..argc]` follows the S3 join path into the `engine_command`
+/// internals (same codes as `engine_command_argv`: null ctx/argv, `argc <= 0`,
+/// null element ⇒ `-100`; non-UTF-8 ⇒ `-5`). `result` is optional (NULL ⇒
+/// ignored); on success a non-NULL `*result` receives an empty MAP (see
+/// [`fill_empty_map`] — no result-bearing commands exist yet); on error it is
+/// left untouched.
+///
+/// mpv reference: `mpv_command_ret`, `client.h:964` (NULL-terminated `args`;
+/// ours takes explicit `argc` like `engine_command_argv`).
+#[no_mangle]
+pub unsafe extern "C" fn engine_command_ret(
+    ctx: *mut EngineCtx,
+    argv: *const *const c_char,
+    argc: c_int,
+    result: *mut EngineNodeC,
+) -> c_int {
+    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+        return -100;
+    };
+    if argv.is_null() || argc <= 0 {
+        let e = EngineError::Other(anyhow::anyhow!("null argv or non-positive argc"));
+        ctx.set_error(&e);
+        return e.c_code();
+    }
+    let mut args = Vec::with_capacity(argc as usize);
+    for i in 0..argc as usize {
+        // SAFETY: `argv` is non-null and `argc > 0`; the caller guarantees
+        // `argc` readable pointers.
+        let ptr = unsafe { *argv.add(i) };
+        if ptr.is_null() {
+            let e = EngineError::Other(anyhow::anyhow!("argv[{i}] is null"));
+            ctx.set_error(&e);
+            return e.c_code();
+        }
+        match unsafe { CStr::from_ptr(ptr) }.to_str() {
+            Ok(s) => args.push(s),
+            Err(_) => {
+                let e = EngineError::InvalidState(format!("argv[{i}] is not valid UTF-8"));
+                ctx.set_error(&e);
+                return e.c_code();
+            }
+        }
+    }
+    let rc = ctx.command_argv(&args);
+    if rc != 0 || result.is_null() {
+        return rc;
+    }
+    let fill = fill_empty_map(result);
+    if fill != 0 {
+        let e = EngineError::Other(anyhow::anyhow!("out of memory for result node"));
+        ctx.set_error(&e);
+        return e.c_code();
+    }
+    rc
 }
 
 // ── ABI 0.5 tests ────────────────────────────────────────────────────────────
@@ -3155,5 +4061,576 @@ mod tests {
         // `playlist-next` at the single (last) entry → -5, no I/O.
         assert_eq!(ctx.command("playlist-next"), -5);
         assert_eq!(ctx.command("playlist-prev"), -5);
+    }
+
+    // ── libmpv parity S6: NODE FFI + command_node/ret ──────────────────────
+
+    /// Heap node with NONE payload (safe to overwrite via `alloc_node_into`,
+    /// which never reads `*dst`). Freed with [`destroy_c_tree`].
+    fn malloc_node() -> *mut EngineNodeC {
+        Box::into_raw(Box::new(EngineNodeC {
+            format: ENGINE_NODE_NONE,
+            _pad: 0,
+            data: EngineNodeData { int64: 0 },
+        }))
+    }
+
+    /// Fully free a test tree built by [`build_c_tree`]: contents (malloc'd)
+    /// via the real extern, then the struct itself (Rust-boxed).
+    fn destroy_c_tree(ptr: *mut EngineNodeC) {
+        unsafe {
+            engine_free_node_contents(ptr);
+            drop(Box::from_raw(ptr));
+        }
+    }
+
+    /// Build a heap C tree from an owned value via the real allocator.
+    fn build_c_tree(owned: &CoreNode) -> *mut EngineNodeC {
+        let ptr = malloc_node();
+        assert_eq!(alloc_node_into(ptr, owned, 0), 0);
+        ptr
+    }
+
+    /// Copy a C tree back to owned via the real inbound path.
+    fn read_c_tree(ptr: *const EngineNodeC) -> Result<CoreNode, c_int> {
+        node_c_to_owned(ptr, 0)
+    }
+
+    #[test]
+    fn node_discriminants_match_mpv_format_values() {
+        // mpv_format values (client.h:630-754): NONE=0 STRING=1 OSD=2 FLAG=3
+        // INT64=4 DOUBLE=5 NODE=6 ARRAY=7 MAP=8 BYTE_ARRAY=9. We reuse every
+        // covered value verbatim; 2/6/9 stay reserved (never produced).
+        assert_eq!(ENGINE_NODE_NONE, 0);
+        assert_eq!(ENGINE_NODE_STRING, 1);
+        assert_eq!(ENGINE_NODE_FLAG, 3);
+        assert_eq!(ENGINE_NODE_INT64, 4);
+        assert_eq!(ENGINE_NODE_DOUBLE, 5);
+        assert_eq!(ENGINE_NODE_ARRAY, 7);
+        assert_eq!(ENGINE_NODE_MAP, 8);
+    }
+
+    #[test]
+    fn node_owned_round_trips_through_c() {
+        let cases = vec![
+            CoreNode::Null,
+            CoreNode::Flag(true),
+            CoreNode::Flag(false),
+            CoreNode::Int64(-42),
+            CoreNode::Int64(i64::MAX),
+            CoreNode::Double(3.5),
+            CoreNode::String(String::new()),
+            CoreNode::String("smoke.mp4 — 日本語 🎬".to_owned()),
+            CoreNode::Array(vec![]),
+            CoreNode::Map(vec![]),
+            CoreNode::Array(vec![CoreNode::Int64(1), CoreNode::String("x".into())]),
+            CoreNode::Map(vec![
+                ("event".to_owned(), CoreNode::String("file-loaded".to_owned())),
+                ("id".to_owned(), CoreNode::Int64(3)),
+                (
+                    "nested".to_owned(),
+                    CoreNode::Array(vec![CoreNode::Map(vec![(
+                        "k".to_owned(),
+                        CoreNode::Double(1.5),
+                    )])]),
+                ),
+            ]),
+        ];
+        for owned in cases {
+            let ptr = build_c_tree(&owned);
+            // Spot-check the discriminant on the C side.
+            let format = unsafe { (*ptr).format };
+            let want = match &owned {
+                CoreNode::Null => ENGINE_NODE_NONE,
+                CoreNode::Flag(_) => ENGINE_NODE_FLAG,
+                CoreNode::Int64(_) => ENGINE_NODE_INT64,
+                CoreNode::Double(_) => ENGINE_NODE_DOUBLE,
+                CoreNode::String(_) => ENGINE_NODE_STRING,
+                CoreNode::Array(_) => ENGINE_NODE_ARRAY,
+                CoreNode::Map(_) => ENGINE_NODE_MAP,
+            };
+            assert_eq!(format, want, "discriminant for {owned:?}");
+            assert_eq!(read_c_tree(ptr), Ok(owned), "round-trip");
+            destroy_c_tree(ptr);
+        }
+    }
+
+    #[test]
+    fn free_node_handles_null_none_and_nested() {
+        // NULL-safe (mpv :850 parity) and NONE-is-no-op.
+        unsafe {
+            engine_free_node_contents(std::ptr::null_mut());
+        }
+        let mut none = EngineNodeC {
+            format: ENGINE_NODE_NONE,
+            _pad: 0,
+            data: EngineNodeData { int64: 0 },
+        };
+        unsafe {
+            engine_free_node_contents(&mut none);
+        }
+        assert_eq!(none.format, ENGINE_NODE_NONE);
+        // Nested tree frees without crashing and resets the root to NONE.
+        let ptr = build_c_tree(&CoreNode::Map(vec![(
+            "a".to_owned(),
+            CoreNode::Array(vec![CoreNode::String("x".into())]),
+        )]));
+        assert_eq!(unsafe { (*ptr).format }, ENGINE_NODE_MAP);
+        unsafe {
+            engine_free_node_contents(ptr);
+        }
+        assert_eq!(unsafe { (*ptr).format }, ENGINE_NODE_NONE);
+        unsafe {
+            drop(Box::from_raw(ptr));
+        }
+    }
+
+    /// Build a synthetic C event on the stack. `message` storage (for
+    /// warning/error) must outlive the call — the caller keeps the CString.
+    fn synth_event(
+        event_type: u32,
+        data: EngineEventData,
+    ) -> EngineEvent {
+        EngineEvent {
+            event_type,
+            _pad: 0,
+            data,
+        }
+    }
+
+    #[test]
+    fn event_to_node_covers_all_nine_current_events() {
+        let warn_text = CString::new("fell back to swdec").unwrap();
+        let err_text = CString::new("boom").unwrap();
+        // (event_type, data, want_name, want_id)
+        let cases: Vec<(u32, EngineEventData, &str, i64)> = vec![
+            (
+                ENGINE_EVENT_END_OF_FILE,
+                EngineEventData { none: 0 },
+                "end-of-file",
+                1,
+            ),
+            (
+                ENGINE_EVENT_SHUTDOWN,
+                EngineEventData { none: 0 },
+                "shutdown",
+                2,
+            ),
+            (
+                ENGINE_EVENT_FILE_LOADED,
+                EngineEventData {
+                    file_loaded: FileLoadedData {
+                        duration_seconds: 5.5,
+                        video_streams: 1,
+                        audio_streams: 2,
+                    },
+                },
+                "file-loaded",
+                3,
+            ),
+            (
+                ENGINE_EVENT_SEEK_DONE,
+                EngineEventData {
+                    seek_position_seconds: 3.0,
+                },
+                "seek-done",
+                4,
+            ),
+            (
+                ENGINE_EVENT_WARNING,
+                EngineEventData {
+                    message: warn_text.as_ptr(),
+                },
+                "warning",
+                5,
+            ),
+            (
+                ENGINE_EVENT_ERROR,
+                EngineEventData {
+                    message: err_text.as_ptr(),
+                },
+                "error",
+                6,
+            ),
+            (
+                ENGINE_EVENT_QUEUE_OVERFLOW,
+                EngineEventData { none: 0 },
+                "queue-overflow",
+                7,
+            ),
+            (
+                ENGINE_EVENT_PROPERTY_CHANGED,
+                EngineEventData {
+                    property: PropertyChangedData {
+                        property_id: 7,
+                        property_kind: 4, // volume
+                        property_value: 75.0,
+                    },
+                },
+                "property-change",
+                8,
+            ),
+            (ENGINE_EVENT_NONE, EngineEventData { none: 0 }, "none", 0),
+        ];
+        for (event_type, data, want_name, want_id) in cases {
+            let ev = synth_event(event_type, data);
+            let dst = malloc_node();
+            let rc = unsafe { engine_event_to_node(dst, &ev) };
+            assert_eq!(rc, 0, "event {event_type}");
+            let owned = read_c_tree(dst).expect("node must parse");
+            assert_eq!(
+                owned.find("event"),
+                Some(&CoreNode::String(want_name.to_owned())),
+                "event {event_type} name"
+            );
+            assert_eq!(
+                owned.find("id"),
+                Some(&CoreNode::Int64(want_id)),
+                "event {event_type} id"
+            );
+            destroy_c_tree(dst);
+        }
+        // Payload spot-checks (lossless FileLoaded + property + seek + warn).
+        let ev = synth_event(
+            ENGINE_EVENT_FILE_LOADED,
+            EngineEventData {
+                file_loaded: FileLoadedData {
+                    duration_seconds: 5.5,
+                    video_streams: 1,
+                    audio_streams: 2,
+                },
+            },
+        );
+        let dst = malloc_node();
+        assert_eq!(unsafe { engine_event_to_node(dst, &ev) }, 0);
+        let owned = read_c_tree(dst).unwrap();
+        assert_eq!(owned.find("duration"), Some(&CoreNode::Double(5.5)));
+        assert_eq!(owned.find("video-streams"), Some(&CoreNode::Int64(1)));
+        assert_eq!(owned.find("audio-streams"), Some(&CoreNode::Int64(2)));
+        destroy_c_tree(dst);
+
+        let ev = synth_event(
+            ENGINE_EVENT_PROPERTY_CHANGED,
+            EngineEventData {
+                property: PropertyChangedData {
+                    property_id: 9,
+                    property_kind: 6, // mute
+                    property_value: 1.0,
+                },
+            },
+        );
+        let dst = malloc_node();
+        assert_eq!(unsafe { engine_event_to_node(dst, &ev) }, 0);
+        let owned = read_c_tree(dst).unwrap();
+        assert_eq!(owned.find("reply-userdata"), Some(&CoreNode::Int64(9)));
+        assert_eq!(
+            owned.find("name"),
+            Some(&CoreNode::String("mute".to_owned()))
+        );
+        assert_eq!(owned.find("value"), Some(&CoreNode::Double(1.0)));
+        destroy_c_tree(dst);
+
+        // Unknown event type / property kind ⇒ -6, dst reset to NONE.
+        let ev = synth_event(999, EngineEventData { none: 0 });
+        let dst = malloc_node();
+        assert_eq!(unsafe { engine_event_to_node(dst, &ev) }, -6);
+        assert_eq!(unsafe { (*dst).format }, ENGINE_NODE_NONE);
+        destroy_c_tree(dst);
+        let ev = synth_event(
+            ENGINE_EVENT_PROPERTY_CHANGED,
+            EngineEventData {
+                property: PropertyChangedData {
+                    property_id: 1,
+                    property_kind: 999,
+                    property_value: 0.0,
+                },
+            },
+        );
+        let dst = malloc_node();
+        assert_eq!(unsafe { engine_event_to_node(dst, &ev) }, -6);
+        destroy_c_tree(dst);
+        // Null surface ⇒ -100.
+        let ev = synth_event(ENGINE_EVENT_SHUTDOWN, EngineEventData { none: 0 });
+        assert_eq!(
+            unsafe { engine_event_to_node(std::ptr::null_mut(), &ev) },
+            -100
+        );
+        assert_eq!(
+            unsafe { engine_event_to_node(malloc_node(), std::ptr::null()) },
+            -100
+        );
+    }
+
+    #[test]
+    fn command_node_array_dispatch_matches_string_form() {
+        let mut ctx = bare_ctx();
+        let ptr: *mut EngineCtx = &mut ctx;
+        let run = |ptr: *mut EngineCtx, words: &[&str]| {
+            let owned = CoreNode::Array(
+                words.iter().map(|w| CoreNode::String((*w).to_owned())).collect(),
+            );
+            let args = build_c_tree(&owned);
+            let mut res = EngineNodeC {
+                format: 999,
+                _pad: 0,
+                data: EngineNodeData { int64: 0 },
+            };
+            let rc = unsafe { engine_command_node(ptr, args, &mut res) };
+            destroy_c_tree(args);
+            (rc, res)
+        };
+        // set/add parity.
+        let (rc, mut res) = run(ptr, &["set", "volume", "50"]);
+        assert_eq!(rc, 0);
+        assert_eq!(unsafe { res.format }, ENGINE_NODE_MAP);
+        unsafe { engine_free_node_contents(&mut res as *mut _) };
+        assert_eq!(ctx.property("volume"), Some(50.0));
+        let (rc, _) = run(ptr, &["add", "volume", "10"]);
+        assert_eq!(rc, 0);
+        assert_eq!(ctx.property("volume"), Some(60.0));
+        // Scalar coercion: INT64 element stringifies (set speed 2).
+        let owned = CoreNode::Array(vec![
+            CoreNode::String("set".into()),
+            CoreNode::String("speed".into()),
+            CoreNode::Int64(2),
+        ]);
+        let args = build_c_tree(&owned);
+        assert_eq!(unsafe { engine_command_node(ptr, args, std::ptr::null_mut()) }, 0);
+        destroy_c_tree(args);
+        assert_eq!(ctx.property("speed"), Some(2.0));
+        // cycle mute toggles (bare ctx, no session needed).
+        let (rc, _) = run(ptr, &["cycle", "mute"]);
+        assert_eq!(rc, 0);
+        assert_eq!(ctx.property("mute"), Some(1.0));
+        // Unknown command ⇒ -6 and result untouched (sentinel survives).
+        let (rc, res) = run(ptr, &["frobnicate"]);
+        assert_eq!(rc, -6);
+        assert_eq!(unsafe { res.format }, 999);
+        // NULL result is fine (mpv "pass NULL if unused").
+        let owned = CoreNode::Array(vec![CoreNode::String("cycle".into()), CoreNode::String("mute".into())]);
+        let args = build_c_tree(&owned);
+        assert_eq!(
+            unsafe { engine_command_node(ptr, args, std::ptr::null_mut()) },
+            0
+        );
+        destroy_c_tree(args);
+    }
+
+    #[test]
+    fn command_node_map_rules() {
+        let mut ctx = bare_ctx();
+        let ptr: *mut EngineCtx = &mut ctx;
+        let run_map = |ptr: *mut EngineCtx, pairs: Vec<(String, CoreNode)>| {
+            let args = build_c_tree(&CoreNode::Map(pairs));
+            let mut res = EngineNodeC {
+                format: 999,
+                _pad: 0,
+                data: EngineNodeData { int64: 0 },
+            };
+            let rc = unsafe { engine_command_node(ptr, args, &mut res) };
+            destroy_c_tree(args);
+            (rc, unsafe { res.format })
+        };
+        // Bare {_name} runs zero-arg commands (playlist-clear is idempotent).
+        let (rc, fmt) = run_map(
+            ptr,
+            vec![("_name".to_owned(), CoreNode::String("playlist-clear".into()))],
+        );
+        assert_eq!(rc, 0);
+        assert_eq!(fmt, ENGINE_NODE_MAP);
+        // "name" fallback (mpv compat) + empty _flags accepted.
+        let (rc, _) = run_map(
+            ptr,
+            vec![
+                ("name".to_owned(), CoreNode::String("playlist-clear".into())),
+                ("_flags".to_owned(), CoreNode::Array(vec![])),
+            ],
+        );
+        assert_eq!(rc, 0);
+        // Named args ⇒ -6 (mpv caveat verbatim); result untouched.
+        let (rc, fmt) = run_map(
+            ptr,
+            vec![
+                ("_name".to_owned(), CoreNode::String("set".into())),
+                ("volume".to_owned(), CoreNode::String("50".into())),
+            ],
+        );
+        assert_eq!(rc, -6);
+        assert_eq!(fmt, 999);
+        // Non-empty _flags ⇒ -6 (prefixes unsupported).
+        let (rc, _) = run_map(
+            ptr,
+            vec![
+                ("_name".to_owned(), CoreNode::String("playlist-clear".into())),
+                (
+                    "_flags".to_owned(),
+                    CoreNode::Array(vec![CoreNode::String("async".into())]),
+                ),
+            ],
+        );
+        assert_eq!(rc, -6);
+        // Missing _name/name ⇒ -100; non-string _name ⇒ -100.
+        let (rc, _) = run_map(ptr, vec![("x".to_owned(), CoreNode::Int64(1))]);
+        assert_eq!(rc, -100);
+        let (rc, _) = run_map(ptr, vec![("_name".to_owned(), CoreNode::Int64(1))]);
+        assert_eq!(rc, -100);
+    }
+
+    #[test]
+    fn command_node_rejects_bad_input() {
+        let mut ctx = bare_ctx();
+        let ptr: *mut EngineCtx = &mut ctx;
+        // Null ctx / null args ⇒ -100.
+        let args = build_c_tree(&CoreNode::Array(vec![CoreNode::String("stop".into())]));
+        assert_eq!(
+            unsafe { engine_command_node(std::ptr::null_mut(), args, std::ptr::null_mut()) },
+            -100
+        );
+        assert_eq!(
+            unsafe { engine_command_node(ptr, std::ptr::null(), std::ptr::null_mut()) },
+            -100
+        );
+        destroy_c_tree(args);
+        // Reserved formats 2/6/9 + garbage ⇒ -100.
+        for bad in [2u32, 6, 9, 77] {
+            let mut node = EngineNodeC {
+                format: bad,
+                _pad: 0,
+                data: EngineNodeData { int64: 0 },
+            };
+            assert_eq!(
+                unsafe { engine_command_node(ptr, &node, std::ptr::null_mut()) },
+                -100,
+                "format {bad}"
+            );
+        }
+        // Empty array ⇒ -100 (mirrors argc <= 0); scalar root ⇒ -100.
+        let args = build_c_tree(&CoreNode::Array(vec![]));
+        assert_eq!(
+            unsafe { engine_command_node(ptr, args, std::ptr::null_mut()) },
+            -100
+        );
+        destroy_c_tree(args);
+        let args = build_c_tree(&CoreNode::String("stop".into()));
+        assert_eq!(
+            unsafe { engine_command_node(ptr, args, std::ptr::null_mut()) },
+            -100
+        );
+        destroy_c_tree(args);
+        // Non-scalar array element ⇒ -100.
+        let args = build_c_tree(&CoreNode::Array(vec![
+            CoreNode::String("set".into()),
+            CoreNode::Array(vec![]),
+        ]));
+        assert_eq!(
+            unsafe { engine_command_node(ptr, args, std::ptr::null_mut()) },
+            -100
+        );
+        destroy_c_tree(args);
+    }
+
+    /// Build a hostile `depth`-deep nested single-child array chain (malloc'd,
+    /// freed with [`destroy_c_tree`]; recursion in free is 65-deep max here).
+    fn deep_c_array(depth: usize) -> *mut EngineNodeC {
+        let mut inner = malloc_node();
+        unsafe {
+            (*inner).format = ENGINE_NODE_INT64;
+            (*inner).data = EngineNodeData { int64: 1 };
+        }
+        for _ in 0..depth {
+            let list = unsafe {
+                libc::malloc(std::mem::size_of::<EngineNodeList>()) as *mut EngineNodeList
+            };
+            assert!(!list.is_null());
+            let values = unsafe {
+                libc::calloc(1, std::mem::size_of::<EngineNodeC>()) as *mut EngineNodeC
+            };
+            assert!(!values.is_null());
+            unsafe {
+                (*list).num = 1;
+                (*list)._pad = 0;
+                (*list).values = values;
+                (*list).keys = std::ptr::null_mut();
+                std::ptr::copy_nonoverlapping(inner, values, 1);
+                libc::free(inner as *mut c_void);
+                inner = libc::malloc(std::mem::size_of::<EngineNodeC>()) as *mut EngineNodeC;
+                assert!(!inner.is_null());
+                (*inner).format = ENGINE_NODE_ARRAY;
+                (*inner)._pad = 0;
+                (*inner).data = EngineNodeData { list };
+            }
+        }
+        inner
+    }
+
+    #[test]
+    fn command_node_depth_cap_rejects_hostile_nesting() {
+        let mut ctx = bare_ctx();
+        let ptr: *mut EngineCtx = &mut ctx;
+        // Depth 64 is structurally accepted (matches `check_depth(64)` on the
+        // owned side); it fails later as a non-scalar command element,
+        // proving the depth gate passed and dispatch was reached.
+        let ok = deep_c_array(engine_core::MAX_NODE_DEPTH);
+        assert!(read_c_tree(ok).is_ok(), "depth-64 must pass the gate");
+        destroy_c_tree(ok);
+        // Depth 65 ⇒ -100 from the inbound copy, before any dispatch.
+        let hostile = deep_c_array(engine_core::MAX_NODE_DEPTH + 1);
+        assert_eq!(read_c_tree(hostile), Err(-100));
+        assert_eq!(
+            unsafe { engine_command_node(ptr, hostile, std::ptr::null_mut()) },
+            -100
+        );
+        destroy_c_tree(hostile);
+    }
+
+    #[test]
+    fn command_ret_returns_empty_map_result() {
+        let mut ctx = bare_ctx();
+        let ptr: *mut EngineCtx = &mut ctx;
+        let set = CString::new("set").unwrap();
+        let vol = CString::new("volume").unwrap();
+        let sixty = CString::new("60").unwrap();
+        let argv = [set.as_ptr(), vol.as_ptr(), sixty.as_ptr()];
+        let mut res = EngineNodeC {
+            format: 999,
+            _pad: 0,
+            data: EngineNodeData { int64: 0 },
+        };
+        let rc = unsafe { engine_command_ret(ptr, argv.as_ptr(), 3, &mut res) };
+        assert_eq!(rc, 0);
+        assert_eq!(unsafe { res.format }, ENGINE_NODE_MAP);
+        assert_eq!(unsafe { (*res.data.list).num }, 0);
+        unsafe { engine_free_node_contents(&mut res as *mut _) };
+        assert_eq!(ctx.property("volume"), Some(60.0));
+        // NULL result ignored; error leaves result untouched.
+        assert_eq!(
+            unsafe { engine_command_ret(ptr, argv.as_ptr(), 3, std::ptr::null_mut()) },
+            0
+        );
+        let bogus = CString::new("frobnicate").unwrap();
+        let bad_argv = [bogus.as_ptr()];
+        let mut res = EngineNodeC {
+            format: 999,
+            _pad: 0,
+            data: EngineNodeData { int64: 0 },
+        };
+        assert_eq!(
+            unsafe { engine_command_ret(ptr, bad_argv.as_ptr(), 1, &mut res) },
+            -6
+        );
+        assert_eq!(unsafe { res.format }, 999);
+        // Null surface ⇒ -100.
+        assert_eq!(
+            unsafe { engine_command_ret(std::ptr::null_mut(), argv.as_ptr(), 3, std::ptr::null_mut()) },
+            -100
+        );
+        assert_eq!(
+            unsafe { engine_command_ret(ptr, std::ptr::null(), 3, std::ptr::null_mut()) },
+            -100
+        );
+        assert_eq!(
+            unsafe { engine_command_ret(ptr, argv.as_ptr(), 0, std::ptr::null_mut()) },
+            -100
+        );
     }
 }
