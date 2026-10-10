@@ -135,6 +135,25 @@ pub enum EngineEvent {
     /// Pushed synchronously by the seek entry point; completion keeps
     /// `SeekComplete` (+ position) and `PlaybackRestart`. Bare, no payload.
     SeekStart,
+
+    /// A registered hook point paused the load path and waits for
+    /// `engine_hook_continue` (mpv `MPV_EVENT_HOOK`, S9).
+    ///
+    /// Pushed in `load_path` at the `on_load` / `on_preloaded` / `on_loaded`
+    /// points, once per matching registration (lower priority first, ties in
+    /// registration order). `id` is the continuation id for
+    /// `engine_hook_continue` (exactly-once); `userdata` echoes the
+    /// `reply_userdata` passed to `engine_hook_add`. Un-continued hooks
+    /// auto-continue after 5 s with a `Warning` (mpv blocks indefinitely;
+    /// we do not — a dead embedder must not wedge a load forever).
+    Hook {
+        /// Hook point name (`"on_load"`, `"on_preloaded"`, `"on_loaded"`).
+        name: String,
+        /// Continuation id (pass to `engine_hook_continue`, exactly once).
+        id: u64,
+        /// Echo of the `engine_hook_add` `reply_userdata`.
+        userdata: u64,
+    },
 }
 
 /// Static introspection name for an `ENGINE_EVENT_*` code (mpv
@@ -147,7 +166,8 @@ pub enum EngineEvent {
 /// `PLAYBACK_RESTART`, 11 `VIDEO_RECONFIG`, 12 `AUDIO_RECONFIG`, 13
 /// `SEEK_START`). Names are kebab-case
 /// of our constant suffixes (note `seek-done`: mpv's deprecated-adjacent
-/// `SEEK` is `"seek"`, but our event reports completion only). Returns `None`
+/// `SEEK` is `"seek"`, but our event reports completion only). S9 adds code
+/// 14 `HOOK` (`"hook"`). Returns `None`
 /// for unknown codes; the FFI layer maps that to NULL (mpv `:1392` parity:
 /// unknown ⇒ NULL, never a placeholder).
 pub fn event_name(event_type: u32) -> Option<&'static str> {
@@ -166,6 +186,7 @@ pub fn event_name(event_type: u32) -> Option<&'static str> {
         11 => Some("video-reconfig"),
         12 => Some("audio-reconfig"),
         13 => Some("seek-start"),
+        14 => Some("hook"),
         _ => None,
     }
 }
@@ -366,8 +387,8 @@ impl EventBus {
         if event_name(code).is_none() {
             return Err(MaskError::UnknownEvent);
         }
-        // `code < 64` holds: every named code is < 64 (today 0–8; S8 adds
-        // 9–13 — still far below the shift limit).
+        // `code < 64` holds: every named code is < 64 (today 0–14 — S8
+        // added 9–13, S9 added 14 — still far below the shift limit).
         let bit = 1u64 << code;
         if enable {
             self.mask.fetch_or(bit, Ordering::Relaxed);
@@ -571,11 +592,12 @@ mod tests {
             (11, "video-reconfig"),
             (12, "audio-reconfig"),
             (13, "seek-start"),
+            (14, "hook"),
         ];
         for (code, want) in table {
             assert_eq!(event_name(code), Some(want), "code {code}");
         }
-        assert_eq!(event_name(14), None);
+        assert_eq!(event_name(15), None);
         assert_eq!(event_name(100), None);
         assert_eq!(event_name(u32::MAX), None);
     }
@@ -585,10 +607,10 @@ mod tests {
     #[test]
     fn mask_defaults_all_on_and_filters_at_push() {
         let bus = EventBus::new(8);
-        for code in 0..14 {
+        for code in 0..15 {
             assert!(bus.is_enabled(code), "code {code} on by default");
         }
-        assert!(!bus.is_enabled(14));
+        assert!(!bus.is_enabled(15));
         assert!(!bus.is_enabled(100));
         // Disable file-loaded: pushes are dropped silently (no queue entry,
         // no overflow marker).
@@ -615,7 +637,7 @@ mod tests {
     #[test]
     fn mask_rejects_unknown_codes() {
         let bus = EventBus::new(8);
-        assert_eq!(bus.set_enabled(14, false), Err(MaskError::UnknownEvent));
+        assert_eq!(bus.set_enabled(15, false), Err(MaskError::UnknownEvent));
         assert_eq!(bus.set_enabled(100, true), Err(MaskError::UnknownEvent));
         assert_eq!(bus.set_enabled(u32::MAX, true), Err(MaskError::UnknownEvent));
         assert!(bus.set_enabled(0, false).is_ok());

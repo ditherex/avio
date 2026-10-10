@@ -10,6 +10,11 @@
  *   command_ret argv + empty-MAP result;
  *   free_node_contents lifecycle (nested free resets to NONE, NULL-safe).
  *
+ * S9 hooks: add/continue validation, synthetic HOOK event_to_node, an
+ *   unknown-name hook that never fires across a real load (argv[1] fixture),
+ *   an on_load round trip (loader thread blocks, main thread continues),
+ *   and a timeout soak pinning the 5 s auto-continue bound.
+ *
  * Inbound arg trees live on the stack (string pointers aim at literals):
  * the library copies-then-uses and never frees caller memory. Out-nodes
  * from event_to_node/command_ret are malloc'd: freed exactly once with
@@ -18,6 +23,8 @@
  * Usage: node [ignored]
  */
 #include "common.h"
+
+#include <pthread.h>
 
 /* Find key in a MAP node; NULL when absent or not a map. */
 static engine_node_t *map_find(engine_node_t *n, const char *key)
@@ -50,10 +57,24 @@ static int check_f64_node(engine_node_t *n, double want)
     return n != NULL && n->format == ENGINE_NODE_DOUBLE && n->data.double_ == want;
 }
 
+/* Loader thread for the S9 round trip: the load blocks in `on_load` until
+ * the main thread drains the HOOK event and continues it. */
+struct load_args {
+    struct engine_ctx *ctx;
+    const char *path;
+    int rc;
+};
+
+static void *hook_loader(void *p)
+{
+    struct load_args *a = (struct load_args *)p;
+    a->rc = engine_load_file(a->ctx, a->path);
+    return NULL;
+}
+
 int main(int argc, char **argv)
 {
-    (void)argc;
-    (void)argv;
+    const char *fixture = (argc > 1) ? argv[1] : NULL;
 
     /* ── discriminant values reuse mpv_format verbatim ── */
     CHECK(ENGINE_NODE_NONE == 0 && ENGINE_NODE_STRING == 1 &&
@@ -230,6 +251,151 @@ int main(int argc, char **argv)
               "command_ret null argv -> -100");
         CHECK(engine_command_ret(ctx, argv, 0, NULL) == -100,
               "command_ret argc 0 -> -100");
+    }
+
+    /* ── S9 hooks: validation edges (no fixture) ── */
+    {
+        CHECK(engine_hook_add(NULL, 1, "on_load", 0) == -100,
+              "hook_add null ctx -> -100");
+        CHECK(engine_hook_add(ctx, 1, NULL, 0) == -100,
+              "hook_add null name -> -100");
+        CHECK(engine_hook_continue(NULL, 41) == -100,
+              "hook_continue null ctx -> -100");
+        CHECK(engine_hook_continue(ctx, 999999) == -6,
+              "hook_continue unknown id -> -6");
+        CHECK(engine_hook_add(ctx, 3, "on_frobnicator", 0) == 0,
+              "hook_add unknown name registers (never fires)");
+        CHECK(engine_event_name(ENGINE_EVENT_HOOK) != NULL &&
+              strcmp(engine_event_name(ENGINE_EVENT_HOOK), "hook") == 0,
+              "event_name(HOOK) is \"hook\"");
+    }
+
+    /* ── S9: synthetic HOOK event_to_node ── */
+    {
+        engine_node_t node = { .format = 999, ._pad = 0, .data = { .int64 = 0 } };
+        struct engine_event_t ev;
+        ev.event_type = ENGINE_EVENT_HOOK;
+        ev._pad = 0;
+        ev.data.hook.name = "on_load";
+        ev.data.hook.id = 41;
+        ev.data.hook.reply_userdata = 7;
+        CHECK(engine_event_to_node(&node, &ev) == 0, "event_to_node(HOOK) rc=0");
+        CHECK(check_str_node(map_find(&node, "event"), "hook"),
+              "HOOK node event=\"hook\"");
+        CHECK(check_i64_node(map_find(&node, "id"), 14), "HOOK node id=14");
+        CHECK(check_str_node(map_find(&node, "name"), "on_load"),
+              "HOOK node name=\"on_load\"");
+        CHECK(check_i64_node(map_find(&node, "hook-id"), 41),
+              "HOOK node hook-id=41");
+        CHECK(check_i64_node(map_find(&node, "reply-userdata"), 7),
+              "HOOK node reply-userdata=7");
+        engine_free_node_contents(&node);
+    }
+
+    if (fixture == NULL) {
+        printf("node: no fixture arg — skipping S9 live-hook sections\n");
+    } else {
+        /* ── S9: unknown-name hook never fires across a real load ── */
+        struct engine_ctx *u = engine_create(ENGINE_BACKEND_VULKAN, NULL);
+        CHECK(u != NULL, "engine_create for unknown-hook ctx");
+        if (u != NULL) {
+            CHECK(engine_hook_add(u, 5, "on_frobnicator", 0) == 0,
+                  "unknown hook registers on live ctx");
+            CHECK(engine_load_file(u, fixture) == 0, "load with unknown hook rc=0");
+            int saw_hook = 0, saw_loaded = 0;
+            double deadline = mono_now() + 10.0;
+            while (mono_now() < deadline && !saw_loaded) {
+                struct engine_event_t ev;
+                int r = engine_wait_event(u, &ev, 0.25);
+                if (r < 0)
+                    break;
+                if (r == 0)
+                    continue;
+                if (ev.event_type == ENGINE_EVENT_HOOK)
+                    saw_hook = 1;
+                if (ev.event_type == ENGINE_EVENT_FILE_LOADED)
+                    saw_loaded = 1;
+            }
+            CHECK(saw_loaded, "FILE_LOADED arrives with unknown hook");
+            CHECK(!saw_hook, "unknown hook name never fires");
+            engine_destroy(u);
+        }
+
+        /* ── S9: on_load round trip (loader thread + continue) ── */
+        struct engine_ctx *h = engine_create(ENGINE_BACKEND_VULKAN, NULL);
+        CHECK(h != NULL, "engine_create for hook ctx");
+        if (h != NULL) {
+            CHECK(engine_hook_add(h, 4242, "on_load", 0) == 0,
+                  "hook_add(on_load) rc=0");
+            struct load_args la = { h, fixture, -999 };
+            pthread_t lt;
+            CHECK(pthread_create(&lt, NULL, hook_loader, &la) == 0,
+                  "loader thread starts");
+            uint64_t hid = 0;
+            int hook_ok = 0, loaded_ok = 0;
+            double deadline = mono_now() + 15.0;
+            while (mono_now() < deadline && !(hook_ok && loaded_ok)) {
+                struct engine_event_t ev;
+                int r = engine_wait_event(h, &ev, 0.25);
+                if (r < 0)
+                    break;
+                if (r == 0)
+                    continue;
+                if (ev.event_type == ENGINE_EVENT_HOOK && !hook_ok) {
+                    hook_ok = ev.data.hook.name != NULL &&
+                        strcmp(ev.data.hook.name, "on_load") == 0 &&
+                        ev.data.hook.reply_userdata == 4242 &&
+                        ev.data.hook.id != 0;
+                    hid = ev.data.hook.id;
+                    if (hook_ok)
+                        CHECK(engine_hook_continue(h, hid) == 0,
+                              "hook_continue(id) rc=0");
+                }
+                if (ev.event_type == ENGINE_EVENT_FILE_LOADED)
+                    loaded_ok = 1;
+            }
+            CHECK(hook_ok, "HOOK fires with name/userdata/continuation id");
+            pthread_join(lt, NULL);
+            CHECK(la.rc == 0, "blocked load completes after continue");
+            CHECK(loaded_ok, "FILE_LOADED follows the continued hook");
+            CHECK(engine_hook_continue(h, hid) == -6,
+                  "double continue -> -6");
+            engine_destroy(h);
+        }
+
+        /* ── S9: timeout soak pins the 5 s bound ── */
+        struct engine_ctx *t = engine_create(ENGINE_BACKEND_VULKAN, NULL);
+        CHECK(t != NULL, "engine_create for soak ctx");
+        if (t != NULL) {
+            CHECK(engine_hook_add(t, 7, "on_preloaded", 0) == 0,
+                  "hook_add(on_preloaded) rc=0");
+            double t0 = mono_now();
+            /* Main-thread load: nobody continues — the 5 s auto-continue
+             * must bound the stall (no deadlock). */
+            CHECK(engine_load_file(t, fixture) == 0, "soak load rc=0");
+            double dt = mono_now() - t0;
+            CHECK(dt >= 4.5 && dt < 25.0,
+                  "un-continued hook stalls ~5 s, not forever (%.1fs)", dt);
+            int saw_warn = 0, saw_loaded = 0;
+            double deadline = mono_now() + 10.0;
+            while (mono_now() < deadline && !(saw_warn && saw_loaded)) {
+                struct engine_event_t ev;
+                int r = engine_wait_event(t, &ev, 0.25);
+                if (r < 0)
+                    break;
+                if (r == 0)
+                    continue;
+                if (ev.event_type == ENGINE_EVENT_WARNING &&
+                    ev.data.message != NULL &&
+                    strstr(ev.data.message, "auto-continued") != NULL)
+                    saw_warn = 1;
+                if (ev.event_type == ENGINE_EVENT_FILE_LOADED)
+                    saw_loaded = 1;
+            }
+            CHECK(saw_warn, "timeout WARNING names the auto-continue");
+            CHECK(saw_loaded, "FILE_LOADED follows the auto-continue");
+            engine_destroy(t);
+        }
     }
 
     return finish(ctx, "node");

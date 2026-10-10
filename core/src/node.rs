@@ -543,7 +543,7 @@ pub fn property_node_name(kind: PropertyKind) -> &'static str {
 /// `file-loaded = 3`, `seek-done = 4`, `warning = 5`, `error = 6`,
 /// `queue-overflow = 7`, `property-changed = 8`, `start-file = 9`,
 /// `playback-restart = 10`, `video-reconfig = 11`, `audio-reconfig = 12`,
-/// `seek-start = 13`. (`ENGINE_EVENT_NONE = 0` has
+/// `seek-start = 13`, `hook = 14`. (`ENGINE_EVENT_NONE = 0` has
 /// no core variant — there is no event to serialise.)
 pub fn event_node_id(event: &EngineEvent) -> i64 {
     match event {
@@ -560,6 +560,7 @@ pub fn event_node_id(event: &EngineEvent) -> i64 {
         EngineEvent::VideoReconfig { .. } => 11,
         EngineEvent::AudioReconfig => 12,
         EngineEvent::SeekStart => 13,
+        EngineEvent::Hook { .. } => 14,
     }
     // NOTE: intentionally exhaustive with no wildcard. `EngineEvent` is
     // `#[non_exhaustive]` for downstream crates, but this same-crate match
@@ -573,7 +574,7 @@ pub fn event_node_id(event: &EngineEvent) -> i64 {
 /// `"end-of-file"`, `"shutdown"`, `"file-loaded"`, `"seek-done"`,
 /// `"warning"`, `"error"`, `"queue-overflow"`, `"property-changed"`,
 /// `"start-file"`, `"playback-restart"`, `"video-reconfig"`,
-/// `"audio-reconfig"`, `"seek-start"`.
+/// `"audio-reconfig"`, `"seek-start"`, `"hook"`.
 /// (mpv spells its siblings `END_FILE`/`FILE_LOADED`/`PROPERTY_CHANGE`; ours
 /// follow the `ENGINE_EVENT_*` names, lowercased with underscores as dashes.)
 pub fn event_node_name(event: &EngineEvent) -> &'static str {
@@ -591,6 +592,7 @@ pub fn event_node_name(event: &EngineEvent) -> &'static str {
         EngineEvent::VideoReconfig { .. } => "video-reconfig",
         EngineEvent::AudioReconfig => "audio-reconfig",
         EngineEvent::SeekStart => "seek-start",
+        EngineEvent::Hook { .. } => "hook",
     }
     // NOTE: intentionally exhaustive — see `event_node_id`.
 }
@@ -610,6 +612,10 @@ pub fn event_node_name(event: &EngineEvent) -> &'static str {
 ///   `"value"` (double — the observe channel stays `f64`, as in
 ///   [`crate::property::value_for`]).
 /// * `video-reconfig`: `"width"` / `"height"` (int64 pixels).
+/// * `hook`: `"name"` (string hook point), `"hook-id"` (int64 continuation
+///   id for `engine_hook_continue`), `"reply-userdata"` (int64 echo of the
+///   `engine_hook_add` value). `"id"` stays the event code (14) — the
+///   continuation id needs its own key.
 /// * `end-of-file` / `shutdown` / `queue-overflow` / `start-file` /
 ///   `playback-restart` / `audio-reconfig` / `seek-start`: bare (no payload —
 ///   mpv likewise puts no `data` behind these).
@@ -670,6 +676,17 @@ pub fn event_to_node(event: &EngineEvent) -> EngineNode {
             pairs.push((
                 "height".to_owned(),
                 EngineNode::Int64(i64::from(*height)),
+            ));
+        }
+        EngineEvent::Hook { name, id, userdata } => {
+            pairs.push(("name".to_owned(), EngineNode::String(name.clone())));
+            pairs.push((
+                "hook-id".to_owned(),
+                EngineNode::Int64(*id as i64),
+            ));
+            pairs.push((
+                "reply-userdata".to_owned(),
+                EngineNode::Int64(*userdata as i64),
             ));
         }
         EngineEvent::EndOfFile
@@ -891,6 +908,11 @@ mod tests {
             },
             EngineEvent::AudioReconfig,
             EngineEvent::SeekStart,
+            EngineEvent::Hook {
+                name: "on_load".to_owned(),
+                id: 41,
+                userdata: 7,
+            },
         ];
         let names = [
             "end-of-file",
@@ -907,8 +929,9 @@ mod tests {
             "video-reconfig",
             "audio-reconfig",
             "seek-start",
+            "hook",
         ];
-        let ids = [1i64, 2, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+        let ids = [1i64, 2, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
         for (event, (want_name, want_id)) in events.iter().zip(names.iter().zip(ids.iter())) {
             let node = event_to_node(event);
             assert!(
@@ -985,6 +1008,21 @@ mod tests {
         });
         assert_eq!(reconfig.find("width"), Some(&EngineNode::Int64(80)));
         assert_eq!(reconfig.find("height"), Some(&EngineNode::Int64(60)));
+
+        // Hook carries its point name, continuation id, and userdata echo
+        // (`"id"` stays the event code — the continuation id is `"hook-id"`).
+        let hook = event_to_node(&EngineEvent::Hook {
+            name: "on_load".to_owned(),
+            id: 41,
+            userdata: 7,
+        });
+        assert_eq!(hook.find("id"), Some(&EngineNode::Int64(14)));
+        assert_eq!(
+            hook.find("name"),
+            Some(&EngineNode::String("on_load".to_owned()))
+        );
+        assert_eq!(hook.find("hook-id"), Some(&EngineNode::Int64(41)));
+        assert_eq!(hook.find("reply-userdata"), Some(&EngineNode::Int64(7)));
     }
 
     #[test]

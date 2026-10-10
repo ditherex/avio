@@ -203,7 +203,7 @@ echo "run.sh: native link flags: ${NATIVE_LINK[*]:-<none found>}"
 
 # 5. Compile the harnesses against the generated header + fresh cdylib.
 for t in smoke props eof playlist node; do
-    "$CC_BIN" -std=c11 -Wall -Wextra -I"$ROOT/ffi/include" \
+    "$CC_BIN" -std=c11 -Wall -Wextra -pthread -I"$ROOT/ffi/include" \
         "$HERE/$t.c" -o "$BIN/$t" \
         -L"$ROOT/target/debug" -lengine_ffi "${NATIVE_LINK[@]}" \
         || fail "compile $t.c"

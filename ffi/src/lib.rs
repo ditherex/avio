@@ -16,8 +16,10 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_double, c_int, c_void};
+use std::sync::{Condvar, Mutex as StdMutex};
 use std::sync::atomic::AtomicBool;
 #[cfg(feature = "libplacebo")]
 use std::sync::atomic::Ordering;
@@ -114,6 +116,28 @@ pub struct EngineCtx {
     /// `mpv_event::data` lifetime: valid until the next `wait_event` call,
     /// which overwrites it — copy before then; never free it).
     event_message: Option<CString>,
+    /// Last `Hook` name surfaced through `engine_wait_event`. Backs the
+    /// `name` pointer in the delivered `HookData` (same lifetime as
+    /// `event_message`).
+    event_hook_name: Option<CString>,
+    /// Hook registrations (S9, mpv `mpv_hook_add` analog). Touched only on
+    /// the calling thread — like `playlist`, never shared with the
+    /// decode/render threads. A load blocked in `fire_hooks` parks without
+    /// touching ctx state, so `engine_hook_continue` from another thread
+    /// only races the pending table in the benign documented way; embedders
+    /// still serialize API calls with a single lock (mpv `client.h:140-145`
+    /// parity — "everything is serialized through a single lock").
+    hooks: Vec<HookRegistration>,
+    /// Registration order counter (ties in priority fire in registration
+    /// order, mpv `client.h:1800-1808` parity).
+    hook_seq: u64,
+    /// Next continuation id (starts at 1; 0 is never issued so a zeroed
+    /// struct reads as "no hook").
+    next_hook_id: u64,
+    /// Hooks currently blocked in `fire_hooks`, by continuation id. Removed
+    /// by the first `engine_hook_continue` (exactly-once) or by the 5 s
+    /// auto-continue — a racing late continue then reports unknown-id.
+    pending_hooks: HashMap<u64, PendingHook>,
     /// Ordered play queue (ABI 0.7). Touched only on the calling thread —
     /// never shared with the decode/render threads (§4): every accessor
     /// (`append`/`next`/`prev`/`clear`/`get`, the property readers, the
@@ -145,6 +169,11 @@ impl EngineCtx {
             params: Arc::new(Mutex::new(PlaybackParams::default())),
             media: None,
             event_message: None,
+            event_hook_name: None,
+            hooks: Vec::new(),
+            hook_seq: 0,
+            next_hook_id: 1,
+            pending_hooks: HashMap::new(),
             playlist: PlaylistQueue::new(),
             #[cfg(feature = "libplacebo")]
             render: Mutex::new(None),
@@ -908,6 +937,10 @@ pub const ENGINE_EVENT_AUDIO_RECONFIG: u32 = 12;
 /// A seek was issued (mpv `MPV_EVENT_SEEK` start edge). Completion keeps
 /// `SEEK_DONE` (+ `PLAYBACK_RESTART`). Bare, no payload.
 pub const ENGINE_EVENT_SEEK_START: u32 = 13;
+/// A registered hook point paused the load path (mpv `MPV_EVENT_HOOK`).
+/// `engine_event_data_t` carries the hook name, continuation id, and the
+/// `engine_hook_add` userdata. Born S7-mask-gated, default ON.
+pub const ENGINE_EVENT_HOOK: u32 = 14;
 
 /// Property kind discriminants, exposed to C as `ENGINE_PROPERTY_*` `#define`s.
 /// Match `PropertyKind` discriminant order; used by `engine_observe_property`
@@ -1036,6 +1069,9 @@ pub union EngineEventData {
     pub seek_position_seconds: f64,
     /// New frame dimensions (valid for `ENGINE_EVENT_VIDEO_RECONFIG`).
     pub video_reconfig: VideoReconfigData,
+    /// Hook point name + continuation id + userdata (valid for
+    /// `ENGINE_EVENT_HOOK`).
+    pub hook: HookData,
     /// Observer id, property kind, and new value (valid for
     /// `ENGINE_EVENT_PROPERTY_CHANGED`). Packed in one member because union
     /// fields all share offset 0 and would otherwise overwrite each other.
@@ -1054,6 +1090,86 @@ pub struct VideoReconfigData {
     pub width: u32,
     /// Frame height in pixels.
     pub height: u32,
+}
+
+/// Payload for `ENGINE_EVENT_HOOK` (S9 addition, additive).
+///
+/// Union size stays 64 B; older consumers ignore the new member.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct HookData {
+    /// Hook point name (`"on_load"`, `"on_preloaded"`, `"on_loaded"`).
+    /// Points at context-owned storage (see `EngineCtx::event_hook_name`):
+    /// valid until the next `engine_wait_event` call (mpv `mpv_event::data`
+    /// lifetime); copy before then, never free it. NULL only for synthetic
+    /// caller-built events (read as `""` by `engine_event_to_node`).
+    pub name: *const c_char,
+    /// Continuation id (pass to `engine_hook_continue`, exactly once).
+    pub id: u64,
+    /// Echo of the `engine_hook_add` `reply_userdata` (mpv
+    /// `mpv_event::reply_userdata` for `MPV_EVENT_HOOK`).
+    pub reply_userdata: u64,
+}
+
+// ── Hooks (libmpv parity S9) ───────────────────────────────────────────────
+// `engine_hook_add` / `engine_hook_continue` + the `HOOK` event.
+//
+// mpv precedent (`../mpv`, verified 2026-10-10): hook set is load-lifecycle
+// only — `on_load` (`loadfile.c:1884`), `on_load_fail` (`:1896`),
+// `on_preloaded` (`:1938`), `on_loaded` (`:1986`), `on_unload` (`:2109`),
+// `on_before_start_file` (`:1795`), `on_after_end_file` (`:2201`); C API
+// `mpv_hook_add` (`client.h:1821`) / `mpv_hook_continue` (`:1840`); unknown
+// names never fire but registration succeeds (`:1814-1818`); no removal, only
+// auto-remove with the handle (`:1792-1796`); destroyed-mid-hook
+// auto-continues (`command.c:206-217`); double/unknown-id continue is
+// INVALID_PARAMETER (`command.c:273-298`); no cancel (`:1826-1830`);
+// priority: lower first, ties in registration order (`:1800-1808`,
+// `command.c:compare_hook`); the load path idles until every handler
+// continues (`loadfile.c:1201-1212`, indefinitely); pending observed-property
+// values flush before hook delivery (`client.c:922-940`).
+//
+// v1 shape (gate `04-decisions.md` 2026-10-10): `on_load` / `on_preloaded` /
+// `on_loaded` only (`on_load_fail`, `on_unload`, `on_before_start_file` /
+// `on_after_end_file` are sequenced follow-ups, no new gate); the
+// caller-thread `load_path` blocks on a continuation latch (never
+// decode/render threads); 5 s timeout then auto-continue + `WARNING` (mpv
+// blocks indefinitely — we do not); continue exactly once; `HOOK` is born
+// S7-gated (default ON) and node-serialisable (S5 rule).
+
+/// v1 hook points (gate: max 3 to start; unknown names register but never
+/// fire — mpv `client.h:1814-1818` parity).
+const HOOK_POINTS: [&str; 3] = ["on_load", "on_preloaded", "on_loaded"];
+
+/// Bound on a blocked hook: 5 s, then auto-continue + `WARNING` (gate Q4
+/// resolution — far above normal sub-second continue latency, below the 30 s
+/// harness `ENTRY_TIMEOUT`; the soak test pins it).
+const HOOK_CONTINUE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// One `engine_hook_add` registration.
+struct HookRegistration {
+    /// Echoed in the `HOOK` event (`mpv_event::reply_userdata`); 0 is legal
+    /// (consumers must check the event id first — non-replies carry 0 too,
+    /// mpv `client.h:117-125` caveat).
+    userdata: u64,
+    /// Hook point name (only [`HOOK_POINTS`] ever fire).
+    name: String,
+    /// Lower runs first (mpv `client.h:1800-1808`).
+    priority: i32,
+    /// Registration order (ties run in registration order).
+    seq: u64,
+}
+
+/// One hook currently blocked in [`EngineCtx::fire_hooks`].
+#[allow(dead_code)] // `name`/`userdata` are debug attribution, read by a debugger only
+struct PendingHook {
+    /// Hook point name (for diagnostics).
+    name: String,
+    /// Echo of the registration userdata (unused after push; kept so a
+    /// debugger can attribute a stuck hook).
+    userdata: u64,
+    /// Set + notified by the first `engine_hook_continue`; waited on (with
+    /// [`HOOK_CONTINUE_TIMEOUT`]) by the blocked `load_path` thread.
+    done: Arc<(StdMutex<bool>, Condvar)>,
 }
 
 // ── engine_create / engine_destroy ───────────────────────────────────────────
@@ -1262,6 +1378,115 @@ impl EngineCtx {
     /// still-running old render thread would observe (and emit) a spurious
     /// `Loading` blip if we set it. `can_load` keeps its meaning: `Loading`
     /// never occurs, so the gate is unchanged.
+    /// Register a hook handler (body of `engine_hook_add`; never re-enters
+    /// the extern surface).
+    fn hook_add(&mut self, userdata: u64, name: &str, priority: i32) -> c_int {
+        let seq = self.hook_seq;
+        self.hook_seq = self.hook_seq.wrapping_add(1);
+        self.hooks.push(HookRegistration {
+            userdata,
+            name: name.to_owned(),
+            priority,
+            seq,
+        });
+        0
+    }
+
+    /// Answer a blocked hook (body of `engine_hook_continue`).
+    ///
+    /// Removes the pending entry (exactly-once) and wakes the blocked
+    /// `load_path` thread. Unknown / already-continued / already-timed-out
+    /// ids ⇒ `-6` (mpv `MPV_ERROR_INVALID_PARAMETER` maps to our not-found
+    /// code here, matching the unknown-`property_kind` `-6` precedent —
+    /// the id names nothing pending).
+    fn hook_continue(&mut self, id: u64) -> c_int {
+        let Some(entry) = self.pending_hooks.remove(&id) else {
+            let e = EngineError::NotFound(format!("unknown hook id {id}"));
+            self.set_error(&e);
+            return e.c_code();
+        };
+        let (lock, cvar) = &*entry.done;
+        *lock.lock().expect("hook latch poisoned") = true;
+        cvar.notify_one();
+        0
+    }
+
+    /// Run every handler registered for `hook_name`, in (priority, seq)
+    /// order, blocking the caller thread until each continues (mpv
+    /// `loadfile.c:1201-1212`).
+    ///
+    /// No registrations ⇒ returns immediately (unknown names never fire, mpv
+    /// `client.h:1814-1818` parity). Otherwise flushes pending
+    /// observed-property values first (mpv `client.c:922-940`), then per
+    /// handler: allocates a continuation id, pushes `HOOK`, and parks on the
+    /// latch until `engine_hook_continue` or [`HOOK_CONTINUE_TIMEOUT`].
+    /// Timeout auto-continues the load and pushes a `Warning` (documented
+    /// divergence: mpv blocks indefinitely). Holds no lock the continuer
+    /// needs (plan-11 Step 6½ rule) — while parked, no ctx state is touched.
+    fn fire_hooks(&mut self, hook_name: &str) {
+        let mut ordered: Vec<u64> = {
+            let mut matched: Vec<&HookRegistration> = self
+                .hooks
+                .iter()
+                .filter(|h| h.name == hook_name)
+                .collect();
+            matched.sort_by_key(|h| (h.priority, h.seq));
+            matched.iter().map(|h| h.userdata).collect()
+        };
+        if ordered.is_empty() {
+            return;
+        }
+        // Property-drain-first: pending observed values flush before HOOK.
+        self.flush_properties();
+        for userdata in ordered.drain(..) {
+            // Allocate a collision-free continuation id (never 0).
+            let mut id = self.next_hook_id;
+            while id == 0 || self.pending_hooks.contains_key(&id) {
+                id = id.wrapping_add(1);
+                if id == 0 {
+                    id = 1;
+                }
+            }
+            self.next_hook_id = id.wrapping_add(1);
+            if self.next_hook_id == 0 {
+                self.next_hook_id = 1;
+            }
+            let latch: Arc<(StdMutex<bool>, Condvar)> =
+                Arc::new((StdMutex::new(false), Condvar::new()));
+            self.pending_hooks.insert(
+                id,
+                PendingHook {
+                    name: hook_name.to_owned(),
+                    userdata,
+                    done: Arc::clone(&latch),
+                },
+            );
+            self.event_bus.push(engine_core::EngineEvent::Hook {
+                name: hook_name.to_owned(),
+                id,
+                userdata,
+            });
+            let (lock, cvar) = &*latch;
+            let guard = lock.lock().expect("hook latch poisoned");
+            let (guard, _wait) = cvar
+                .wait_timeout_while(guard, HOOK_CONTINUE_TIMEOUT, |done| !*done)
+                .expect("hook latch poisoned");
+            if *guard {
+                // Continued in time: the entry is already gone (removed by
+                // `hook_continue`); nothing to do.
+            } else {
+                drop(guard);
+                // Timeout: auto-continue. Drop the entry so a racing late
+                // continue reports unknown-id (exactly-once preserved) and
+                // warn so the stall is visible.
+                self.pending_hooks.remove(&id);
+                self.event_bus.push(engine_core::EngineEvent::Warning(format!(
+                    "hook '{hook_name}' id {id} timed out after 5 s — auto-continued"
+                    )));
+            }
+        }
+    }
+
     fn load_path(&mut self, path: &str, autoplay: bool) -> c_int {
         let state = *self.state.lock();
         if !state.can_load() {
@@ -1269,6 +1494,13 @@ impl EngineCtx {
             self.set_error(&err);
             return err.c_code();
         }
+
+        // S9: `on_load` fires before anything is done (mpv
+        // `loadfile.c:1884`) — ahead of `START_FILE`, so a handler observes
+        // the load before any event describes it. Unknown names never fire
+        // (`fire_hooks` early-returns); each matching handler blocks this
+        // caller thread until continued (5 s auto-continue bound).
+        self.fire_hooks("on_load");
 
         // S8: mpv sends START_FILE as loading begins, before the demux open.
         // A failed open still sent it (the error travels via the return code
@@ -1345,6 +1577,12 @@ impl EngineCtx {
             audio_codec,
         });
 
+        // S9: `on_preloaded` fires after stream/codec probing, before the
+        // session spawns (mpv `loadfile.c:1938` — "after open, before track
+        // selection"). Handlers see the probed `MediaInfo` via the string
+        // properties; the session does not exist yet.
+        self.fire_hooks("on_preloaded");
+
         self.session = Some(PlaybackSession::new(
             Box::new(playback::DecoderSource(decoder)),
             Arc::clone(&self.event_bus),
@@ -1391,6 +1629,10 @@ impl EngineCtx {
         // New session + state transition: flush any observed properties (state →
         // Paused, duration, position → 0).
         self.flush_properties();
+
+        // S9: `on_loaded` fires after the session is built, before first play
+        // (mpv `loadfile.c:1986` — "after load, before playback start").
+        self.fire_hooks("on_loaded");
 
         tracing::info!(path, hw = %hw_kind, video_streams, duration_us, "file loaded");
 
@@ -2499,6 +2741,21 @@ pub unsafe extern "C" fn engine_wait_event(
                     out.event_type = ENGINE_EVENT_SEEK_START;
                     out.data = EngineEventData { none: 0 };
                 }
+                engine_core::EngineEvent::Hook { name, id, userdata } => {
+                    out.event_type = ENGINE_EVENT_HOOK;
+                    // Back the `name` pointer with context-owned storage (mpv
+                    // `mpv_event::data` lifetime); NUL-lossy, never an error.
+                    let owned = CString::new(name.as_str()).unwrap_or_default();
+                    let ptr = owned.as_ptr();
+                    ctx.event_hook_name = Some(owned);
+                    out.data = EngineEventData {
+                        hook: HookData {
+                            name: ptr,
+                            id,
+                            reply_userdata: userdata,
+                        },
+                    };
+                }
                 _ => {
                     out.event_type = ENGINE_EVENT_NONE;
                     out.data = EngineEventData { none: 0 };
@@ -2585,7 +2842,7 @@ pub extern "C" fn engine_client_id(_ctx: *const EngineCtx) -> i64 {
 /// `client.h:1392` analog).
 ///
 /// Kebab-case names (`"file-loaded"`, `"seek-done"`, `"property-change"`,
-/// `"start-file"`, `"playback-restart"`, `"video-reconfig"`, …); see
+/// `"start-file"`, `"playback-restart"`, `"video-reconfig"`, `"hook"`, …); see
 /// [`engine_core::event_name`] for the full table. Returns NULL for
 /// unknown codes (mpv parity — never a placeholder). The pointer is valid
 /// forever; never free it.
@@ -2616,6 +2873,7 @@ pub extern "C" fn engine_event_name(event_type: u32) -> *const c_char {
         Lazy::new(|| CString::new("audio-reconfig").unwrap());
     static SEEKSTART: Lazy<CString> =
         Lazy::new(|| CString::new("seek-start").unwrap());
+    static HOOK: Lazy<CString> = Lazy::new(|| CString::new("hook").unwrap());
     let s = match event_type {
         ENGINE_EVENT_NONE => &*NONE,
         ENGINE_EVENT_END_OF_FILE => &*EOF,
@@ -2631,6 +2889,7 @@ pub extern "C" fn engine_event_name(event_type: u32) -> *const c_char {
         ENGINE_EVENT_VIDEO_RECONFIG => &*VRECONFIG,
         ENGINE_EVENT_AUDIO_RECONFIG => &*ARECONFIG,
         ENGINE_EVENT_SEEK_START => &*SEEKSTART,
+        ENGINE_EVENT_HOOK => &*HOOK,
         _ => return std::ptr::null(),
     };
     s.as_ptr()
@@ -3147,6 +3406,9 @@ fn property_kind_from_code(code: i32) -> Option<PropertyKind> {
 ///   property string), `"value"` (double). Unknown `property_kind` ⇒ `-6`.
 /// * `VIDEO_RECONFIG`: `"width"` / `"height"` (int64 pixels, from the S8
 ///   `video_reconfig` member).
+/// * `HOOK`: `"name"` (string hook point), `"hook-id"` (int64 continuation
+///   id), `"reply-userdata"` (int64 echo). `"id"` stays the event code (14);
+///   NULL `name` (synthetic events) reads as `""`.
 /// * `END_OF_FILE` / `SHUTDOWN` / `QUEUE_OVERFLOW` / `NONE` / `START_FILE` /
 ///   `PLAYBACK_RESTART` / `AUDIO_RECONFIG` / `SEEK_START`: bare (no payload
 ///   — mpv likewise puts no `data` behind these).
@@ -3273,6 +3535,24 @@ fn c_event_to_node(ev: &EngineEvent) -> Result<CoreNode, c_int> {
             ("event".to_owned(), CoreNode::String("seek-start".to_owned())),
             ("id".to_owned(), CoreNode::Int64(13)),
         ])),
+        ENGINE_EVENT_HOOK => {
+            let h = unsafe { ev.data.hook };
+            let name = if h.name.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(h.name) }.to_string_lossy().into_owned()
+            };
+            Ok(CoreNode::map([
+                ("event".to_owned(), CoreNode::String("hook".to_owned())),
+                ("id".to_owned(), CoreNode::Int64(14)),
+                ("name".to_owned(), CoreNode::String(name)),
+                ("hook-id".to_owned(), CoreNode::Int64(h.id as i64)),
+                (
+                    "reply-userdata".to_owned(),
+                    CoreNode::Int64(h.reply_userdata as i64),
+                ),
+            ]))
+        }
         // Unknown event codes (future S8 ids read by an old caller, garbage):
         // mirror the unknown-property `-6`, not a generic `-100`.
         _ => Err(-6),
@@ -3285,10 +3565,10 @@ fn c_event_to_node(ev: &EngineEvent) -> Result<CoreNode, c_int> {
 /// `*dst` is fully overwritten (never read) with `libc::malloc`'d allocations
 /// in the [`c_event_to_node`] key layout; release with
 /// `engine_free_node_contents`. `src` is not modified (mpv's "not const due
-/// to prejudice" is not repeated — ours is `*const`). Must handle all 14
+/// to prejudice" is not repeated — ours is `*const`). Must handle all 15
 /// current events (VM-doable test matrix: one NODE per event variant, plus
-/// the S6 `file_loaded`/`message` and S8 `video_reconfig` members for
-/// lossless payloads).
+/// the S6 `file_loaded`/`message`, S8 `video_reconfig`, and S9 `hook` members
+/// for lossless payloads).
 ///
 /// Returns 0 on success, or a negative error code: `-100` on null `dst`/`src`
 /// or OOM, `-6` on unknown `event_type` / unknown `property_kind`. On error
@@ -3554,6 +3834,92 @@ pub unsafe extern "C" fn engine_command_ret(
         return e.c_code();
     }
     rc
+}
+
+// ── Hooks (libmpv parity S9) ─────────────────────────────────────────────────
+// `engine_hook_add` / `engine_hook_continue`.
+//
+// One threading model: the thread driving `load_path` (the caller's extern
+// thread) blocks on the continuation latch — never the decode/render
+// threads. The embedder continues from whichever thread drains
+// `engine_wait_event` (typically another thread).
+
+/// Register a hook handler (mpv `mpv_hook_add`, `client.h:1821` analog).
+///
+/// The next load reaching the named point emits one `ENGINE_EVENT_HOOK` per
+/// matching registration (lower `priority` first, ties in registration order
+/// — mpv `client.h:1800-1808` parity; use 0 as a neutral default) and blocks
+/// until `engine_hook_continue`. v1 points: `"on_load"` (before the demux
+/// open), `"on_preloaded"` (after probing, before session spawn),
+/// `"on_loaded"` (after the session is built, before first play).
+///
+/// Unknown names register successfully but never fire (mpv `:1814-1818`
+/// parity — a typo costs silence, not an error; `engine_event_name` will not
+/// help you here). Registrations cannot be removed (mpv `:1792-1796`); they
+/// die with the context. `reply_userdata` echoes in the `HOOK` event (0 is
+/// legal but non-replies carry 0 too — check the event id first, mpv
+/// `client.h:117-125`).
+///
+/// Do not call from inside the S7 wakeup C callback (no ABI calls there, full
+/// stop). Destroying the context mid-hook is a caller bug — serialize API
+/// calls (mpv's destroyed-mid-hook auto-continue is a multi-client nicety our
+/// single-ctx model does not mirror).
+///
+/// Returns 0 on success, or a negative error code: `-100` on null ctx / null
+/// name, `-5` on non-UTF-8 name.
+///
+/// mpv reference: `mpv_hook_add`, `client.h:1790-1821` (+ hook list
+/// `DOCS/man/input.rst:2040-2093`, call sites `player/loadfile.c`).
+#[no_mangle]
+pub unsafe extern "C" fn engine_hook_add(
+    ctx: *mut EngineCtx,
+    reply_userdata: u64,
+    name: *const c_char,
+    priority: c_int,
+) -> c_int {
+    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+        return -100;
+    };
+    if name.is_null() {
+        let e = EngineError::Other(anyhow::anyhow!("hook_add: null name"));
+        ctx.set_error(&e);
+        return e.c_code();
+    }
+    let name = match unsafe { CStr::from_ptr(name) }.to_str() {
+        Ok(n) => n,
+        Err(_) => {
+            let e = EngineError::InvalidState("hook name is not valid UTF-8".into());
+            ctx.set_error(&e);
+            return e.c_code();
+        }
+    };
+    ctx.hook_add(reply_userdata, name, priority)
+}
+
+/// Answer a blocked hook (mpv `mpv_hook_continue`, `client.h:1840` analog).
+///
+/// Pass the `id` from the `HOOK` event's `hook` member. Resumes the blocked
+/// `load_path` exactly once; there is no cancel or stop (mpv `:1826-1830`).
+/// Calling twice for one `HOOK`, passing an unknown id (including one that
+/// already timed out — the 5 s auto-continue preserves exactly-once), or
+/// answering on the wrong context is an error (mpv: "explicitly undefined
+/// behavior" — ours is a checked `-6`, never UB).
+///
+/// A hook that is never continued blocks its load for 5 s, then auto-continues
+/// with an `ENGINE_EVENT_WARNING` (documented divergence: mpv blocks
+/// indefinitely; a dead embedder must not wedge a load forever).
+///
+/// Returns 0 on success, or a negative error code: `-100` on null ctx, `-6`
+/// on unknown / already-answered id.
+///
+/// mpv reference: `mpv_hook_continue`, `client.h:1840-1848` (+
+/// `player/command.c:273-298`).
+#[no_mangle]
+pub unsafe extern "C" fn engine_hook_continue(ctx: *mut EngineCtx, id: u64) -> c_int {
+    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+        return -100;
+    };
+    ctx.hook_continue(id)
 }
 
 // ── Wakeup + event mask (libmpv parity S7) ─────────────────────────────────
@@ -4165,6 +4531,7 @@ mod tests {
             ENGINE_EVENT_VIDEO_RECONFIG,
             ENGINE_EVENT_AUDIO_RECONFIG,
             ENGINE_EVENT_SEEK_START,
+            ENGINE_EVENT_HOOK,
         ];
         for code in codes {
             let ptr = engine_event_name(code);
@@ -4178,7 +4545,7 @@ mod tests {
             // Pointers are static: repeated calls return the same address.
             assert_eq!(engine_event_name(code), ptr);
         }
-        assert!(engine_event_name(14).is_null());
+        assert!(engine_event_name(15).is_null());
         assert!(engine_event_name(999).is_null());
         assert!(engine_event_name(u32::MAX).is_null());
     }
@@ -4223,6 +4590,185 @@ mod tests {
         // Documented divergence: mpv returns time regardless; we need a ctx.
         assert_eq!(engine_get_time_us(std::ptr::null()), -1);
         assert_eq!(engine_get_time_ns(std::ptr::null()), -1);
+    }
+
+    // ── libmpv parity S9: hooks ──────────────────────────────────────────
+
+    /// Fire `point` on a loader thread (address round-trip like the S7
+    /// wakeup-callback handoff: mirrors real C usage — the loader parks
+    /// without touching ctx state while the test thread drains + continues).
+    /// Returns the join handle; the caller owns `ctx`.
+    fn spawn_hook_loader(
+        ctx_ptr: *mut EngineCtx,
+        point: &'static str,
+    ) -> std::thread::JoinHandle<()> {
+        // SAFETY: test-only; the address round-trips the valid `&mut`
+        // (same type, exact size). The loader only runs `fire_hooks` (which
+        // parks on its own latch) while the main thread drains the bus +
+        // continues — no concurrent field access in practice.
+        let addr = ctx_ptr as usize;
+        std::thread::spawn(move || {
+            let loader_ctx = unsafe { &mut *(addr as *mut EngineCtx) };
+            loader_ctx.fire_hooks(point);
+        })
+    }
+
+    /// Drain one `HOOK` event (skipping anything else), or `None` on timeout.
+    fn recv_hook(bus: &engine_core::EventBus, timeout: Duration) -> Option<(String, u64, u64)> {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            match bus.wait(Duration::from_millis(50)) {
+                Some(engine_core::EngineEvent::Hook { name, id, userdata }) => {
+                    return Some((name, id, userdata));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn hook_add_validates_and_registers() {
+        let bogus = CString::new("on_load").unwrap();
+        unsafe {
+            assert_eq!(engine_hook_add(std::ptr::null_mut(), 1, bogus.as_ptr(), 0), -100);
+        }
+        let mut ctx = bare_ctx();
+        let ptr: *mut EngineCtx = &mut ctx;
+        unsafe {
+            assert_eq!(engine_hook_add(ptr, 1, std::ptr::null(), 0), -100);
+            // Non-UTF-8 name.
+            assert_eq!(engine_hook_add(ptr, 1, [0xFFu8, 0].as_ptr() as *const _, 0), -5);
+            // Unknown names register successfully but never fire (mpv parity).
+            let unknown = CString::new("on_frobnicator").unwrap();
+            assert_eq!(engine_hook_add(ptr, 3, unknown.as_ptr(), 0), 0);
+            assert_eq!(engine_hook_add(ptr, 9, bogus.as_ptr(), -5), 0);
+            assert_eq!(engine_hook_add(ptr, 10, bogus.as_ptr(), 5), 0);
+        }
+        assert_eq!(ctx.hooks.len(), 3);
+        // Unknown names never fire: `load_path` only fires HOOK_POINTS, and
+        // the unknown name is not among them (registration succeeds anyway —
+        // mpv parity). End-to-end proof is the C harness (load with only an
+        // unknown hook registered ⇒ no HOOK event).
+        assert!(!HOOK_POINTS.contains(&"on_frobnicator"));
+        // …and a point with no registrations is silent (no event, no block).
+        ctx.fire_hooks("on_preloaded");
+        assert!(ctx.event_bus.try_recv().is_none());
+        ctx.fire_hooks("on_loaded");
+        assert!(ctx.event_bus.try_recv().is_none());
+    }
+
+    #[test]
+    fn hook_fire_continue_resumes_exactly_once() {
+        let mut ctx = bare_ctx();
+        let name = CString::new("on_load").unwrap();
+        let ptr: *mut EngineCtx = &mut ctx;
+        unsafe {
+            assert_eq!(engine_hook_add(ptr, 4242, name.as_ptr(), 0), 0);
+        }
+        let bus = Arc::clone(&ctx.event_bus);
+        let loader = spawn_hook_loader(ptr, "on_load");
+        let (got_name, id, userdata) = recv_hook(&bus, Duration::from_secs(5))
+            .expect("HOOK must fire for a registered point");
+        assert_eq!(got_name, "on_load");
+        assert_ne!(id, 0, "continuation ids are never 0");
+        assert_eq!(userdata, 4242);
+        unsafe {
+            assert_eq!(engine_hook_continue(ptr, id), 0);
+        }
+        loader.join().expect("loader resumes after continue");
+        // Exactly-once: a second continue for the same id fails …
+        unsafe {
+            assert_eq!(engine_hook_continue(ptr, id), -6);
+            // … as do unknown ids and null-ctx calls.
+            assert_eq!(engine_hook_continue(ptr, 999_999), -6);
+            assert_eq!(engine_hook_continue(std::ptr::null_mut(), id), -100);
+        }
+        // last_error names the unknown id.
+        let err = unsafe { CStr::from_ptr(engine_last_error(ptr)) }
+            .to_string_lossy()
+            .into_owned();
+        assert!(err.contains("999999"), "last_error names the id: {err}");
+    }
+
+    #[test]
+    fn hook_handlers_run_in_priority_then_registration_order() {
+        let mut ctx = bare_ctx();
+        let ptr: *mut EngineCtx = &mut ctx;
+        let name = CString::new("on_loaded").unwrap();
+        unsafe {
+            // Registration order: low-priority-second, high-priority-first,
+            // then two neutrals in order.
+            assert_eq!(engine_hook_add(ptr, 1, name.as_ptr(), 5), 0);
+            assert_eq!(engine_hook_add(ptr, 2, name.as_ptr(), -5), 0);
+            assert_eq!(engine_hook_add(ptr, 3, name.as_ptr(), 0), 0);
+            assert_eq!(engine_hook_add(ptr, 4, name.as_ptr(), 0), 0);
+        }
+        let bus = Arc::clone(&ctx.event_bus);
+        let loader = spawn_hook_loader(ptr, "on_loaded");
+        // Lower priority first (-5 ⇒ userdata 2), then registration order
+        // among the neutrals (3 before 4), then the laggard (1).
+        for want in [2u64, 3, 4, 1] {
+            let (_, _, userdata) = recv_hook(&bus, Duration::from_secs(5))
+                .expect("each handler fires in turn");
+            assert_eq!(userdata, want);
+            let id = {
+                // Re-read the pending id for this userdata from the last event.
+                // (recv_hook consumed it; continue by draining the pending map
+                // is internal-only, so continue the single pending entry.)
+                let ids: Vec<u64> = ctx.pending_hooks.keys().copied().collect();
+                assert_eq!(ids.len(), 1, "exactly one hook blocked at a time");
+                ids[0]
+            };
+            unsafe {
+                assert_eq!(engine_hook_continue(ptr, id), 0);
+            }
+        }
+        loader.join().expect("loader resumes after all continues");
+    }
+
+    #[test]
+    fn hook_timeout_auto_continues_with_warning() {
+        let mut ctx = bare_ctx();
+        let ptr: *mut EngineCtx = &mut ctx;
+        let name = CString::new("on_preloaded").unwrap();
+        unsafe {
+            assert_eq!(engine_hook_add(ptr, 7, name.as_ptr(), 0), 0);
+        }
+        let bus = Arc::clone(&ctx.event_bus);
+        let start = std::time::Instant::now();
+        let loader = spawn_hook_loader(ptr, "on_preloaded");
+        // The HOOK itself still fires (the consumer had its chance) …
+        let (_, id, _) = recv_hook(&bus, Duration::from_secs(5)).expect("HOOK fires first");
+        // … but nobody continues: the loader stalls for the 5 s bound …
+        loader.join().expect("loader auto-continues after the timeout");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(4500),
+            "auto-continue must wait out the bound, took {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(25),
+            "auto-continue must be bounded, took {elapsed:?}"
+        );
+        // … a WARNING names the stall …
+        let mut saw_warning = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            match bus.wait(Duration::from_millis(50)) {
+                Some(engine_core::EngineEvent::Warning(msg)) if msg.contains("on_preloaded") => {
+                    assert!(msg.contains("auto-continued"), "warning says auto-continue: {msg}");
+                    saw_warning = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_warning, "timeout WARNING must name the hook");
+        // … and the late continue reports unknown-id (exactly-once preserved).
+        unsafe {
+            assert_eq!(engine_hook_continue(ptr, id), -6);
+        }
     }
 
     // ── ABI 0.6 tests ────────────────────────────────────────────────────

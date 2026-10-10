@@ -106,6 +106,13 @@
 #define ENGINE_EVENT_SEEK_START 13
 
 /**
+ * A registered hook point paused the load path (mpv `MPV_EVENT_HOOK`).
+ * `engine_event_data_t` carries the hook name, continuation id, and the
+ * `engine_hook_add` userdata. Born S7-mask-gated, default ON.
+ */
+#define ENGINE_EVENT_HOOK 14
+
+/**
  * Property kind discriminants, exposed to C as `ENGINE_PROPERTY_*` `#define`s.
  * Match `PropertyKind` discriminant order; used by `engine_observe_property`
  * events to select the meaning of `engine_event_data_t.property_value`.
@@ -281,6 +288,31 @@ typedef struct VideoReconfigData {
 } VideoReconfigData;
 
 /**
+ * Payload for `ENGINE_EVENT_HOOK` (S9 addition, additive).
+ *
+ * Union size stays 64 B; older consumers ignore the new member.
+ */
+typedef struct HookData {
+  /**
+   * Hook point name (`"on_load"`, `"on_preloaded"`, `"on_loaded"`).
+   * Points at context-owned storage (see `EngineCtx::event_hook_name`):
+   * valid until the next `engine_wait_event` call (mpv `mpv_event::data`
+   * lifetime); copy before then, never free it. NULL only for synthetic
+   * caller-built events (read as `""` by `engine_event_to_node`).
+   */
+  const char *name;
+  /**
+   * Continuation id (pass to `engine_hook_continue`, exactly once).
+   */
+  uint64_t id;
+  /**
+   * Echo of the `engine_hook_add` `reply_userdata` (mpv
+   * `mpv_event::reply_userdata` for `MPV_EVENT_HOOK`).
+   */
+  uint64_t reply_userdata;
+} HookData;
+
+/**
  * Payload for `ENGINE_EVENT_PROPERTY_CHANGED` (our analogue of mpv's
  * `mpv_event_property`, which `mpv_event::data` points to).
  */
@@ -332,6 +364,11 @@ typedef union engine_event_data_t {
    * New frame dimensions (valid for `ENGINE_EVENT_VIDEO_RECONFIG`).
    */
   struct VideoReconfigData video_reconfig;
+  /**
+   * Hook point name + continuation id + userdata (valid for
+   * `ENGINE_EVENT_HOOK`).
+   */
+  struct HookData hook;
   /**
    * Observer id, property kind, and new value (valid for
    * `ENGINE_EVENT_PROPERTY_CHANGED`). Packed in one member because union
@@ -977,7 +1014,7 @@ int64_t engine_client_id(const struct engine_ctx *_ctx);
  * `client.h:1392` analog).
  *
  * Kebab-case names (`"file-loaded"`, `"seek-done"`, `"property-change"`,
- * `"start-file"`, `"playback-restart"`, `"video-reconfig"`, …); see
+ * `"start-file"`, `"playback-restart"`, `"video-reconfig"`, `"hook"`, …); see
  * [`engine_core::event_name`] for the full table. Returns NULL for
  * unknown codes (mpv parity — never a placeholder). The pointer is valid
  * forever; never free it.
@@ -1022,10 +1059,10 @@ void engine_free_node_contents(struct EngineNodeC *node);
  * `*dst` is fully overwritten (never read) with `libc::malloc`'d allocations
  * in the [`c_event_to_node`] key layout; release with
  * `engine_free_node_contents`. `src` is not modified (mpv's "not const due
- * to prejudice" is not repeated — ours is `*const`). Must handle all 14
+ * to prejudice" is not repeated — ours is `*const`). Must handle all 15
  * current events (VM-doable test matrix: one NODE per event variant, plus
- * the S6 `file_loaded`/`message` and S8 `video_reconfig` members for
- * lossless payloads).
+ * the S6 `file_loaded`/`message`, S8 `video_reconfig`, and S9 `hook` members
+ * for lossless payloads).
  *
  * Returns 0 on success, or a negative error code: `-100` on null `dst`/`src`
  * or OOM, `-6` on unknown `event_type` / unknown `property_kind`. On error
@@ -1091,6 +1128,61 @@ int engine_command_ret(struct engine_ctx *ctx,
                        const char *const *argv,
                        int argc,
                        struct EngineNodeC *result);
+
+/**
+ * Register a hook handler (mpv `mpv_hook_add`, `client.h:1821` analog).
+ *
+ * The next load reaching the named point emits one `ENGINE_EVENT_HOOK` per
+ * matching registration (lower `priority` first, ties in registration order
+ * — mpv `client.h:1800-1808` parity; use 0 as a neutral default) and blocks
+ * until `engine_hook_continue`. v1 points: `"on_load"` (before the demux
+ * open), `"on_preloaded"` (after probing, before session spawn),
+ * `"on_loaded"` (after the session is built, before first play).
+ *
+ * Unknown names register successfully but never fire (mpv `:1814-1818`
+ * parity — a typo costs silence, not an error; `engine_event_name` will not
+ * help you here). Registrations cannot be removed (mpv `:1792-1796`); they
+ * die with the context. `reply_userdata` echoes in the `HOOK` event (0 is
+ * legal but non-replies carry 0 too — check the event id first, mpv
+ * `client.h:117-125`).
+ *
+ * Do not call from inside the S7 wakeup C callback (no ABI calls there, full
+ * stop). Destroying the context mid-hook is a caller bug — serialize API
+ * calls (mpv's destroyed-mid-hook auto-continue is a multi-client nicety our
+ * single-ctx model does not mirror).
+ *
+ * Returns 0 on success, or a negative error code: `-100` on null ctx / null
+ * name, `-5` on non-UTF-8 name.
+ *
+ * mpv reference: `mpv_hook_add`, `client.h:1790-1821` (+ hook list
+ * `DOCS/man/input.rst:2040-2093`, call sites `player/loadfile.c`).
+ */
+int engine_hook_add(struct engine_ctx *ctx,
+                    uint64_t reply_userdata,
+                    const char *name,
+                    int priority);
+
+/**
+ * Answer a blocked hook (mpv `mpv_hook_continue`, `client.h:1840` analog).
+ *
+ * Pass the `id` from the `HOOK` event's `hook` member. Resumes the blocked
+ * `load_path` exactly once; there is no cancel or stop (mpv `:1826-1830`).
+ * Calling twice for one `HOOK`, passing an unknown id (including one that
+ * already timed out — the 5 s auto-continue preserves exactly-once), or
+ * answering on the wrong context is an error (mpv: "explicitly undefined
+ * behavior" — ours is a checked `-6`, never UB).
+ *
+ * A hook that is never continued blocks its load for 5 s, then auto-continues
+ * with an `ENGINE_EVENT_WARNING` (documented divergence: mpv blocks
+ * indefinitely; a dead embedder must not wedge a load forever).
+ *
+ * Returns 0 on success, or a negative error code: `-100` on null ctx, `-6`
+ * on unknown / already-answered id.
+ *
+ * mpv reference: `mpv_hook_continue`, `client.h:1840-1848` (+
+ * `player/command.c:273-298`).
+ */
+int engine_hook_continue(struct engine_ctx *ctx, uint64_t id);
 
 /**
  * Enable or disable delivery of one event (mpv `mpv_request_event`,
