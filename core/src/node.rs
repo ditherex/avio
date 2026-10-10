@@ -541,7 +541,9 @@ pub fn property_node_name(kind: PropertyKind) -> &'static str {
 /// Mirrors the `ENGINE_EVENT_*` discriminants (`ffi/include/engine.h:50-74`)
 /// without depending on the `ffi` crate: `end-of-file = 1`, `shutdown = 2`,
 /// `file-loaded = 3`, `seek-done = 4`, `warning = 5`, `error = 6`,
-/// `queue-overflow = 7`, `property-changed = 8`. (`ENGINE_EVENT_NONE = 0` has
+/// `queue-overflow = 7`, `property-changed = 8`, `start-file = 9`,
+/// `playback-restart = 10`, `video-reconfig = 11`, `audio-reconfig = 12`,
+/// `seek-start = 13`. (`ENGINE_EVENT_NONE = 0` has
 /// no core variant — there is no event to serialise.)
 pub fn event_node_id(event: &EngineEvent) -> i64 {
     match event {
@@ -553,6 +555,11 @@ pub fn event_node_id(event: &EngineEvent) -> i64 {
         EngineEvent::Error(_) => 6,
         EngineEvent::EventQueueOverflow => 7,
         EngineEvent::PropertyChanged { .. } => 8,
+        EngineEvent::StartFile => 9,
+        EngineEvent::PlaybackRestart => 10,
+        EngineEvent::VideoReconfig { .. } => 11,
+        EngineEvent::AudioReconfig => 12,
+        EngineEvent::SeekStart => 13,
     }
     // NOTE: intentionally exhaustive with no wildcard. `EngineEvent` is
     // `#[non_exhaustive]` for downstream crates, but this same-crate match
@@ -564,7 +571,9 @@ pub fn event_node_id(event: &EngineEvent) -> i64 {
 /// Kebab-case event name in [`event_to_node`] `"event"` fields.
 ///
 /// `"end-of-file"`, `"shutdown"`, `"file-loaded"`, `"seek-done"`,
-/// `"warning"`, `"error"`, `"queue-overflow"`, `"property-changed"`.
+/// `"warning"`, `"error"`, `"queue-overflow"`, `"property-changed"`,
+/// `"start-file"`, `"playback-restart"`, `"video-reconfig"`,
+/// `"audio-reconfig"`, `"seek-start"`.
 /// (mpv spells its siblings `END_FILE`/`FILE_LOADED`/`PROPERTY_CHANGE`; ours
 /// follow the `ENGINE_EVENT_*` names, lowercased with underscores as dashes.)
 pub fn event_node_name(event: &EngineEvent) -> &'static str {
@@ -577,6 +586,11 @@ pub fn event_node_name(event: &EngineEvent) -> &'static str {
         EngineEvent::Error(_) => "error",
         EngineEvent::EventQueueOverflow => "queue-overflow",
         EngineEvent::PropertyChanged { .. } => "property-changed",
+        EngineEvent::StartFile => "start-file",
+        EngineEvent::PlaybackRestart => "playback-restart",
+        EngineEvent::VideoReconfig { .. } => "video-reconfig",
+        EngineEvent::AudioReconfig => "audio-reconfig",
+        EngineEvent::SeekStart => "seek-start",
     }
     // NOTE: intentionally exhaustive — see `event_node_id`.
 }
@@ -595,8 +609,10 @@ pub fn event_node_name(event: &EngineEvent) -> &'static str {
 ///   `reply_userdata`), `"name"` (canonical property string),
 ///   `"value"` (double — the observe channel stays `f64`, as in
 ///   [`crate::property::value_for`]).
-/// * `end-of-file` / `shutdown` / `queue-overflow`: bare (no payload — mpv
-///   likewise puts no `data` behind these).
+/// * `video-reconfig`: `"width"` / `"height"` (int64 pixels).
+/// * `end-of-file` / `shutdown` / `queue-overflow` / `start-file` /
+///   `playback-restart` / `audio-reconfig` / `seek-start`: bare (no payload —
+///   mpv likewise puts no `data` behind these).
 ///
 /// No new event variants are introduced here (`event.rs` is owned by a
 /// sibling slice). Depth is ≤ 2, far under [`MAX_NODE_DEPTH`].
@@ -649,7 +665,20 @@ pub fn event_to_node(event: &EngineEvent) -> EngineNode {
             ));
             pairs.push(("value".to_owned(), EngineNode::Double(*value)));
         }
-        EngineEvent::EndOfFile | EngineEvent::Shutdown | EngineEvent::EventQueueOverflow => {}
+        EngineEvent::VideoReconfig { width, height } => {
+            pairs.push(("width".to_owned(), EngineNode::Int64(i64::from(*width))));
+            pairs.push((
+                "height".to_owned(),
+                EngineNode::Int64(i64::from(*height)),
+            ));
+        }
+        EngineEvent::EndOfFile
+        | EngineEvent::Shutdown
+        | EngineEvent::EventQueueOverflow
+        | EngineEvent::StartFile
+        | EngineEvent::PlaybackRestart
+        | EngineEvent::AudioReconfig
+        | EngineEvent::SeekStart => {}
     }
     EngineNode::Map(pairs)
 }
@@ -854,6 +883,14 @@ mod tests {
                 kind: PropertyKind::Volume,
                 value: 75.0,
             },
+            EngineEvent::StartFile,
+            EngineEvent::PlaybackRestart,
+            EngineEvent::VideoReconfig {
+                width: 80,
+                height: 60,
+            },
+            EngineEvent::AudioReconfig,
+            EngineEvent::SeekStart,
         ];
         let names = [
             "end-of-file",
@@ -865,8 +902,13 @@ mod tests {
             "error",
             "queue-overflow",
             "property-changed",
+            "start-file",
+            "playback-restart",
+            "video-reconfig",
+            "audio-reconfig",
+            "seek-start",
         ];
-        let ids = [1i64, 2, 3, 3, 4, 5, 6, 7, 8];
+        let ids = [1i64, 2, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
         for (event, (want_name, want_id)) in events.iter().zip(names.iter().zip(ids.iter())) {
             let node = event_to_node(event);
             assert!(
@@ -924,6 +966,10 @@ mod tests {
             EngineEvent::EndOfFile,
             EngineEvent::Shutdown,
             EngineEvent::EventQueueOverflow,
+            EngineEvent::StartFile,
+            EngineEvent::PlaybackRestart,
+            EngineEvent::AudioReconfig,
+            EngineEvent::SeekStart,
         ] {
             let node = event_to_node(&event);
             match node {
@@ -931,6 +977,14 @@ mod tests {
                 other => panic!("expected map, got {other:?}"),
             }
         }
+
+        // Video-reconfig carries its dimensions.
+        let reconfig = event_to_node(&EngineEvent::VideoReconfig {
+            width: 80,
+            height: 60,
+        });
+        assert_eq!(reconfig.find("width"), Some(&EngineNode::Int64(80)));
+        assert_eq!(reconfig.find("height"), Some(&EngineNode::Int64(60)));
     }
 
     #[test]

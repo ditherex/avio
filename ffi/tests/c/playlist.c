@@ -89,9 +89,38 @@ int main(int argc, char **argv)
     CHECK(engine_load_file(ctx, pathA) == 0, "load A rc=0");
     CHECK(engine_get_property(ctx, "playlist-pos") == 0.0,
           "pos still 0.0 after replace-load");
+    /* S8 lifecycle order: START_FILE precedes FILE_LOADED, and the video
+     * configure (queued behind FILE_LOADED) carries entry A's 64x48 dims. */
     double dur = -1.0;
-    int got = wait_file_loaded(ctx, &dur, 15.0);
+    int got = 0, saw_start = 0, saw_vreconfig = 0;
+    uint32_t vw = 0, vh = 0;
+    {
+        double deadline = mono_now() + 15.0;
+        while (mono_now() < deadline && !(got && saw_vreconfig)) {
+            struct engine_event_t ev;
+            int r = engine_wait_event(ctx, &ev, 0.25);
+            if (r < 0)
+                break;
+            if (r == 0)
+                continue;
+            if (ev.event_type == ENGINE_EVENT_START_FILE)
+                saw_start = 1;
+            if (ev.event_type == ENGINE_EVENT_VIDEO_RECONFIG) {
+                saw_vreconfig = 1;
+                vw = ev.data.video_reconfig.width;
+                vh = ev.data.video_reconfig.height;
+            }
+            if (ev.event_type == ENGINE_EVENT_FILE_LOADED) {
+                got = 1;
+                dur = ev.data.duration_seconds;
+            }
+        }
+    }
     CHECK(got == 1, "FILE_LOADED(A) arrived (got=%d)", got);
+    CHECK(saw_start == 1, "START_FILE preceded FILE_LOADED(A)");
+    CHECK(saw_vreconfig == 1 && vw == 64 && vh == 48,
+          "VIDEO_RECONFIG 64x48 for entry A (got %" PRIu32 "x%" PRIu32 ")",
+          vw, vh);
     CHECK(dur > 0.8 && dur < 1.3, "A duration %.3f in [0.8, 1.3]", dur);
     CHECK(engine_play(ctx) == 0, "play rc=0");
 
@@ -105,6 +134,24 @@ int main(int argc, char **argv)
     /* Boundary composition: FILE_LOADED(entry 1), already Playing. */
     got = wait_file_loaded(ctx, &dur, 15.0);
     CHECK(got == 1, "FILE_LOADED(entry 1) arrived after EOF (got=%d)", got);
+    /* S8: entry B's configure (queued behind its FILE_LOADED) carries 80x60. */
+    {
+        double deadline = mono_now() + 5.0;
+        int ok = 0;
+        while (mono_now() < deadline && !ok) {
+            struct engine_event_t ev;
+            int r = engine_wait_event(ctx, &ev, 0.25);
+            if (r < 0)
+                break;
+            if (r == 0)
+                continue;
+            if (ev.event_type == ENGINE_EVENT_VIDEO_RECONFIG &&
+                ev.data.video_reconfig.width == 80 &&
+                ev.data.video_reconfig.height == 60)
+                ok = 1;
+        }
+        CHECK(ok == 1, "VIDEO_RECONFIG 80x60 for entry B");
+    }
     CHECK(engine_state(ctx) == ENGINE_STATE_PLAYING,
           "state PLAYING after auto-advance (got %d)", engine_state(ctx));
     CHECK(engine_get_property(ctx, "playlist-pos") == 1.0,
@@ -118,6 +165,38 @@ int main(int argc, char **argv)
           "path is entry B (rc=%d %s)", prc, ppath ? ppath : "(null)");
     if (ppath != NULL)
         engine_free(ppath);
+
+    /* S8 OSD strings (display-prettified, mpv PRINT parity): duration
+     * renders H:MM:SS (prefix — the 1 s fixture may report 0.99–1.3 s),
+     * volume/mute render exactly. */
+    {
+        char *s = NULL;
+        int orc = engine_get_property_osd_string(ctx, "duration", &s);
+        CHECK(orc == 0 && s != NULL && strncmp(s, "00:00:0", 7) == 0,
+              "OSD duration=\"%s\" (want 00:00:0x)", s ? s : "(null)");
+        if (s != NULL) {
+            engine_free(s);
+            s = NULL;
+        }
+        orc = engine_get_property_osd_string(ctx, "volume", &s);
+        CHECK(orc == 0 && s != NULL && strcmp(s, "100") == 0,
+              "OSD volume=\"%s\" (want 100)", s ? s : "(null)");
+        if (s != NULL) {
+            engine_free(s);
+            s = NULL;
+        }
+        orc = engine_get_property_osd_string(ctx, "mute", &s);
+        CHECK(orc == 0 && s != NULL && strcmp(s, "no") == 0,
+              "OSD mute=\"%s\" (want no)", s ? s : "(null)");
+        if (s != NULL) {
+            engine_free(s);
+            s = NULL;
+        }
+        CHECK(engine_get_property_osd_string(ctx, "no-such-prop", &s) == -6,
+              "OSD unknown property -> -6");
+        CHECK(engine_get_property_osd_string(ctx, NULL, &s) == -5,
+              "OSD null name -> -5");
+    }
 
     /* Entry 1 is 80 wide — first acquired frame proves the new session. */
     struct engine_frame *f = poll_frame(ctx, 10.0);
@@ -141,6 +220,35 @@ int main(int argc, char **argv)
           "pos still 1.0 at end of queue");
     got = wait_file_loaded(ctx, NULL, 2.0);
     CHECK(got == 0, "no FILE_LOADED follows the last EOF (got=%d)", got);
+
+    /* S8 seek chain on the ended entry: SEEK_START (sync) →
+     * PLAYBACK_RESTART → SEEK_DONE at the target. */
+    CHECK(engine_seek(ctx, 0.5) == 0, "seek(0.5) on ended entry rc=0");
+    {
+        double deadline = mono_now() + 15.0;
+        int saw_start = 0, saw_restart = 0, got_done = 0;
+        double done_pos = -1.0;
+        while (mono_now() < deadline && !(saw_start && saw_restart && got_done)) {
+            struct engine_event_t ev;
+            int r = engine_wait_event(ctx, &ev, 0.25);
+            if (r < 0)
+                break;
+            if (r == 0)
+                continue;
+            if (ev.event_type == ENGINE_EVENT_SEEK_START)
+                saw_start = 1;
+            else if (ev.event_type == ENGINE_EVENT_PLAYBACK_RESTART)
+                saw_restart = 1;
+            else if (ev.event_type == ENGINE_EVENT_SEEK_DONE) {
+                got_done = 1;
+                done_pos = ev.data.seek_position_seconds;
+            }
+        }
+        CHECK(saw_start == 1, "SEEK_START arrived");
+        CHECK(saw_restart == 1, "PLAYBACK_RESTART arrived after seek");
+        CHECK(got_done == 1 && done_pos > 0.48 && done_pos < 0.52,
+              "SEEK_DONE pos=%.3f ~= 0.5", done_pos);
+    }
 
     /* Manual prev reloads entry 0 and auto-plays. */
     CHECK(engine_playlist_prev(ctx) == 0, "prev -> 0");

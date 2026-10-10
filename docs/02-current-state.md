@@ -33,6 +33,7 @@ and `cargo test --workspace --no-default-features`.
 | Typed property values + string properties (`engine_get_property_string` / `format` / `set_property_string` / `free`; `filename`/`path`/`media-title`/`format`/`video-codec`/`audio-codec`) | DONE (ABI 0.6, headless-verified) | `core/src/property.rs` (`PropertyValue`/`PropertyFormat`/`MediaInfo`), `ffi/src/lib.rs` (`engine_format_t`, `libc::malloc` strings, `MediaInfo` filled by `engine_load_file`) |
 | Playlist queue + EOF auto-advance (`engine_playlist_append/next/prev/clear/get`; `playlist-pos`/`playlist-count`; `playlist-next/prev/clear`, `loadfile` commands; advance inside `engine_wait_event`) | DONE (ABI 0.7, headless-verified) | `core/src/playlist.rs` (`PlaylistQueue`), `core/src/property.rs` (kinds 13–14, DOUBLE), `ffi/src/lib.rs` (`load_path` refactor, five externs, four command arms, stale-EOF guard), `ffi/tests/c/playlist.c` 33/33 |
 | libmpv parity S1–S4, 0.8-candidate (`engine_client_name/id`, `engine_event_name`; `engine_del_property`; `engine_command_argv`; `engine_get_time_us/ns`) | DONE (additive, headless-verified; `ENGINE_API_VERSION` stays 0.7 — minor bump at the 0.8 cut) | `core/src/event.rs` (`event_name` table), `core/src/clock.rs` (`monotonic_us/ns` epoch), `ffi/src/lib.rs` (8 externs, no new threads), `ffi/tests/c/smoke.c` + `props.c` extensions |
+| libmpv parity S6–S8, 0.8-candidate (NODE FFI + wakeup/mask + lifecycle/OSD) | DONE (additive, headless-verified; `ENGINE_API_VERSION` stays 0.7 — minor bump at the 0.8 cut) | S6: `ENGINE_NODE_*` repr(C) mirror (mpv discriminant values) + `engine_free_node_contents` + `engine_event_to_node` (all 14 events, lossless via additive `file_loaded`/`message` union members) + `engine_command_node` (ARRAY⇒argv, MAP `_name`-only per `:948` caveat) / `engine_command_ret` (empty-MAP result); inbound copy-then-use + depth-64 gate; Q7 uniform rule, no exception. S7: wake side channel (not an event) + push-time mask (default all-ON) + callback (mpv restrictions verbatim) + Unix pipe (Q6: pipe, not eventfd); 4 externs; `eof.c` extension. S8: `START_FILE`/`PLAYBACK_RESTART`/`VIDEO_RECONFIG`/`AUDIO_RECONFIG`(defined, backend-gated no-op)/`SEEK_START` (`ENGINE_EVENT_*` 9–13) + `engine_get_property_osd_string` (Q2: `H:MM:SS`, `%.0f` volume, trimmed `%.4f` speed); Q5 left as EOF-means-EOF; `playlist.c` extension (order + 64→80 reconfig + OSD + seek chain). `node.c` NEW 38/38, `playlist.c` 45/45 |
 | Event bus with overflow surfacing (`ENGINE_EVENT_QUEUE_OVERFLOW`) | DONE | `core/src/event.rs` |
 | Audio decode (`AudioDecoder`) | DONE | `decode/src/audio.rs` |
 | `AudioBackend` trait + `NullBackend` + negotiation types | DONE | `audio/` |
@@ -147,3 +148,18 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     `core/src/clock.rs`, null ctx ⇒ `-1` divergence documented). Additive
     only — no struct breaks, no new threads, no version bump (0.8 cut owns
     it); `smoke.c` + `props.c` extensions, full §7 matrix green.
+12. libmpv parity S6–S8 (`agent/s6s8`, `docs/16-libmpv-parity.md` §2): S6 NODE
+    FFI (`ENGINE_NODE_*` mirror, `engine_free_node_contents`,
+    `engine_event_to_node` lossless via additive union members,
+    `engine_command_node`/`engine_command_ret` with empty-MAP results,
+    copy-then-use + depth-64 gate, Q7 uniform/no-exception; NEW
+    `ffi/tests/c/node.c` 38/38); S7 wakeup side channel + push-time mask +
+    callback + Unix pipe (Q6 pipe-not-eventfd) with 4 externs and `eof.c`
+    extension (38/38); S8 five lifecycle events (`ENGINE_EVENT_*` 9–13,
+    `START_FILE` pre-open, `PLAYBACK_RESTART` on play + first post-seek
+    frame, per-configure `VIDEO_RECONFIG` with dims, backend-gated
+    `AUDIO_RECONFIG` no-op, sync `SEEK_START`; Q5 EOF-means-EOF) +
+    `engine_get_property_osd_string` (Q2 source-grounded `H:MM:SS`/`%.0f`/
+    trimmed-`%.4f` rules) with `playlist.c` extension (45/45). Additive
+    only — no struct breaks (union grows within 64 B), no new threads, no
+    version bump (`ENGINE_API_VERSION` stays 0.7); full §7 matrix green.

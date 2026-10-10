@@ -243,6 +243,110 @@ impl EngineCtx {
         }
     }
 
+    /// Display-prettified string value of any property (mpv
+    /// `mpv_get_property_osd_string` / `M_PROPERTY_PRINT` semantics — the S8
+    /// `ENGINE_FORMAT_OSD_STRING` producer).
+    ///
+    /// Rules, verified against mpv behaviour (see the `engine_get_property_osd_string`
+    /// docs for the evidence trail):
+    /// * time (`position`/`duration`) → `H:MM:SS` via [`format_osd_time`]
+    ///   (mpv `pretty_print_time`, fractions dropped); unknown duration
+    ///   (`-1.0`) and session-less position/duration are unavailable (`None`),
+    ///   like mpv's `M_PROPERTY_UNAVAILABLE` — never a fabricated stamp.
+    /// * `volume` → `"%.0f"` (mpv `mp_property_volume` PRINT; the `%` glyph
+    ///   lives in mpv's OSD *template*, not the property string).
+    /// * `speed` → trimmed `%.4f` (mpv `pretty_print_double`).
+    /// * `mute` → `"yes"`/`"no"`; `state` → lowercase state name
+    ///   (`"playing"`, …); strings pass through; `playlist-pos`/`count` render
+    ///   as integers via [`stringify_double`].
+    /// * `None` exactly when the value is unavailable (unknown name, no
+    ///   session for position/duration, unknown duration, absent backing
+    ///   value for string properties).
+    fn property_osd_string(&self, name: &str) -> Option<String> {
+        let kind = PropertyKind::from_name(name)?;
+        if matches!(kind, PropertyKind::Position | PropertyKind::Duration)
+            && self.session.is_none()
+        {
+            return None;
+        }
+        let duration_us = self.session.as_ref().and_then(|s| s.duration_us);
+        let state = *self.state.lock();
+        let params = self.params.lock().clone();
+        match kind {
+            PropertyKind::Position => {
+                let v = engine_core::value_for(
+                    kind,
+                    &self.clock,
+                    &state,
+                    duration_us,
+                    &params,
+                    &self.playlist,
+                );
+                Some(format_osd_time(v))
+            }
+            PropertyKind::Duration => {
+                let v = engine_core::value_for(
+                    kind,
+                    &self.clock,
+                    &state,
+                    duration_us,
+                    &params,
+                    &self.playlist,
+                );
+                if v < 0.0 {
+                    None
+                } else {
+                    Some(format_osd_time(v))
+                }
+            }
+            PropertyKind::State => {
+                let code = engine_core::value_for(
+                    kind,
+                    &self.clock,
+                    &state,
+                    duration_us,
+                    &params,
+                    &self.playlist,
+                ) as c_int;
+                Some(
+                    match code {
+                        ENGINE_STATE_IDLE => "idle",
+                        ENGINE_STATE_LOADING => "loading",
+                        ENGINE_STATE_PAUSED => "paused",
+                        ENGINE_STATE_PLAYING => "playing",
+                        ENGINE_STATE_SEEKING => "seeking",
+                        ENGINE_STATE_ENDED => "ended",
+                        ENGINE_STATE_ERROR => "error",
+                        _ => "unknown",
+                    }
+                    .to_owned(),
+                )
+            }
+            PropertyKind::Volume => Some(format!("{:.0}", params.volume)),
+            PropertyKind::Speed => Some(format_osd_speed(params.speed)),
+            PropertyKind::Mute => Some(if params.mute { "yes" } else { "no" }.to_owned()),
+            PropertyKind::Filename
+            | PropertyKind::Path
+            | PropertyKind::MediaTitle
+            | PropertyKind::Format
+            | PropertyKind::VideoCodec
+            | PropertyKind::AudioCodec => match self.property_typed(name)? {
+                PropertyValue::String(s) => Some(s),
+                _ => None,
+            },
+            PropertyKind::PlaylistPos | PropertyKind::PlaylistCount => {
+                Some(stringify_double(engine_core::value_for(
+                    kind,
+                    &self.clock,
+                    &state,
+                    duration_us,
+                    &params,
+                    &self.playlist,
+                )))
+            }
+        }
+    }
+
     /// Parse and set a property from a string (mpv `mpv_set_property_string`
     /// analog, `player/client.c:1345`). DOUBLE parses `f64`, FLAG accepts
     /// `yes/no/true/false/1/0` (mpv `mp_parse_yes_no`), STRING passes
@@ -341,6 +445,12 @@ impl EngineCtx {
         #[cfg(feature = "libplacebo")]
         session.attach_pipeline(self.render.lock().take());
         session.spawn();
+        // S8: mpv reinitializes playback on (re)start (`MPV_EVENT_PLAYBACK_RESTART`
+        // on start of playback and after seeks — the seek leg is pushed by the
+        // render thread on the first post-seek frame; this covers first play,
+        // resume, and replay).
+        self.event_bus
+            .push(engine_core::EngineEvent::PlaybackRestart);
         self.flush_properties();
         0
     }
@@ -395,6 +505,10 @@ impl EngineCtx {
         // frozen clock must be discarded, not paced.
         session.begin_seek();
         session.send_seek(target_us);
+        // S8: seek-start edge (mpv `MPV_EVENT_SEEK`; completion keeps
+        // `SEEK_DONE` + `PLAYBACK_RESTART` from the render thread).
+        self.event_bus
+            .push(engine_core::EngineEvent::SeekStart);
         self.flush_properties();
         0
     }
@@ -665,6 +779,34 @@ fn stringify_double(v: f64) -> String {
     }
 }
 
+/// Display time as `H:MM:SS` (mpv `mp_format_time(time, false)` —
+/// `common/common.c:92-94` via `pretty_print_time`, `options/m_option.c:2905`).
+/// Hours are unpadded past 2 digits (`%02lld` prints the full value, so a
+/// 100 h file renders `100:00:00`); minutes/seconds are zero-padded; negatives
+/// carry a leading `-` (mpv `sign` handling); non-finite input renders
+/// `"unknown"` (mpv `MP_NOPTS_VALUE` → `"unknown"`).
+fn format_osd_time(seconds: f64) -> String {
+    if !seconds.is_finite() {
+        return "unknown".to_owned();
+    }
+    let sign = if seconds < 0.0 { "-" } else { "" };
+    // mpv truncates toward zero (`long long itime = time`); fractions are
+    // dropped for the no-fractions form (5.9 s → `00:00:05`, not `:06`).
+    let itime = seconds.abs() as i64;
+    let h = itime / 3600;
+    let m = (itime % 3600) / 60;
+    let s = itime % 60;
+    format!("{sign}{h:02}:{m:02}:{s:02}")
+}
+
+/// Display a speed multiplier with mpv `pretty_print_double` semantics
+/// (`%.4f`, trailing zeros + dot trimmed — `common/common.c`
+/// `mp_format_double(precision 4, trim)`).
+fn format_osd_speed(v: f64) -> String {
+    let s = format!("{v:.4}");
+    s.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
 /// Parse a flag string (mpv `mp_parse_yes_no`, `options/m_option.c`):
 /// `yes/no/true/false/1/0`, ASCII case-insensitive, surrounding whitespace
 /// ignored. `None` on any other input.
@@ -749,6 +891,23 @@ pub const ENGINE_EVENT_QUEUE_OVERFLOW: u32 = 7;
 /// An observed property changed value (mpv `MPV_EVENT_PROPERTY_CHANGE`).
 /// `engine_event_data_t` carries the observer id, property kind, and new value.
 pub const ENGINE_EVENT_PROPERTY_CHANGED: u32 = 8;
+/// A new file started loading (mpv `MPV_EVENT_START_FILE`). Pushed before the
+/// demux open; carries no payload (the queue position is `playlist-pos`).
+pub const ENGINE_EVENT_START_FILE: u32 = 9;
+/// Playback (re)started after a discontinuity (mpv `MPV_EVENT_PLAYBACK_RESTART`).
+/// Pushed on the first post-seek frame (before `SEEK_DONE`) and on every
+/// successful `play` transition. Bare, no payload.
+pub const ENGINE_EVENT_PLAYBACK_RESTART: u32 = 10;
+/// The video pipeline (re)configured (mpv `MPV_EVENT_VIDEO_RECONFIG`).
+/// `engine_event_data_t` carries the new frame dimensions.
+pub const ENGINE_EVENT_VIDEO_RECONFIG: u32 = 11;
+/// The audio pipeline (re)configured (mpv `MPV_EVENT_AUDIO_RECONFIG`).
+/// Defined + mapped, never pushed while the backend is `Null` (ships with
+/// the backend). Bare, no payload.
+pub const ENGINE_EVENT_AUDIO_RECONFIG: u32 = 12;
+/// A seek was issued (mpv `MPV_EVENT_SEEK` start edge). Completion keeps
+/// `SEEK_DONE` (+ `PLAYBACK_RESTART`). Bare, no payload.
+pub const ENGINE_EVENT_SEEK_START: u32 = 13;
 
 /// Property kind discriminants, exposed to C as `ENGINE_PROPERTY_*` `#define`s.
 /// Match `PropertyKind` discriminant order; used by `engine_observe_property`
@@ -875,12 +1034,26 @@ pub union EngineEventData {
     pub message: *const c_char,
     /// Post-seek position in seconds (valid for `ENGINE_EVENT_SEEK_DONE`).
     pub seek_position_seconds: f64,
+    /// New frame dimensions (valid for `ENGINE_EVENT_VIDEO_RECONFIG`).
+    pub video_reconfig: VideoReconfigData,
     /// Observer id, property kind, and new value (valid for
     /// `ENGINE_EVENT_PROPERTY_CHANGED`). Packed in one member because union
     /// fields all share offset 0 and would otherwise overwrite each other.
     pub property: PropertyChangedData,
     /// Reserved space for future fields; keeps the union size stable.
     pub _pad: [u8; 64],
+}
+
+/// Payload for `ENGINE_EVENT_VIDEO_RECONFIG` (S8 addition, additive).
+///
+/// Union size stays 64 B; older consumers ignore the new member.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VideoReconfigData {
+    /// Frame width in pixels.
+    pub width: u32,
+    /// Frame height in pixels.
+    pub height: u32,
 }
 
 // ── engine_create / engine_destroy ───────────────────────────────────────────
@@ -1097,6 +1270,13 @@ impl EngineCtx {
             return err.c_code();
         }
 
+        // S8: mpv sends START_FILE as loading begins, before the demux open.
+        // A failed open still sent it (the error travels via the return code
+        // + `last_error`); there is no END_FILE-reason envelope (Q5 decision:
+        // EOF means EOF — see `engine_wait_event` docs).
+        self.event_bus
+            .push(engine_core::EngineEvent::StartFile);
+
         // Cancellation flag shared by the session (shutdown) and the demuxer
         // (FFmpeg `AVIOInterruptCB`), so `engine_destroy` can never hang on a
         // decode thread stuck in I/O.
@@ -1119,6 +1299,11 @@ impl EngineCtx {
         let streams = decoder.streams().to_vec();
         let video_streams = streams.iter().filter(|s| s.is_video).count() as u32;
         let audio_streams = streams.iter().filter(|s| !s.is_video).count() as u32;
+        let (video_width, video_height) = streams
+            .iter()
+            .find(|s| s.is_video)
+            .map(|s| (s.width, s.height))
+            .unwrap_or((0, 0));
         let duration_us = streams
             .iter()
             .find(|s| s.is_video)
@@ -1190,6 +1375,19 @@ impl EngineCtx {
                 video_streams,
                 audio_streams,
             });
+        if video_streams > 0 {
+            // S8: mpv reconfigures the VO on every video load and sends
+            // VIDEO_RECONFIG "sporadically" (consumers must check whether
+            // params really changed) — ours fires per video configure, the
+            // same superset, with the new dimensions. The codec travels via
+            // the `video-codec` property. (AUDIO_RECONFIG stays a documented
+            // no-op until the audio backend ships.)
+            self.event_bus
+                .push(engine_core::EngineEvent::VideoReconfig {
+                    width: video_width,
+                    height: video_height,
+                });
+        }
         // New session + state transition: flush any observed properties (state →
         // Paused, duration, position → 0).
         self.flush_properties();
@@ -1917,6 +2115,83 @@ pub unsafe extern "C" fn engine_get_property_string(
     0
 }
 
+/// Display-prettified string value of any property (mpv
+/// `mpv_get_property_osd_string`, `client.h:1159` analog — the S8
+/// `ENGINE_FORMAT_OSD_STRING` producer).
+///
+/// Same `libc::malloc` out-contract as `engine_get_property_string` (caller
+/// frees with `engine_free`). Display rules (the §4 Q2 ground truth, read off
+/// mpv behaviour + source, not headers):
+///
+/// * OSD strings go through `M_PROPERTY_PRINT`, which falls back to the
+///   option type's `pretty_print` when the property has no PRINT override
+///   (`options/m_property.c:146-154`). Time properties therefore render via
+///   `pretty_print_time` = `mp_format_time(t, false)` = `%H:%M:%S` with no
+///   fractions (`common/common.c:92`, `options/m_option.c:2905`) — e.g. 5.5 s
+///   → `"00:00:05"`, 65.5 s → `"00:01:05"`. (Raw `GET_STRING` would give
+///   `%f`, e.g. `"5.500000"` — that is *not* what this returns.)
+/// * `volume` honours its PRINT override: `"%.f"` (`player/command.c:1760`,
+///   e.g. 75.5 → `"76"`). The `%` glyph in mpv's OSD comes from the display
+///   *template* (`"Volume: ${?volume:${volume}% …}"`, `command.c:5099`), not
+///   the property string — so neither does ours.
+/// * `speed` (no override) renders via `pretty_print_double`: `%.4f` trimmed
+///   (`"2"`, `"1.5"`, `"1.2346"`).
+/// * Flags render `"yes"`/`"no"`; `state` renders its lowercase name
+///   (`"playing"`, …); strings pass through; `playlist-pos`/`count` render as
+///   integers.
+/// * Unavailable values (no file for position/duration, unknown duration,
+///   absent string backing) are errors (`-5`), like mpv's
+///   `M_PROPERTY_UNAVAILABLE` — never fabricated stamps.
+///
+/// Returns 0 on success, or a negative error code:
+///   -5  ENGINE_ERR_INVALID_STATE  (null/unparseable name, null out, or
+///                                  unavailable value)
+///   -6  ENGINE_ERR_NOT_FOUND      (unknown property name)
+/// -100  null ctx, or OOM
+#[no_mangle]
+pub unsafe extern "C" fn engine_get_property_osd_string(
+    ctx: *const EngineCtx,
+    property_name: *const c_char,
+    out: *mut *mut c_char,
+) -> c_int {
+    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+        return -100;
+    };
+    if property_name.is_null() || out.is_null() {
+        let e = EngineError::InvalidState("null property name or out pointer".into());
+        ctx.set_error(&e);
+        return e.c_code();
+    }
+    let name = match unsafe { CStr::from_ptr(property_name) }.to_str() {
+        Ok(n) => n,
+        Err(_) => {
+            let e = EngineError::InvalidState("property name not UTF-8".into());
+            ctx.set_error(&e);
+            return e.c_code();
+        }
+    };
+    let Some(value) = ctx.property_osd_string(name) else {
+        let e = if PropertyKind::from_name(name).is_none() {
+            EngineError::NotFound(format!("unknown property '{name}'"))
+        } else {
+            EngineError::InvalidState(format!("property '{name}' unavailable (no file loaded)"))
+        };
+        ctx.set_error(&e);
+        return e.c_code();
+    };
+    let ptr = malloc_cstring(&value);
+    if ptr.is_null() {
+        let e = EngineError::Other(anyhow::anyhow!("out of memory duplicating OSD string"));
+        ctx.set_error(&e);
+        return e.c_code();
+    }
+    // SAFETY: `out` was null-checked above; storing the malloc'd pointer.
+    unsafe {
+        *out = ptr;
+    }
+    0
+}
+
 /// Parse `value` per the property's format and set it (mpv
 /// `mpv_set_property_string`, `client.c:1345` analog).
 ///
@@ -2202,6 +2477,28 @@ pub unsafe extern "C" fn engine_wait_event(
                         },
                     };
                 }
+                engine_core::EngineEvent::StartFile => {
+                    out.event_type = ENGINE_EVENT_START_FILE;
+                    out.data = EngineEventData { none: 0 };
+                }
+                engine_core::EngineEvent::PlaybackRestart => {
+                    out.event_type = ENGINE_EVENT_PLAYBACK_RESTART;
+                    out.data = EngineEventData { none: 0 };
+                }
+                engine_core::EngineEvent::VideoReconfig { width, height } => {
+                    out.event_type = ENGINE_EVENT_VIDEO_RECONFIG;
+                    out.data = EngineEventData {
+                        video_reconfig: VideoReconfigData { width, height },
+                    };
+                }
+                engine_core::EngineEvent::AudioReconfig => {
+                    out.event_type = ENGINE_EVENT_AUDIO_RECONFIG;
+                    out.data = EngineEventData { none: 0 };
+                }
+                engine_core::EngineEvent::SeekStart => {
+                    out.event_type = ENGINE_EVENT_SEEK_START;
+                    out.data = EngineEventData { none: 0 };
+                }
                 _ => {
                     out.event_type = ENGINE_EVENT_NONE;
                     out.data = EngineEventData { none: 0 };
@@ -2288,12 +2585,13 @@ pub extern "C" fn engine_client_id(_ctx: *const EngineCtx) -> i64 {
 /// `client.h:1392` analog).
 ///
 /// Kebab-case names (`"file-loaded"`, `"seek-done"`, `"property-change"`,
-/// …); see [`engine_core::event_name`] for the full table. Returns NULL for
+/// `"start-file"`, `"playback-restart"`, `"video-reconfig"`, …); see
+/// [`engine_core::event_name`] for the full table. Returns NULL for
 /// unknown codes (mpv parity — never a placeholder). The pointer is valid
 /// forever; never free it.
 #[no_mangle]
 pub extern "C" fn engine_event_name(event_type: u32) -> *const c_char {
-    // One static per code: the table is fixed (9 events), so every returned
+    // One static per code: the table is fixed (14 events), so every returned
     // pointer is stable forever. Keyed by the ENGINE_EVENT_* constants (not
     // by the core table's strings) so a mistyped name fails the
     // `event_name_matches_core_table` test rather than drifting silently.
@@ -2308,6 +2606,16 @@ pub extern "C" fn engine_event_name(event_type: u32) -> *const c_char {
         Lazy::new(|| CString::new("queue-overflow").unwrap());
     static PROP: Lazy<CString> =
         Lazy::new(|| CString::new("property-change").unwrap());
+    static START: Lazy<CString> =
+        Lazy::new(|| CString::new("start-file").unwrap());
+    static RESTART: Lazy<CString> =
+        Lazy::new(|| CString::new("playback-restart").unwrap());
+    static VRECONFIG: Lazy<CString> =
+        Lazy::new(|| CString::new("video-reconfig").unwrap());
+    static ARECONFIG: Lazy<CString> =
+        Lazy::new(|| CString::new("audio-reconfig").unwrap());
+    static SEEKSTART: Lazy<CString> =
+        Lazy::new(|| CString::new("seek-start").unwrap());
     let s = match event_type {
         ENGINE_EVENT_NONE => &*NONE,
         ENGINE_EVENT_END_OF_FILE => &*EOF,
@@ -2318,6 +2626,11 @@ pub extern "C" fn engine_event_name(event_type: u32) -> *const c_char {
         ENGINE_EVENT_ERROR => &*ERROR,
         ENGINE_EVENT_QUEUE_OVERFLOW => &*OVERFLOW,
         ENGINE_EVENT_PROPERTY_CHANGED => &*PROP,
+        ENGINE_EVENT_START_FILE => &*START,
+        ENGINE_EVENT_PLAYBACK_RESTART => &*RESTART,
+        ENGINE_EVENT_VIDEO_RECONFIG => &*VRECONFIG,
+        ENGINE_EVENT_AUDIO_RECONFIG => &*ARECONFIG,
+        ENGINE_EVENT_SEEK_START => &*SEEKSTART,
         _ => return std::ptr::null(),
     };
     s.as_ptr()
@@ -2832,7 +3145,10 @@ fn property_kind_from_code(code: i32) -> Option<PropertyKind> {
 ///   an error).
 /// * `PROPERTY_CHANGED`: `"reply-userdata"` (int64), `"name"` (canonical
 ///   property string), `"value"` (double). Unknown `property_kind` ⇒ `-6`.
-/// * `END_OF_FILE` / `SHUTDOWN` / `QUEUE_OVERFLOW` / `NONE`: bare (no payload
+/// * `VIDEO_RECONFIG`: `"width"` / `"height"` (int64 pixels, from the S8
+///   `video_reconfig` member).
+/// * `END_OF_FILE` / `SHUTDOWN` / `QUEUE_OVERFLOW` / `NONE` / `START_FILE` /
+///   `PLAYBACK_RESTART` / `AUDIO_RECONFIG` / `SEEK_START`: bare (no payload
 ///   — mpv likewise puts no `data` behind these).
 fn c_event_to_node(ev: &EngineEvent) -> Result<CoreNode, c_int> {
     // SAFETY: every union read below matches the discriminant by construction
@@ -2923,6 +3239,40 @@ fn c_event_to_node(ev: &EngineEvent) -> Result<CoreNode, c_int> {
                 ("value".to_owned(), CoreNode::Double(pc.property_value)),
             ]))
         }
+        ENGINE_EVENT_START_FILE => Ok(CoreNode::map([
+            ("event".to_owned(), CoreNode::String("start-file".to_owned())),
+            ("id".to_owned(), CoreNode::Int64(9)),
+        ])),
+        ENGINE_EVENT_PLAYBACK_RESTART => Ok(CoreNode::map([
+            (
+                "event".to_owned(),
+                CoreNode::String("playback-restart".to_owned()),
+            ),
+            ("id".to_owned(), CoreNode::Int64(10)),
+        ])),
+        ENGINE_EVENT_VIDEO_RECONFIG => {
+            let vr = unsafe { ev.data.video_reconfig };
+            Ok(CoreNode::map([
+                (
+                    "event".to_owned(),
+                    CoreNode::String("video-reconfig".to_owned()),
+                ),
+                ("id".to_owned(), CoreNode::Int64(11)),
+                ("width".to_owned(), CoreNode::Int64(i64::from(vr.width))),
+                ("height".to_owned(), CoreNode::Int64(i64::from(vr.height))),
+            ]))
+        }
+        ENGINE_EVENT_AUDIO_RECONFIG => Ok(CoreNode::map([
+            (
+                "event".to_owned(),
+                CoreNode::String("audio-reconfig".to_owned()),
+            ),
+            ("id".to_owned(), CoreNode::Int64(12)),
+        ])),
+        ENGINE_EVENT_SEEK_START => Ok(CoreNode::map([
+            ("event".to_owned(), CoreNode::String("seek-start".to_owned())),
+            ("id".to_owned(), CoreNode::Int64(13)),
+        ])),
         // Unknown event codes (future S8 ids read by an old caller, garbage):
         // mirror the unknown-property `-6`, not a generic `-100`.
         _ => Err(-6),
@@ -2935,9 +3285,10 @@ fn c_event_to_node(ev: &EngineEvent) -> Result<CoreNode, c_int> {
 /// `*dst` is fully overwritten (never read) with `libc::malloc`'d allocations
 /// in the [`c_event_to_node`] key layout; release with
 /// `engine_free_node_contents`. `src` is not modified (mpv's "not const due
-/// to prejudice" is not repeated — ours is `*const`). Must handle all 9
+/// to prejudice" is not repeated — ours is `*const`). Must handle all 14
 /// current events (VM-doable test matrix: one NODE per event variant, plus
-/// the S6 `file_loaded`/`message` members for lossless payloads).
+/// the S6 `file_loaded`/`message` and S8 `video_reconfig` members for
+/// lossless payloads).
 ///
 /// Returns 0 on success, or a negative error code: `-100` on null `dst`/`src`
 /// or OOM, `-6` on unknown `event_type` / unknown `property_kind`. On error
@@ -3809,6 +4160,11 @@ mod tests {
             ENGINE_EVENT_ERROR,
             ENGINE_EVENT_QUEUE_OVERFLOW,
             ENGINE_EVENT_PROPERTY_CHANGED,
+            ENGINE_EVENT_START_FILE,
+            ENGINE_EVENT_PLAYBACK_RESTART,
+            ENGINE_EVENT_VIDEO_RECONFIG,
+            ENGINE_EVENT_AUDIO_RECONFIG,
+            ENGINE_EVENT_SEEK_START,
         ];
         for code in codes {
             let ptr = engine_event_name(code);
@@ -3822,7 +4178,7 @@ mod tests {
             // Pointers are static: repeated calls return the same address.
             assert_eq!(engine_event_name(code), ptr);
         }
-        assert!(engine_event_name(9).is_null());
+        assert!(engine_event_name(14).is_null());
         assert!(engine_event_name(999).is_null());
         assert!(engine_event_name(u32::MAX).is_null());
     }
@@ -4974,5 +5330,213 @@ mod tests {
             data: EngineEventData { none: 0 },
         };
         assert_eq!(unsafe { engine_wait_event(ptr, &mut out, 0.0) }, 0);
+    }
+
+    // ── libmpv parity S8: lifecycle events + OSD string ───────────────────
+
+    #[test]
+    fn osd_time_format_is_h_mm_ss_without_fractions() {
+        // mpv pretty_print_time ground truth (mp_format_time(t, false)):
+        // truncation (not rounding), %H:%M:%S, hours unpadded past 99.
+        assert_eq!(format_osd_time(0.0), "00:00:00");
+        assert_eq!(format_osd_time(5.5), "00:00:05");
+        assert_eq!(format_osd_time(5.9), "00:00:05");
+        assert_eq!(format_osd_time(65.5), "00:01:05");
+        assert_eq!(format_osd_time(3599.0), "00:59:59");
+        assert_eq!(format_osd_time(3661.25), "01:01:01");
+        assert_eq!(format_osd_time(360000.0), "100:00:00");
+        assert_eq!(format_osd_time(-5.0), "-00:00:05");
+        assert_eq!(format_osd_time(f64::NAN), "unknown");
+        assert_eq!(format_osd_time(f64::INFINITY), "unknown");
+    }
+
+    #[test]
+    fn osd_speed_format_is_trimmed_4dp() {
+        // mpv pretty_print_double ground truth (%.4f, trim).
+        assert_eq!(format_osd_speed(2.0), "2");
+        assert_eq!(format_osd_speed(1.0), "1");
+        assert_eq!(format_osd_speed(1.5), "1.5");
+        assert_eq!(format_osd_speed(0.0), "0");
+        assert_eq!(format_osd_speed(1.23456), "1.2346");
+        assert_eq!(format_osd_speed(0.1), "0.1");
+    }
+
+    /// Read an OSD string through the real extern surface (malloc'd out).
+    fn get_osd(ctx: *const EngineCtx, name: &str) -> (c_int, Option<String>) {
+        let cname = CString::new(name).unwrap();
+        let mut out: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe { engine_get_property_osd_string(ctx, cname.as_ptr(), &mut out) };
+        if rc != 0 || out.is_null() {
+            return (rc, None);
+        }
+        let s = unsafe { CStr::from_ptr(out) }.to_string_lossy().into_owned();
+        unsafe { engine_free(out as *mut c_void) };
+        (rc, Some(s))
+    }
+
+    /// Loaded ctx (stub session, 10 s duration) with media filled, so every
+    /// OSD rule has backing data. Returns the ctx plus the sender to drop
+    /// before shutdown.
+    fn osd_ctx() -> (EngineCtx, crossbeam_channel::Sender<engine_decode::HwFrame>) {
+        let (mut ctx, tx) = loaded_ctx();
+        ctx.media = Some(MediaInfo {
+            path: "/tmp/smoke.mp4".into(),
+            format_name: Some("mov,mp4,m4a,3gp,3g2,mj2".into()),
+            tags: vec![("title".into(), "Smoke Title".into())],
+            video_codec: Some("h264".into()),
+            audio_codec: Some("aac".into()),
+        });
+        (ctx, tx)
+    }
+
+    #[test]
+    fn osd_getter_renders_every_format() {
+        let (mut ctx, tx) = osd_ctx();
+        let ptr: *const EngineCtx = &ctx;
+        // Time: position 0.0 at load, duration 10 s (stub session).
+        assert_eq!(get_osd(ptr, "position"), (0, Some("00:00:00".into())));
+        assert_eq!(get_osd(ptr, "time-pos"), (0, Some("00:00:00".into())));
+        assert_eq!(get_osd(ptr, "duration"), (0, Some("00:00:10".into())));
+        // Volume honours the %.0f PRINT override (75.5 rounds, no % glyph —
+        // the % lives in mpv's OSD template, not the property string).
+        assert_eq!(ctx.set_property("volume", 75.5), 0);
+        assert_eq!(get_osd(ptr, "volume"), (0, Some("76".into())));
+        assert_eq!(ctx.set_property("volume", 100.0), 0);
+        // Speed trims to 4 dp; mute is yes/no; state names itself.
+        assert_eq!(ctx.set_property("speed", 2.0), 0);
+        assert_eq!(get_osd(ptr, "speed"), (0, Some("2".into())));
+        assert_eq!(get_osd(ptr, "mute"), (0, Some("no".into())));
+        assert_eq!(ctx.set_property("mute", 1.0), 0);
+        assert_eq!(get_osd(ptr, "mute"), (0, Some("yes".into())));
+        assert_eq!(get_osd(ptr, "state"), (0, Some("paused".into())));
+        // Strings pass through; playlist scalars render as integers.
+        assert_eq!(get_osd(ptr, "filename"), (0, Some("smoke.mp4".into())));
+        assert_eq!(
+            get_osd(ptr, "media-title"),
+            (0, Some("Smoke Title".into()))
+        );
+        // Unknown → -6; session-less time/duration → -5.
+        assert_eq!(get_osd(ptr, "nonexistent").0, -6);
+        let bare = bare_ctx();
+        let bare_ptr: *const EngineCtx = &bare;
+        assert_eq!(get_osd(bare_ptr, "position").0, -5);
+        assert_eq!(get_osd(bare_ptr, "duration").0, -5);
+        // …but session-independent OSD still renders without a file.
+        assert_eq!(get_osd(bare_ptr, "volume"), (0, Some("100".into())));
+        assert_eq!(get_osd(bare_ptr, "state"), (0, Some("idle".into())));
+        // Null surface: null ctx → -100; null name/out → -5.
+        let cname = CString::new("mute").unwrap();
+        let mut out: *mut c_char = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                engine_get_property_osd_string(std::ptr::null(), cname.as_ptr(), &mut out),
+                -100
+            );
+            assert_eq!(
+                engine_get_property_osd_string(ptr, std::ptr::null(), &mut out),
+                -5
+            );
+            assert_eq!(
+                engine_get_property_osd_string(ptr, cname.as_ptr(), std::ptr::null_mut()),
+                -5
+            );
+        }
+        shutdown(ctx, tx);
+    }
+
+    #[test]
+    fn new_lifecycle_events_map_to_c() {
+        // wait_event mapping, end to end through the bus (zero-timeout poll).
+        let mut ctx = bare_ctx();
+        let ptr: *mut EngineCtx = &mut ctx;
+        let poll = |ptr: *mut EngineCtx| {
+            let mut out = EngineEvent {
+                event_type: 999,
+                _pad: 0,
+                data: EngineEventData { none: 0 },
+            };
+            let rc = unsafe { engine_wait_event(ptr, &mut out, 0.0) };
+            (rc, out.event_type, out)
+        };
+        ctx.event_bus.push(engine_core::EngineEvent::StartFile);
+        let (rc, ty, _) = poll(ptr);
+        assert_eq!((rc, ty), (1, ENGINE_EVENT_START_FILE));
+        ctx.event_bus.push(engine_core::EngineEvent::PlaybackRestart);
+        let (rc, ty, _) = poll(ptr);
+        assert_eq!((rc, ty), (1, ENGINE_EVENT_PLAYBACK_RESTART));
+        ctx.event_bus
+            .push(engine_core::EngineEvent::VideoReconfig { width: 80, height: 60 });
+        let (rc, ty, out) = poll(ptr);
+        assert_eq!((rc, ty), (1, ENGINE_EVENT_VIDEO_RECONFIG));
+        let vr = unsafe { out.data.video_reconfig };
+        assert_eq!((vr.width, vr.height), (80, 60));
+        ctx.event_bus.push(engine_core::EngineEvent::AudioReconfig);
+        let (rc, ty, _) = poll(ptr);
+        assert_eq!((rc, ty), (1, ENGINE_EVENT_AUDIO_RECONFIG));
+        ctx.event_bus.push(engine_core::EngineEvent::SeekStart);
+        let (rc, ty, _) = poll(ptr);
+        assert_eq!((rc, ty), (1, ENGINE_EVENT_SEEK_START));
+        // event_to_node covers the new variants with the core key layout.
+        for (ty, data, want, id) in [
+            (
+                ENGINE_EVENT_START_FILE,
+                EngineEventData { none: 0 },
+                "start-file",
+                9i64,
+            ),
+            (
+                ENGINE_EVENT_PLAYBACK_RESTART,
+                EngineEventData { none: 0 },
+                "playback-restart",
+                10,
+            ),
+            (
+                ENGINE_EVENT_SEEK_START,
+                EngineEventData { none: 0 },
+                "seek-start",
+                13,
+            ),
+        ] {
+            let ev = synth_event(ty, data);
+            let dst = malloc_node();
+            assert_eq!(unsafe { engine_event_to_node(dst, &ev) }, 0);
+            let owned = read_c_tree(dst).unwrap();
+            assert_eq!(owned.find("event"), Some(&CoreNode::String(want.to_owned())));
+            assert_eq!(owned.find("id"), Some(&CoreNode::Int64(id)));
+            destroy_c_tree(dst);
+        }
+        let ev = synth_event(
+            ENGINE_EVENT_VIDEO_RECONFIG,
+            EngineEventData {
+                video_reconfig: VideoReconfigData { width: 80, height: 60 },
+            },
+        );
+        let dst = malloc_node();
+        assert_eq!(unsafe { engine_event_to_node(dst, &ev) }, 0);
+        let owned = read_c_tree(dst).unwrap();
+        assert_eq!(owned.find("width"), Some(&CoreNode::Int64(80)));
+        assert_eq!(owned.find("height"), Some(&CoreNode::Int64(60)));
+        destroy_c_tree(dst);
+    }
+
+    #[test]
+    fn seek_start_and_restart_push_sites() {
+        // do_seek pushes SeekStart synchronously (before any async completion).
+        let (mut ctx, tx) = loaded_ctx();
+        let ptr: *mut EngineCtx = &mut ctx;
+        assert_eq!(unsafe { engine_seek(ptr, 4.0) }, 0);
+        assert!(matches!(
+            prop_event(&ctx),
+            Some(engine_core::EngineEvent::SeekStart)
+        ));
+        shutdown(ctx, tx);
+        // do_play pushes PlaybackRestart on the transition to Playing.
+        let (mut ctx, tx) = loaded_ctx();
+        assert_eq!(ctx.do_play(), 0);
+        assert!(matches!(
+            prop_event(&ctx),
+            Some(engine_core::EngineEvent::PlaybackRestart)
+        ));
+        shutdown(ctx, tx);
     }
 }

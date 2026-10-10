@@ -15,6 +15,7 @@
 - [x] ABI 0.7 blueprint (playlist + EOF auto-advance) — plan doc `docs/15-playlist-0-7.md` landed (mpv refs verified in-branch: `command.c:4722–4728`, `loadfile.c:2281–2294`).
 - [x] ABI 0.7 implementation (`agent/0-7-impl`): `PlaylistQueue` + kinds 13–14 + 5 externs + 4 commands + wait_event advance; `ENGINE_API_VERSION` 0.7; `ffi/tests/c/playlist.c` 33/33 + full §7 matrix green — sequenced hotspots, landed.
 - [x] libmpv parity S1–S4 (`agent/s1s4`, `docs/16-libmpv-parity.md` §2): introspection names + `del_property` + `command_argv` + wall clock (`core/src/event.rs` table, `core/src/clock.rs` epoch, 8 `engine-ffi` externs; Rust unit per slice + `smoke.c`/`props.c` extensions; full §7 matrix green) — sequenced hotspots, landed; S5+ open.
+- [x] libmpv parity S6–S8 (`agent/s6s8`, `docs/16-libmpv-parity.md` §2): NODE FFI + wakeup/mask + lifecycle/OSD (14 `engine-ffi` externs; Rust unit per slice + NEW `node.c` 38/38 + `eof.c`/`playlist.c` extensions 38/38 + 45/45; full §7 matrix green; §4 Q2/Q5/Q6/Q7 resolved with evidence) — sequenced hotspots, landed; S9+ post-1.0 gated.
 - [x] CI workflow (`.github/workflows/ci.yml` + `cargo xtask ci-matrix`; not yet run on a runner) — one-agent-sized, landed.
 - [x] Design docs: audio (`08`), subtitles (`10`), Tier-1 fallback (`14`), ecosystem verdicts (`04-decisions.md` 2026-10) — landed, no code.
 

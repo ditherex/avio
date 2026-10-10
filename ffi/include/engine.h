@@ -74,6 +74,38 @@
 #define ENGINE_EVENT_PROPERTY_CHANGED 8
 
 /**
+ * A new file started loading (mpv `MPV_EVENT_START_FILE`). Pushed before the
+ * demux open; carries no payload (the queue position is `playlist-pos`).
+ */
+#define ENGINE_EVENT_START_FILE 9
+
+/**
+ * Playback (re)started after a discontinuity (mpv `MPV_EVENT_PLAYBACK_RESTART`).
+ * Pushed on the first post-seek frame (before `SEEK_DONE`) and on every
+ * successful `play` transition. Bare, no payload.
+ */
+#define ENGINE_EVENT_PLAYBACK_RESTART 10
+
+/**
+ * The video pipeline (re)configured (mpv `MPV_EVENT_VIDEO_RECONFIG`).
+ * `engine_event_data_t` carries the new frame dimensions.
+ */
+#define ENGINE_EVENT_VIDEO_RECONFIG 11
+
+/**
+ * The audio pipeline (re)configured (mpv `MPV_EVENT_AUDIO_RECONFIG`).
+ * Defined + mapped, never pushed while the backend is `Null` (ships with
+ * the backend). Bare, no payload.
+ */
+#define ENGINE_EVENT_AUDIO_RECONFIG 12
+
+/**
+ * A seek was issued (mpv `MPV_EVENT_SEEK` start edge). Completion keeps
+ * `SEEK_DONE` (+ `PLAYBACK_RESTART`). Bare, no payload.
+ */
+#define ENGINE_EVENT_SEEK_START 13
+
+/**
  * Property kind discriminants, exposed to C as `ENGINE_PROPERTY_*` `#define`s.
  * Match `PropertyKind` discriminant order; used by `engine_observe_property`
  * events to select the meaning of `engine_event_data_t.property_value`.
@@ -233,6 +265,22 @@ typedef struct FileLoadedData {
 } FileLoadedData;
 
 /**
+ * Payload for `ENGINE_EVENT_VIDEO_RECONFIG` (S8 addition, additive).
+ *
+ * Union size stays 64 B; older consumers ignore the new member.
+ */
+typedef struct VideoReconfigData {
+  /**
+   * Frame width in pixels.
+   */
+  uint32_t width;
+  /**
+   * Frame height in pixels.
+   */
+  uint32_t height;
+} VideoReconfigData;
+
+/**
  * Payload for `ENGINE_EVENT_PROPERTY_CHANGED` (our analogue of mpv's
  * `mpv_event_property`, which `mpv_event::data` points to).
  */
@@ -280,6 +328,10 @@ typedef union engine_event_data_t {
    * Post-seek position in seconds (valid for `ENGINE_EVENT_SEEK_DONE`).
    */
   double seek_position_seconds;
+  /**
+   * New frame dimensions (valid for `ENGINE_EVENT_VIDEO_RECONFIG`).
+   */
+  struct VideoReconfigData video_reconfig;
   /**
    * Observer id, property kind, and new value (valid for
    * `ENGINE_EVENT_PROPERTY_CHANGED`). Packed in one member because union
@@ -742,6 +794,45 @@ int engine_get_property_format(const struct engine_ctx *ctx, const char *propert
 int engine_get_property_string(const struct engine_ctx *ctx, const char *property_name, char **out);
 
 /**
+ * Display-prettified string value of any property (mpv
+ * `mpv_get_property_osd_string`, `client.h:1159` analog — the S8
+ * `ENGINE_FORMAT_OSD_STRING` producer).
+ *
+ * Same `libc::malloc` out-contract as `engine_get_property_string` (caller
+ * frees with `engine_free`). Display rules (the §4 Q2 ground truth, read off
+ * mpv behaviour + source, not headers):
+ *
+ * * OSD strings go through `M_PROPERTY_PRINT`, which falls back to the
+ *   option type's `pretty_print` when the property has no PRINT override
+ *   (`options/m_property.c:146-154`). Time properties therefore render via
+ *   `pretty_print_time` = `mp_format_time(t, false)` = `%H:%M:%S` with no
+ *   fractions (`common/common.c:92`, `options/m_option.c:2905`) — e.g. 5.5 s
+ *   → `"00:00:05"`, 65.5 s → `"00:01:05"`. (Raw `GET_STRING` would give
+ *   `%f`, e.g. `"5.500000"` — that is *not* what this returns.)
+ * * `volume` honours its PRINT override: `"%.f"` (`player/command.c:1760`,
+ *   e.g. 75.5 → `"76"`). The `%` glyph in mpv's OSD comes from the display
+ *   *template* (`"Volume: ${?volume:${volume}% …}"`, `command.c:5099`), not
+ *   the property string — so neither does ours.
+ * * `speed` (no override) renders via `pretty_print_double`: `%.4f` trimmed
+ *   (`"2"`, `"1.5"`, `"1.2346"`).
+ * * Flags render `"yes"`/`"no"`; `state` renders its lowercase name
+ *   (`"playing"`, …); strings pass through; `playlist-pos`/`count` render as
+ *   integers.
+ * * Unavailable values (no file for position/duration, unknown duration,
+ *   absent string backing) are errors (`-5`), like mpv's
+ *   `M_PROPERTY_UNAVAILABLE` — never fabricated stamps.
+ *
+ * Returns 0 on success, or a negative error code:
+ *   -5  ENGINE_ERR_INVALID_STATE  (null/unparseable name, null out, or
+ *                                  unavailable value)
+ *   -6  ENGINE_ERR_NOT_FOUND      (unknown property name)
+ * -100  null ctx, or OOM
+ */
+int engine_get_property_osd_string(const struct engine_ctx *ctx,
+                                   const char *property_name,
+                                   char **out);
+
+/**
  * Parse `value` per the property's format and set it (mpv
  * `mpv_set_property_string`, `client.c:1345` analog).
  *
@@ -886,7 +977,8 @@ int64_t engine_client_id(const struct engine_ctx *_ctx);
  * `client.h:1392` analog).
  *
  * Kebab-case names (`"file-loaded"`, `"seek-done"`, `"property-change"`,
- * …); see [`engine_core::event_name`] for the full table. Returns NULL for
+ * `"start-file"`, `"playback-restart"`, `"video-reconfig"`, …); see
+ * [`engine_core::event_name`] for the full table. Returns NULL for
  * unknown codes (mpv parity — never a placeholder). The pointer is valid
  * forever; never free it.
  */
@@ -930,9 +1022,10 @@ void engine_free_node_contents(struct EngineNodeC *node);
  * `*dst` is fully overwritten (never read) with `libc::malloc`'d allocations
  * in the [`c_event_to_node`] key layout; release with
  * `engine_free_node_contents`. `src` is not modified (mpv's "not const due
- * to prejudice" is not repeated — ours is `*const`). Must handle all 9
+ * to prejudice" is not repeated — ours is `*const`). Must handle all 14
  * current events (VM-doable test matrix: one NODE per event variant, plus
- * the S6 `file_loaded`/`message` members for lossless payloads).
+ * the S6 `file_loaded`/`message` and S8 `video_reconfig` members for
+ * lossless payloads).
  *
  * Returns 0 on success, or a negative error code: `-100` on null `dst`/`src`
  * or OOM, `-6` on unknown `event_type` / unknown `property_kind`. On error

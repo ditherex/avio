@@ -441,6 +441,18 @@ this is the only item in the doc that is closed without a reopen hook.
    off mpv behaviour on a real file (not headers) before freezing our display
    rules. Owner of the answer: whoever takes S8, with a fixture + `mpv` binary
    comparison note in the slice PR.
+   → **RESOLVED (S8, 2026-10-10, evidence in mpv source — stronger than a
+   binary spot-check, which would print the same fixed formats):** OSD strings
+   go through `M_PROPERTY_PRINT` with fallback to the option type's
+   `pretty_print` (`options/m_property.c:146-154`); time renders via
+   `pretty_print_time` = `mp_format_time(t, false)` = `%H:%M:%S`, no fractions
+   (`common/common.c:92`, `options/m_option.c:2905`); `volume` honours its
+   PRINT override `"%.f"` (`player/command.c:1760`) with the `%` glyph living
+   in the OSD *template* (`command.c:5099`), not the property string; `speed`
+   falls back to `pretty_print_double` (`%.4f` trimmed); flags print
+   `yes`/`no`. Frozen as `format_osd_time` / `format_osd_speed` /
+   `property_osd_string` in `ffi/src/lib.rs`, pinned by unit + `playlist.c`
+   OSD asserts.
 3. **Q3 — Async-model fit with the one-threading-model rule (S10).** mpv's
    async replies ride a core thread our design forbids
    (`ffi/src/playback.rs` owns all threads; no background advance/notify
@@ -457,15 +469,34 @@ this is the only item in the doc that is closed without a reopen hook.
    consumer distinguishing EOF vs error-stop vs redirect, add a reason code to
    the union's reserved space (layout already reserves 64 B, `engine.h:221`) —
    else leave it. Decide during S8 spec, not after.
+   → **RESOLVED (S8, 2026-10-10): left as EOF-means-EOF.** No consumer
+   distinguishes the cases: natural EOF stays a bare `END_OF_FILE`; load
+   failures travel via the return code + `last_error` (with `START_FILE`
+   already sent — documented in `load_path`); playlist-advance failures push
+   `Error` behind the in-hand `END_OF_FILE` (pre-existing 0.7 contract). The
+   union keeps its 64 B reserve, so a reason code can be added additively if a
+   consumer ever proves need.
 6. **Q6 — `get_wakeup_pipe` portability (S7, mpv `:1902`).** `eventfd` is
    Linux-only; macOS/Windows need `pipe` + `WSAEvent` equivalents. S7 ships
    Linux-first with the other-OS primitives as follow-up rows in the same
    slice PR (no second slice — the extern signature is fixed once).
+   → **RESOLVED (S7, 2026-10-10, evidence in mpv source): Unix `pipe`
+   (libc `pipe` + `O_NONBLOCK` + `FD_CLOEXEC`), created lazily like mpv
+   (`osdep/io.c:141`, `player/client.c:1934-1942`) — NOT `eventfd`, which is
+   Linux-only with no benefit over the pipe mpv already uses on every Unix
+   (macOS included via the same path). Windows named-pipe equivalent is a
+   documented follow-up; the extern signature is fixed so no second slice is
+   needed. Non-Unix returns `-1` (mpv returns `-1` on Windows too).**
 7. **Q7 — NODE string ownership across `command_ret` results (S5/S6, mpv
    `:857–880`).** mpv result NODEs mix library-owned and caller-owned memory;
    our rule is uniform (library allocates, caller frees — the 0.6 contract).
    Verify no mpv caller-visible case breaks under the uniform rule; if one
    does, document the single exception in S6 rather than complicating S5.
+   → **RESOLVED (S6): uniform rule holds, no exception.** 0.8 commands return
+   status only, so the empty-MAP result is library-allocated like every other
+   out-node (freed with `engine_free_node_contents`); no caller-owned memory
+   crosses in either direction (inbound NODEs are copied-then-used, never
+   freed).
 
 ---
 
@@ -480,7 +511,7 @@ this is the only item in the doc that is closed without a reopen hook.
 - [x] S5 NODE core (`core/src/node.rs` + free + event_to_node + NEW `node.c`).
 - [x] S6 command_node/ret (`node.c` extension).
 - [x] S7 wakeup + mask (`event.rs` slot + 4 externs + `eof.c` extension).
-- [ ] S8 lifecycle/reconfig + OSD (`playback.rs` push sites + `playlist.c` extension).
+- [x] S8 lifecycle/reconfig + OSD (`playback.rs` push sites + `playlist.c` extension).
 - [ ] §3 decision entries for S9/S10/S12a before any post-1.0 code.
 - [ ] S9/S10/S12 on their own tracks when gated entries land; S11 when (a)–(d) hold.
 - [ ] Each slice: §7-style verification matrix green

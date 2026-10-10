@@ -706,6 +706,12 @@ impl RenderThread {
                     let resumed = self.shared.playing.load(Ordering::Acquire);
                     *self.shared.state.lock() =
                         if resumed { PlaybackState::Playing } else { PlaybackState::Paused };
+                    // S8: playback reinitialized by the seek (mpv
+                    // `MPV_EVENT_PLAYBACK_RESTART`) — ahead of the completion
+                    // so clients can detect the restart without polling.
+                    self.shared
+                        .event_bus
+                        .push(EngineEvent::PlaybackRestart);
                     self.shared
                         .event_bus
                         .push(EngineEvent::SeekComplete { position });

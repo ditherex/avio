@@ -89,6 +89,52 @@ pub enum EngineEvent {
 
     /// The engine was gracefully shut down.
     Shutdown,
+
+    /// A new file started loading (mpv `MPV_EVENT_START_FILE`).
+    ///
+    /// Pushed in `load_path` before the demux open. Carries no payload — mpv's
+    /// `mpv_event_start_file::playlist_entry_id` has no analog (the queue
+    /// position is readable via `playlist-pos`). A load that fails to open
+    /// still sent this event (error via the return code); there is no
+    /// `END_FILE`-reason envelope (Q5 decision: EOF means EOF).
+    StartFile,
+
+    /// Playback (re)started after a discontinuity (mpv
+    /// `MPV_EVENT_PLAYBACK_RESTART`).
+    ///
+    /// Pushed on the first post-seek frame (before `SeekComplete`) and on
+    /// every successful `play` transition (first play, resume, replay) — the
+    /// same points where mpv reinitializes playback. Lets clients detect seek
+    /// completion without polling.
+    PlaybackRestart,
+
+    /// The video pipeline (re)configured (mpv `MPV_EVENT_VIDEO_RECONFIG`).
+    ///
+    /// Pushed on every successful file load that carries video, with the new
+    /// frame dimensions (mpv sends it "sporadically" and tells consumers to
+    /// check whether params really changed — ours fires on each configure,
+    /// which is the same superset). The codec is readable via the
+    /// `video-codec` property.
+    VideoReconfig {
+        /// Frame width in pixels.
+        width: u32,
+        /// Frame height in pixels.
+        height: u32,
+    },
+
+    /// The audio pipeline (re)configured (mpv `MPV_EVENT_AUDIO_RECONFIG`).
+    ///
+    /// Defined + mapped, never pushed while the audio backend is `Null`
+    /// (ships with the backend — the push site is a documented no-op until
+    /// then). Bare like its mpv sibling (mpv puts no `data` behind it).
+    AudioReconfig,
+
+    /// A seek was issued and the engine entered `Seeking` (mpv `MPV_EVENT_SEEK`
+    /// start edge).
+    ///
+    /// Pushed synchronously by the seek entry point; completion keeps
+    /// `SeekComplete` (+ position) and `PlaybackRestart`. Bare, no payload.
+    SeekStart,
 }
 
 /// Static introspection name for an `ENGINE_EVENT_*` code (mpv
@@ -97,7 +143,9 @@ pub enum EngineEvent {
 /// Codes are the `ENGINE_EVENT_*` discriminants declared alongside the C
 /// event struct in `engine-ffi` (`ffi/src/lib.rs`: 0 `NONE`, 1
 /// `END_OF_FILE`, 2 `SHUTDOWN`, 3 `FILE_LOADED`, 4 `SEEK_DONE`, 5 `WARNING`,
-/// 6 `ERROR`, 7 `QUEUE_OVERFLOW`, 8 `PROPERTY_CHANGED`). Names are kebab-case
+/// 6 `ERROR`, 7 `QUEUE_OVERFLOW`, 8 `PROPERTY_CHANGED`, 9 `START_FILE`, 10
+/// `PLAYBACK_RESTART`, 11 `VIDEO_RECONFIG`, 12 `AUDIO_RECONFIG`, 13
+/// `SEEK_START`). Names are kebab-case
 /// of our constant suffixes (note `seek-done`: mpv's deprecated-adjacent
 /// `SEEK` is `"seek"`, but our event reports completion only). Returns `None`
 /// for unknown codes; the FFI layer maps that to NULL (mpv `:1392` parity:
@@ -113,6 +161,11 @@ pub fn event_name(event_type: u32) -> Option<&'static str> {
         6 => Some("error"),
         7 => Some("queue-overflow"),
         8 => Some("property-change"),
+        9 => Some("start-file"),
+        10 => Some("playback-restart"),
+        11 => Some("video-reconfig"),
+        12 => Some("audio-reconfig"),
+        13 => Some("seek-start"),
         _ => None,
     }
 }
@@ -513,11 +566,16 @@ mod tests {
             (6, "error"),
             (7, "queue-overflow"),
             (8, "property-change"),
+            (9, "start-file"),
+            (10, "playback-restart"),
+            (11, "video-reconfig"),
+            (12, "audio-reconfig"),
+            (13, "seek-start"),
         ];
         for (code, want) in table {
             assert_eq!(event_name(code), Some(want), "code {code}");
         }
-        assert_eq!(event_name(9), None);
+        assert_eq!(event_name(14), None);
         assert_eq!(event_name(100), None);
         assert_eq!(event_name(u32::MAX), None);
     }
@@ -527,10 +585,10 @@ mod tests {
     #[test]
     fn mask_defaults_all_on_and_filters_at_push() {
         let bus = EventBus::new(8);
-        for code in 0..9 {
+        for code in 0..14 {
             assert!(bus.is_enabled(code), "code {code} on by default");
         }
-        assert!(!bus.is_enabled(9));
+        assert!(!bus.is_enabled(14));
         assert!(!bus.is_enabled(100));
         // Disable file-loaded: pushes are dropped silently (no queue entry,
         // no overflow marker).
@@ -557,7 +615,7 @@ mod tests {
     #[test]
     fn mask_rejects_unknown_codes() {
         let bus = EventBus::new(8);
-        assert_eq!(bus.set_enabled(9, false), Err(MaskError::UnknownEvent));
+        assert_eq!(bus.set_enabled(14, false), Err(MaskError::UnknownEvent));
         assert_eq!(bus.set_enabled(100, true), Err(MaskError::UnknownEvent));
         assert_eq!(bus.set_enabled(u32::MAX, true), Err(MaskError::UnknownEvent));
         assert!(bus.set_enabled(0, false).is_ok());
