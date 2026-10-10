@@ -97,7 +97,7 @@ Sibling agents: behavior-equivalence, not line translation (§3). Case tables
 below are normative — same inputs, same expected outputs, our harness shape.
 
 **Row 1 — json.** Port all 22 `entries[]` rows (`json.c:41–72`) including the
-5 `expect_fail` rows and the 4 non-standard-extension rows (`[1,2,]`,
+6 `expect_fail` rows and the 5 non-standard-extension rows (`[1,2,]`,
 `{a:"b"}`, `{a="b"}`, `{a ="b"}`, `{_a12="b"}`): parse → re-serialize to the
 exact `out_txt` → deep-compare against the `out_data` node. Drop the
 `talloc`/`MAX_JSON_DEPTH` scaffolding; use our node type + `#[test]`

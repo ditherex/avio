@@ -192,3 +192,8 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     members, 64 B intact); queue-full ⇒ `-100` (mpv `-1` collides with
     backend-unavailable — documented); `node.c` +81 (198/198), full §7
     matrix green.
+17. mpv test-harness ports, wave 1 (`agent/portlogic` + `agent/portmedia` + `agent/portinteg`, ledger `docs/17-mpv-test-ports.md`):
+    pure-logic → `core/tests/mpv_ports_{json,format,collections,clock,paths}.rs` (22 tests; json 22-row matrix incl. 6 fail + 5 extension rows verified by recount);
+    audio/media → `audio/tests/mpv_{chmap,language,swresample}.rs` (18) + `decode/tests/mpv_{img_format,repack}.rs` (26, ffmpeg-gated tables);
+    libmpv-integration → `ffi/tests/c/mpv_{lifetime,file_loading,lavfi_complex,options,track_selection}.c` (101 asserts; sdh_filter/encode NOT portable, documented).
+    Non-portable by evidence: gl_video/scale/swscale-display/coeff-tables/palette/zimg. No src/ production changes (test-only wave); no media committed.
