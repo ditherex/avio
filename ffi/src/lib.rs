@@ -29,8 +29,8 @@ use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 
 use engine_core::{
-    EngineError, EventBus, MediaInfo, PlaybackParams, PlaybackState, PropertyFormat,
-    PropertyKind, PropertyRegistry, PropertyValue,
+    EngineError, EventBus, MediaInfo, PlaybackParams, PlaybackState, PlaylistQueue,
+    PropertyFormat, PropertyKind, PropertyRegistry, PropertyValue,
 };
 
 mod playback;
@@ -44,7 +44,7 @@ use playback::PlaybackSession;
 ///
 /// Format: `(major << 16) | minor`
 #[no_mangle]
-pub static ENGINE_API_VERSION: u32 = (0 << 16) | 6; // 0.6
+pub static ENGINE_API_VERSION: u32 = (0 << 16) | 7; // 0.7
 
 // ── Backend selector ────────────────────────────────────────────────────────
 
@@ -109,6 +109,13 @@ pub struct EngineCtx {
     /// `Some` exactly when a file is loaded (set by `engine_load_file`
     /// alongside the session).
     media: Option<MediaInfo>,
+    /// Ordered play queue (ABI 0.7). Touched only on the calling thread —
+    /// never shared with the decode/render threads (§4): every accessor
+    /// (`append`/`next`/`prev`/`clear`/`get`, the property readers, the
+    /// `wait_event` advance) runs with `&mut`/`&` access to the ctx, matching
+    /// how `media` is owned. The render thread's property flush passes `None`
+    /// for the queue (control-plane mutations always flush at the FFI layer).
+    playlist: PlaylistQueue,
     /// Phase 1: optional libplacebo render pipeline (Vulkan backend). The
     /// handle is moved into the render thread at `engine_play` so the pipeline
     /// is dropped on that thread.
@@ -132,6 +139,7 @@ impl EngineCtx {
             properties: Arc::new(Mutex::new(PropertyRegistry::new())),
             params: Arc::new(Mutex::new(PlaybackParams::default())),
             media: None,
+            playlist: PlaylistQueue::new(),
             #[cfg(feature = "libplacebo")]
             render: Mutex::new(None),
             #[cfg(feature = "libplacebo")]
@@ -160,7 +168,7 @@ impl EngineCtx {
         let changes = self
             .properties
             .lock()
-            .pump(&self.clock, &state, duration_us, &params);
+            .pump(&self.clock, &state, duration_us, &params, Some(&self.playlist));
         for change in changes {
             self.event_bus
                 .push(engine_core::EngineEvent::PropertyChanged {
@@ -192,6 +200,7 @@ impl EngineCtx {
             &self.state.lock(),
             duration_us,
             &self.params.lock(),
+            &self.playlist,
         ))
     }
 
@@ -213,6 +222,7 @@ impl EngineCtx {
             duration_us,
             &self.params.lock(),
             self.media.as_ref(),
+            &self.playlist,
         )
     }
 
@@ -540,6 +550,45 @@ impl EngineCtx {
                 self.do_seek(0.0)
             }
 
+            // --- ABI 0.7 playlist commands (thin delegates to the same
+            // internals the `engine_playlist_*` externs wrap) ---
+            "playlist-next" => self.playlist_next_internal(),
+            "playlist-prev" => self.playlist_prev_internal(),
+            "playlist-clear" => self.playlist_clear_internal(),
+            "loadfile" if tokens.len() >= 2 => {
+                // mpv `loadfile <path> [append]` (subset: paths with spaces are
+                // unsupported through the ASCII-whitespace tokeniser — C callers
+                // use `engine_load_file` / `engine_playlist_append`).
+                let path = tokens[1];
+                if tokens.get(2) == Some(&"append") {
+                    if path.is_empty() {
+                        let e = EngineError::InvalidState("loadfile: empty path".into());
+                        self.set_error(&e);
+                        e.c_code()
+                    } else {
+                        self.playlist.append(path.to_owned());
+                        self.flush_properties();
+                        0
+                    }
+                } else {
+                    // Default `replace`: keep the current index pointing at
+                    // what is playing (§3c).
+                    if self.playlist.is_empty() {
+                        self.playlist.append(path.to_owned());
+                    } else if self.playlist.replace_current(path.to_owned()).is_none() {
+                        // Unreachable (non-empty implies pos is Some), but never
+                        // panic on a command path — fall back to append.
+                        self.playlist.append(path.to_owned());
+                    }
+                    self.load_path(path, false)
+                }
+            }
+            "loadfile" => {
+                let e = EngineError::InvalidState("loadfile: missing path".into());
+                self.set_error(&e);
+                e.c_code()
+            }
+
             other => {
                 let e = EngineError::NotFound(format!("unknown command '{other}'"));
                 self.set_error(&e);
@@ -665,6 +714,9 @@ pub const ENGINE_PROPERTY_MEDIA_TITLE: i32 = 9; // mpv `media-title`
 pub const ENGINE_PROPERTY_FORMAT: i32 = 10; // container format name
 pub const ENGINE_PROPERTY_VIDEO_CODEC: i32 = 11; // mpv `video-codec`
 pub const ENGINE_PROPERTY_AUDIO_CODEC: i32 = 12; // mpv `audio-codec`
+// --- new in ABI 0.7 (playlist scalars; `PropertyKind::PlaylistPos/PlaylistCount`) ---
+pub const ENGINE_PROPERTY_PLAYLIST_POS: i32 = 13; // mpv `playlist-pos`
+pub const ENGINE_PROPERTY_PLAYLIST_COUNT: i32 = 14; // mpv `playlist-count`
 
 /// Declared value type of a property (mpv `mpv_format` analog, scoped to
 /// ABI 0.6).
@@ -936,12 +988,236 @@ fn open_video_decoder(
     Ok((dec, HwAccelKind::Software, warning))
 }
 
+impl EngineCtx {
+    /// Load `path` as the current entry's media (no FFI, no C strings).
+    ///
+    /// The exact body `engine_load_file` always had: `can_load` gate →
+    /// decoder open → shutdown old session → stream/codec split →
+    /// metadata-only `Demuxer` open → `media` fill → `PlaybackSession::new` →
+    /// clock reset → warning → state `Paused` + `FileLoaded` + flush — then
+    /// either park `Paused` (`autoplay == false`, the `engine_load_file`
+    /// contract) or keep `Playing` (`autoplay == true`, the
+    /// advance/next/prev contract, via `do_play`).
+    ///
+    /// Requires `&mut self` (replaces the session, spawns threads on autoplay).
+    /// Caller owns playlist bookkeeping (`replace_current`/`move_to`) and the
+    /// surrounding `flush_properties` (the tail flushes on success; on open
+    /// failure the caller flushes so observers still see the moved position).
+    ///
+    /// NOTE (blueprint §3a deviation): the state is NOT set to `Loading`
+    /// while the decoder opens. The control plane is single-threaded (every
+    /// op holds `&mut self`), so a re-entrant load is impossible — while the
+    /// still-running old render thread would observe (and emit) a spurious
+    /// `Loading` blip if we set it. `can_load` keeps its meaning: `Loading`
+    /// never occurs, so the gate is unchanged.
+    fn load_path(&mut self, path: &str, autoplay: bool) -> c_int {
+        let state = *self.state.lock();
+        if !state.can_load() {
+            let err = EngineError::InvalidState(format!("cannot load in state {state}"));
+            self.set_error(&err);
+            return err.c_code();
+        }
+
+        // Cancellation flag shared by the session (shutdown) and the demuxer
+        // (FFmpeg `AVIOInterruptCB`), so `engine_destroy` can never hang on a
+        // decode thread stuck in I/O.
+        let interrupt = Arc::new(AtomicBool::new(false));
+
+        let (decoder, hw_kind, fallback_warning) =
+            match open_video_decoder(path, Arc::clone(&interrupt)) {
+            Ok(x) => x,
+            Err(e) => {
+                self.set_error(&e);
+                return e.c_code();
+            }
+        };
+
+        // Replace any previous session (stops and joins its threads first).
+        if let Some(mut old) = self.session.take() {
+            old.shutdown();
+        }
+
+        let streams = decoder.streams().to_vec();
+        let video_streams = streams.iter().filter(|s| s.is_video).count() as u32;
+        let audio_streams = streams.iter().filter(|s| !s.is_video).count() as u32;
+        let duration_us = streams
+            .iter()
+            .find(|s| s.is_video)
+            .and_then(|s| s.duration_us);
+        let video_codec = streams
+            .iter()
+            .find(|s| s.is_video)
+            .and_then(|s| s.codec_name.clone());
+        // The demuxer only distinguishes video from non-video; the first
+        // non-video stream is the audio codec for normal fixtures.
+        let audio_codec = streams
+            .iter()
+            .find(|s| !s.is_video)
+            .and_then(|s| s.codec_name.clone());
+
+        // Container format name + metadata tags for the 0.6 string properties.
+        // `VideoDecoder` owns the decode demuxer and exposes only its streams, so
+        // a second short-lived metadata-only `Demuxer` open reads
+        // `iformat->name` + `metadata` without touching the decode path (kept out
+        // of `decode/src/decoder.rs`, which is owned by another workstream). A
+        // metadata-open failure degrades to `None`/empty — filename/path/codecs
+        // above still work.
+        let (format_name, tags) = match engine_decode::demux::Demuxer::open(
+            path,
+            engine_decode::HwAccelKind::Software,
+            Arc::new(AtomicBool::new(false)),
+        ) {
+            Ok(meta) => (
+                meta.format_name().map(str::to_owned),
+                meta.tags().to_vec(),
+            ),
+            Err(_) => (None, Vec::new()),
+        };
+        self.media = Some(MediaInfo {
+            path: path.to_owned(),
+            format_name,
+            tags,
+            video_codec,
+            audio_codec,
+        });
+
+        self.session = Some(PlaybackSession::new(
+            Box::new(playback::DecoderSource(decoder)),
+            Arc::clone(&self.event_bus),
+            Arc::clone(&self.state),
+            Arc::clone(&self.properties),
+            video_streams,
+            audio_streams,
+            duration_us,
+            interrupt,
+            Arc::clone(&self.clock),
+            Arc::clone(&self.params),
+        ));
+
+        // New file → position 0, paused (mpv resets `playback_pts` on file load,
+        // `playloop.c:266`). Without this, a loaded-but-not-yet-played file would
+        // report the previous file's clock position.
+        self.clock.reset();
+
+        if let Some(warning) = fallback_warning {
+            self.event_bus
+                .push(engine_core::EngineEvent::Warning(warning));
+        }
+
+        *self.state.lock() = PlaybackState::Paused;
+        self.event_bus
+            .push(engine_core::EngineEvent::FileLoaded {
+                duration: duration_us.map(|us| Duration::from_micros(us as u64)),
+                video_streams,
+                audio_streams,
+            });
+        // New session + state transition: flush any observed properties (state →
+        // Paused, duration, position → 0).
+        self.flush_properties();
+
+        tracing::info!(path, hw = %hw_kind, video_streams, duration_us, "file loaded");
+
+        if autoplay {
+            // Advance/next/prev contract: keep Playing. From the just-set
+            // `Paused` with a fresh session `do_play` starts the clock from
+            // zero and spawns the workers (the only failure path is a
+            // session-spawn panic, which is a bug, not a return code).
+            self.do_play()
+        } else {
+            0
+        }
+    }
+
+    /// Body of `engine_playlist_next` / the `"playlist-next"` command. Never
+    /// re-enters the extern surface.
+    fn playlist_next_internal(&mut self) -> c_int {
+        let Some(idx) = self.playlist.next_index() else {
+            let e = if self.playlist.is_empty() {
+                EngineError::NotFound("playlist is empty".into())
+            } else {
+                EngineError::InvalidState("already at last playlist entry".into())
+            };
+            self.set_error(&e);
+            return e.c_code();
+        };
+        // `next_index` is in bounds by construction.
+        let path = self.playlist.move_to(idx).map(|e| e.path.clone());
+        let Some(path) = path else {
+            let e = EngineError::InvalidState("playlist index out of bounds".into());
+            self.set_error(&e);
+            return e.c_code();
+        };
+        let rc = self.load_path(&path, true);
+        // On open failure the queue position has still moved (documented:
+        // recovery is `prev`, not retry) — flush so observers see it.
+        // On success the tail already flushed; a second flush is a no-op.
+        self.flush_properties();
+        rc
+    }
+
+    /// Body of `engine_playlist_prev` / the `"playlist-prev"` command.
+    /// Mirror of [`EngineCtx::playlist_next_internal`].
+    fn playlist_prev_internal(&mut self) -> c_int {
+        let Some(idx) = self.playlist.prev_index() else {
+            let e = if self.playlist.is_empty() {
+                EngineError::NotFound("playlist is empty".into())
+            } else {
+                EngineError::InvalidState("already at first playlist entry".into())
+            };
+            self.set_error(&e);
+            return e.c_code();
+        };
+        let path = self.playlist.move_to(idx).map(|e| e.path.clone());
+        let Some(path) = path else {
+            let e = EngineError::InvalidState("playlist index out of bounds".into());
+            self.set_error(&e);
+            return e.c_code();
+        };
+        let rc = self.load_path(&path, true);
+        self.flush_properties();
+        rc
+    }
+
+    /// Body of `engine_playlist_clear` / the `"playlist-clear"` command.
+    /// Idempotent: returns 0 even with no session and an empty queue
+    /// (like mpv `playlist-clear`).
+    fn playlist_clear_internal(&mut self) -> c_int {
+        if let Some(mut old) = self.session.take() {
+            old.shutdown();
+        }
+        self.media = None;
+        self.playlist.clear();
+        self.clock.reset();
+        *self.state.lock() = PlaybackState::Idle;
+        // pos → -1, count → 0 fire for observers.
+        self.flush_properties();
+        0
+    }
+}
+
+/// Pure guard for EOF auto-advance (§4c): advance only when the dequeued EOF
+/// still belongs to the live session (state is `Ended`) and a next entry
+/// exists. Every manual takeover between EOF-push and EOF-dequeue
+/// (`next`/`prev` already advanced → `Playing`; `next` then pause → `Paused`;
+/// `clear` → `Idle`; post-EOF seek resume → `Seeking`/`Paused`/`Playing`;
+/// failed advance → `Error`) leaves `Ended`, so no generation counter is
+/// needed: `Ended` is only re-entered by a *new* EOF push, which brings its
+/// own fresh `EndOfFile` event — every entry advances exactly once.
+fn should_auto_advance(state: PlaybackState, has_next: bool) -> bool {
+    state == PlaybackState::Ended && has_next
+}
+
 /// Open a media file at `path` (UTF-8, null-terminated).
 ///
 /// On success the engine is in the `Paused` state at position 0 and a
 /// `ENGINE_EVENT_FILE_LOADED` event has been emitted. Hardware (VA-API) decode
 /// is attempted first and falls back to software if unavailable (mpv
 /// `--hwdec=auto` behaviour), emitting a `ENGINE_EVENT_WARNING` on fallback.
+///
+/// Playlist bookkeeping (ABI 0.7, mpv `loadfile` default `replace`): an empty
+/// queue gains the path at index 0; otherwise the current entry is replaced
+/// in place (the queue never grows across repeated direct loads, and
+/// `playlist-pos` keeps pointing at what is playing).
 ///
 /// Returns 0 on success, a negative error code on failure.
 #[no_mangle]
@@ -957,111 +1233,129 @@ pub unsafe extern "C" fn engine_load_file(ctx: *mut EngineCtx, path: *const c_ch
         }
     };
 
-    let state = *ctx.state.lock();
-    if !state.can_load() {
-        let err = EngineError::InvalidState(format!("cannot load in state {state}"));
+    if ctx.playlist.is_empty() {
+        ctx.playlist.append(path.clone());
+    } else if ctx.playlist.replace_current(path.clone()).is_none() {
+        // Unreachable (non-empty implies pos is Some), but never panic on
+        // an FFI path — fall back to append.
+        ctx.playlist.append(path.clone());
+    }
+    ctx.load_path(&path, false)
+}
+
+// ── Playlist (ABI 0.7) ───────────────────────────────────────────────────────
+
+/// Append `path` to the play queue (mpv `loadfile … append`).
+///
+/// Never interrupts playback. Returns the new entry's index (>= 0), or a
+/// negative error code: `-100` on null ctx / null path, `-5` on non-UTF-8 or
+/// empty path (an entry that can never open is queue poison — rejected here).
+#[no_mangle]
+pub unsafe extern "C" fn engine_playlist_append(
+    ctx: *mut EngineCtx,
+    path: *const c_char,
+) -> c_int {
+    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+        return -100;
+    };
+    if path.is_null() {
+        let e = EngineError::Other(anyhow::anyhow!("null path"));
+        ctx.set_error(&e);
+        return e.c_code();
+    }
+    let path = match unsafe { CStr::from_ptr(path) }.to_str() {
+        Ok(p) => p,
+        Err(_) => {
+            let err = EngineError::InvalidState("path is not valid UTF-8".into());
+            ctx.set_error(&err);
+            return err.c_code();
+        }
+    };
+    if path.is_empty() {
+        let err = EngineError::InvalidState("cannot append an empty path".into());
         ctx.set_error(&err);
         return err.c_code();
     }
-
-    // Cancellation flag shared by the session (shutdown) and the demuxer
-    // (FFmpeg `AVIOInterruptCB`), so `engine_destroy` can never hang on a
-    // decode thread stuck in I/O.
-    let interrupt = Arc::new(AtomicBool::new(false));
-
-    let (decoder, hw_kind, fallback_warning) =
-        match open_video_decoder(&path, Arc::clone(&interrupt)) {
-        Ok(x) => x,
-        Err(e) => {
-            ctx.set_error(&e);
-            return e.c_code();
-        }
-    };
-
-    // Replace any previous session (stops and joins its threads first).
-    if let Some(mut old) = ctx.session.take() {
-        old.shutdown();
-    }
-
-    let streams = decoder.streams().to_vec();
-    let video_streams = streams.iter().filter(|s| s.is_video).count() as u32;
-    let audio_streams = streams.iter().filter(|s| !s.is_video).count() as u32;
-    let duration_us = streams
-        .iter()
-        .find(|s| s.is_video)
-        .and_then(|s| s.duration_us);
-    let video_codec = streams
-        .iter()
-        .find(|s| s.is_video)
-        .and_then(|s| s.codec_name.clone());
-    // The demuxer only distinguishes video from non-video; the first
-    // non-video stream is the audio codec for normal fixtures.
-    let audio_codec = streams
-        .iter()
-        .find(|s| !s.is_video)
-        .and_then(|s| s.codec_name.clone());
-
-    // Container format name + metadata tags for the 0.6 string properties.
-    // `VideoDecoder` owns the decode demuxer and exposes only its streams, so
-    // a second short-lived metadata-only `Demuxer` open reads
-    // `iformat->name` + `metadata` without touching the decode path (kept out
-    // of `decode/src/decoder.rs`, which is owned by another workstream). A
-    // metadata-open failure degrades to `None`/empty — filename/path/codecs
-    // above still work.
-    let (format_name, tags) = match engine_decode::demux::Demuxer::open(
-        &path,
-        engine_decode::HwAccelKind::Software,
-        Arc::new(AtomicBool::new(false)),
-    ) {
-        Ok(meta) => (
-            meta.format_name().map(str::to_owned),
-            meta.tags().to_vec(),
-        ),
-        Err(_) => (None, Vec::new()),
-    };
-    ctx.media = Some(MediaInfo {
-        path: path.clone(),
-        format_name,
-        tags,
-        video_codec,
-        audio_codec,
-    });
-
-    ctx.session = Some(PlaybackSession::new(
-        Box::new(playback::DecoderSource(decoder)),
-        Arc::clone(&ctx.event_bus),
-        Arc::clone(&ctx.state),
-        Arc::clone(&ctx.properties),
-        video_streams,
-        audio_streams,
-        duration_us,
-        interrupt,
-        Arc::clone(&ctx.clock),
-        Arc::clone(&ctx.params),
-    ));
-
-    // New file → position 0, paused (mpv resets `playback_pts` on file load,
-    // `playloop.c:266`). Without this, a loaded-but-not-yet-played file would
-    // report the previous file's clock position.
-    ctx.clock.reset();
-
-    if let Some(warning) = fallback_warning {
-        ctx.event_bus
-            .push(engine_core::EngineEvent::Warning(warning));
-    }
-
-    *ctx.state.lock() = PlaybackState::Paused;
-    ctx.event_bus
-        .push(engine_core::EngineEvent::FileLoaded {
-            duration: duration_us.map(|us| Duration::from_micros(us as u64)),
-            video_streams,
-            audio_streams,
-        });
-    // New session + state transition: flush any observed properties (state →
-    // Paused, duration, position → 0).
+    let idx = ctx.playlist.append(path.to_owned());
     ctx.flush_properties();
+    idx as c_int
+}
 
-    tracing::info!(path, hw = %hw_kind, video_streams, duration_us, "file loaded");
+/// Load + auto-play the next entry relative to the current position
+/// (mpv `playlist-next`).
+///
+/// From an empty queue: `-6` (`NotFound`, "playlist is empty"). Already at
+/// the last entry: `-5` (`InvalidState`, "already at last playlist entry") —
+/// the two cases need different consumer recovery, so they get different
+/// codes. On success returns 0; when the target fails to open, returns the
+/// `load_path` code and the queue position has still moved (recovery is
+/// `prev`, not retry).
+#[no_mangle]
+pub unsafe extern "C" fn engine_playlist_next(ctx: *mut EngineCtx) -> c_int {
+    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+        return -100;
+    };
+    ctx.playlist_next_internal()
+}
+
+/// Load + auto-play the previous entry relative to the current position
+/// (mpv `playlist-prev`). Error codes mirror [`engine_playlist_next`].
+#[no_mangle]
+pub unsafe extern "C" fn engine_playlist_prev(ctx: *mut EngineCtx) -> c_int {
+    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+        return -100;
+    };
+    ctx.playlist_prev_internal()
+}
+
+/// Stop playback, drop the session, empty the queue (mpv `playlist-clear`).
+///
+/// Always returns 0 — even with no session and an empty queue (idempotent).
+/// Observed `playlist-pos`/`playlist-count` flush to `-1`/`0`.
+#[no_mangle]
+pub unsafe extern "C" fn engine_playlist_clear(ctx: *mut EngineCtx) -> c_int {
+    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+        return -100;
+    };
+    ctx.playlist_clear_internal()
+}
+
+/// Path of entry `index` as a malloc'd NUL-terminated string (the 0.6 getter
+/// contract: caller frees with `engine_free`).
+///
+/// Returns 0 on success, or a negative error code: `-100` on null ctx,
+/// `-5` (`InvalidState`) on null `out`, `-6` (`NotFound`) when `index` is
+/// `< 0` or `>=` the queue length.
+#[no_mangle]
+pub unsafe extern "C" fn engine_playlist_get(
+    ctx: *const EngineCtx,
+    index: c_int,
+    out: *mut *mut c_char,
+) -> c_int {
+    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+        return -100;
+    };
+    if out.is_null() {
+        let e = EngineError::InvalidState("null out pointer".into());
+        ctx.set_error(&e);
+        return e.c_code();
+    }
+    let Some(entry) = (index >= 0).then(|| index as usize).and_then(|i| ctx.playlist.get(i))
+    else {
+        let e = EngineError::NotFound(format!("playlist index {index} out of bounds"));
+        ctx.set_error(&e);
+        return e.c_code();
+    };
+    let ptr = malloc_cstring(&entry.path);
+    if ptr.is_null() {
+        let e = EngineError::Other(anyhow::anyhow!("out of memory duplicating playlist path"));
+        ctx.set_error(&e);
+        return e.c_code();
+    }
+    // SAFETY: `out` was null-checked above; storing the malloc'd pointer.
+    unsafe {
+        *out = ptr;
+    }
     0
 }
 
@@ -1121,6 +1415,7 @@ pub unsafe extern "C" fn engine_position(ctx: *const EngineCtx) -> c_double {
         &ctx.state.lock(),
         session.duration_us,
         &ctx.params.lock(),
+        &ctx.playlist,
     )
 }
 
@@ -1140,6 +1435,7 @@ pub unsafe extern "C" fn engine_duration(ctx: *const EngineCtx) -> c_double {
         &ctx.state.lock(),
         session.duration_us,
         &ctx.params.lock(),
+        &ctx.playlist,
     )
 }
 
@@ -1157,13 +1453,15 @@ pub unsafe extern "C" fn engine_state(ctx: *const EngineCtx) -> c_int {
         &ctx.state.lock(),
         None,
         &ctx.params.lock(),
+        &ctx.playlist,
     ) as c_int
 }
 
 /// Read a property by name.
 ///
 /// Supported names: `"position"` / `"time-pos"`, `"duration"`, `"state"`,
-/// `"volume"`, `"speed"` / `"playback-speed"`, `"mute"`.
+/// `"volume"`, `"speed"` / `"playback-speed"`, `"mute"`,
+/// `"playlist-pos"`, `"playlist-count"`.
 ///
 /// String-typed properties (`"filename"`, `"path"`, `"media-title"`,
 /// `"format"`, `"video-codec"`, `"audio-codec"`) are NOT double-readable:
@@ -1205,7 +1503,8 @@ pub unsafe extern "C" fn engine_get_property(
 /// `ENGINE_EVENT_PROPERTY_CHANGED` event (mpv `reply_userdata`). `property_name`
 /// is one of: `"position"` / `"time-pos"`, `"duration"`, `"state"`,
 /// `"volume"`, `"speed"` / `"playback-speed"`, `"mute"`, `"filename"`,
-/// `"path"`, `"media-title"`, `"format"`, `"video-codec"`, `"audio-codec"`.
+/// `"path"`, `"media-title"`, `"format"`, `"video-codec"`, `"audio-codec"`,
+/// `"playlist-pos"`, `"playlist-count"`.
 /// String-typed properties observe as a constant 0.0 placeholder (events stay
 /// `f64`); read their text with `engine_get_property_string`. The observer receives an
 /// initial event with the current value, then an event on every subsequent
@@ -1317,6 +1616,10 @@ pub unsafe extern "C" fn engine_set_property(
 /// | `seek <seconds>`              | Seek to absolute position                      |
 /// | `seek <seconds> relative`     | Seek relative to current position              |
 /// | `stop`                        | Pause and seek to 0                            |
+/// | `playlist-next`               | Load + auto-play the next queue entry          |
+/// | `playlist-prev`               | Load + auto-play the previous queue entry      |
+/// | `playlist-clear`              | Stop playback and empty the queue              |
+/// | `loadfile <path> [append]`    | Load `path` (replace current) or queue it      |
 ///
 /// `cycle` is deliberately scoped to the two *flag* properties (pause, mute).
 /// mpv's range-cycle semantics for numeric properties (e.g. `cycle volume`
@@ -1594,19 +1897,72 @@ pub unsafe extern "C" fn engine_release_frame(ctx: *mut EngineCtx, frame: *mut E
 /// Wait for an event, blocking for at most `timeout_seconds`.
 ///
 /// Writes the event into `*out`. Returns 1 if an event was available, 0 on
-/// timeout, negative on error.
+/// timeout, negative on error (-100 on null ctx/out).
+///
+/// EOF auto-advance (ABI 0.7): the call that dequeues an `EndOfFile` also
+/// performs the playlist advance — when the state is still `Ended` (the
+/// stale-EOF guard, §4c) and a next entry exists, that entry is loaded and
+/// auto-played *before* the `EndOfFile` is mapped into `*out`, so the
+/// consumer-visible sequence is `END_OF_FILE` (entry N) → `FILE_LOADED`
+/// (entry N+1, already `Playing`). This is a documented divergence from mpv
+/// (whose core thread drives the advance; `loadfile.c:2281–2294`): the
+/// one-threading-model rule forbids a background advance thread and the
+/// render thread must never open a demuxer, so the advance executes on the
+/// thread that dequeues the EOF. Consequences, stated plainly:
+/// * **Event delivery drives the advance** — a consumer that only pops frames
+///   and never drains events sees no advance (the bounded bus already
+///   requires draining).
+/// * The dequeuing call pays a synchronous demux open (same cost class as
+///   `engine_load_file`); `timeout == 0` polling callers pay it too.
+/// * An advance target that fails to open leaves state `Error` with an `Error`
+///   event queued behind the in-hand `EndOfFile` (no skip-broken-entry).
+/// * Frames acquired but not released across an advance hit the pre-existing
+///   cross-session release hazard (same as an `engine_load_file` reload):
+///   drain or release all frames before advancing; behaviour on violation is
+///   best-effort recycle, never memory-unsafety.
 #[no_mangle]
 pub unsafe extern "C" fn engine_wait_event(
     ctx: *mut EngineCtx,
     out: *mut EngineEvent,
     timeout_seconds: c_double,
 ) -> c_int {
-    let ctx = unsafe { ctx.as_ref() }.expect("engine_wait_event: null ctx");
-    let out = unsafe { out.as_mut() }.expect("engine_wait_event: null out");
+    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+        return -100;
+    };
+    let Some(out) = (unsafe { out.as_mut() }) else {
+        let e = EngineError::Other(anyhow::anyhow!("engine_wait_event: null out"));
+        ctx.set_error(&e);
+        return e.c_code();
+    };
     let timeout = std::time::Duration::from_secs_f64(timeout_seconds.max(0.0));
     match ctx.event_bus.wait(timeout) {
         None => 0, // timeout
         Some(ev) => {
+            // EOF auto-advance (§4b): only the current session's EOF advances
+            // (stale-EOF guard — see `should_auto_advance`).
+            if matches!(ev, engine_core::EngineEvent::EndOfFile)
+                && should_auto_advance(*ctx.state.lock(), ctx.playlist.next_index().is_some())
+            {
+                // `next_index` was `Some` above; `move_to` cannot fail.
+                if let Some(path) = ctx
+                    .playlist
+                    .next_index()
+                    .and_then(|idx| ctx.playlist.move_to(idx))
+                    .map(|e| e.path.clone())
+                {
+                    let rc = ctx.load_path(&path, /* autoplay */ true);
+                    if rc != 0 {
+                        *ctx.state.lock() = PlaybackState::Error;
+                        let msg = ctx
+                            .last_error
+                            .lock()
+                            .as_ref()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "playlist auto-advance failed".to_owned());
+                        ctx.event_bus.push(engine_core::EngineEvent::Error(msg));
+                    }
+                }
+            }
             out._pad = 0;
             // Map internal event to C struct.
             match ev {
@@ -2225,5 +2581,146 @@ mod tests {
         unsafe { engine_free(out as *mut c_void) };
         // Null is a no-op, never a crash.
         unsafe { engine_free(std::ptr::null_mut()) };
+    }
+
+    // ── ABI 0.7 tests ────────────────────────────────────────────────────
+
+    #[test]
+    fn playlist_pos_count_properties() {
+        // Empty queue: pos -1.0, count 0.0 — no session needed.
+        let ctx = bare_ctx();
+        assert_eq!(ctx.property("playlist-pos"), Some(-1.0));
+        assert_eq!(ctx.property("playlist-count"), Some(0.0));
+        // Hand-filled queue [a, b] at pos 0.
+        let mut ctx = bare_ctx();
+        ctx.playlist.append("/tmp/a.mp4".into());
+        ctx.playlist.append("/tmp/b.mp4".into());
+        assert_eq!(ctx.property("playlist-pos"), Some(0.0));
+        assert_eq!(ctx.property("playlist-count"), Some(2.0));
+        ctx.playlist.move_to(1);
+        assert_eq!(ctx.property("playlist-pos"), Some(1.0));
+        // Double extern agrees; string form matches M_PROPERTY_GET_STRING.
+        let ptr: *const EngineCtx = &ctx;
+        let pos = CString::new("playlist-pos").unwrap();
+        let count = CString::new("playlist-count").unwrap();
+        assert_eq!(unsafe { engine_get_property(ptr, pos.as_ptr()) }, 1.0);
+        assert_eq!(unsafe { engine_get_property(ptr, count.as_ptr()) }, 2.0);
+        assert_eq!(get_string(ptr, "playlist-pos").1.as_deref(), Some("1"));
+        assert_eq!(
+            unsafe {
+                engine_get_property_format(ptr, CString::new("playlist-pos").unwrap().as_ptr())
+            },
+            EngineFormat::Double as i32
+        );
+    }
+
+    #[test]
+    fn playlist_append_next_prev_clear_codes() {
+        // Code paths only (next/prev *loads* need fixtures — the C harness
+        // covers them); boundary codes resolve before any I/O.
+        let mut ctx = bare_ctx();
+        let ptr: *mut EngineCtx = &mut ctx;
+        let append = |ptr: *mut EngineCtx, p: &str| {
+            let cpath = CString::new(p).unwrap();
+            unsafe { engine_playlist_append(ptr, cpath.as_ptr()) }
+        };
+        assert_eq!(append(ptr, "/tmp/a.mp4"), 0);
+        assert_eq!(append(ptr, "/tmp/b.mp4"), 1);
+        assert_eq!(ctx.property("playlist-count"), Some(2.0));
+        unsafe {
+            // pos 0: prev at start → -5 (no I/O — boundary resolves first).
+            assert_eq!(engine_playlist_prev(ptr), -5);
+            // At the last entry: next → -5.
+            ctx.playlist.move_to(1);
+            assert_eq!(engine_playlist_next(ptr), -5);
+            // Empty queue: next/prev → -6.
+            let mut empty = bare_ctx();
+            let eptr: *mut EngineCtx = &mut empty;
+            assert_eq!(engine_playlist_next(eptr), -6);
+            assert_eq!(engine_playlist_prev(eptr), -6);
+            // Null surface.
+            assert_eq!(engine_playlist_next(std::ptr::null_mut()), -100);
+            assert_eq!(engine_playlist_prev(std::ptr::null_mut()), -100);
+            assert_eq!(engine_playlist_clear(std::ptr::null_mut()), -100);
+            let aname = CString::new("a").unwrap();
+            assert_eq!(
+                engine_playlist_append(std::ptr::null_mut(), aname.as_ptr()),
+                -100
+            );
+            // Null path / empty path / non-UTF-8 path.
+            assert_eq!(engine_playlist_append(ptr, std::ptr::null()), -100);
+            let empty_path = CString::new("").unwrap();
+            assert_eq!(engine_playlist_append(ptr, empty_path.as_ptr()), -5);
+        }
+        // clear → 0 + state Idle + pos/count reset (idempotent: twice).
+        assert_eq!(ctx.playlist_clear_internal(), 0);
+        assert_eq!(*ctx.state.lock(), PlaybackState::Idle);
+        assert_eq!(ctx.property("playlist-pos"), Some(-1.0));
+        assert_eq!(ctx.property("playlist-count"), Some(0.0));
+        unsafe {
+            assert_eq!(engine_playlist_clear(ptr), 0);
+        }
+    }
+
+    #[test]
+    fn playlist_get_oob_and_null() {
+        let mut ctx = bare_ctx();
+        ctx.playlist.append("/tmp/a.mp4".into());
+        let ptr: *const EngineCtx = &ctx;
+        let get = |ptr: *const EngineCtx, idx: c_int| {
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let rc = unsafe { engine_playlist_get(ptr, idx, &mut out) };
+            let s = if rc == 0 && !out.is_null() {
+                let s = unsafe { CStr::from_ptr(out) }.to_string_lossy().into_owned();
+                unsafe { engine_free(out as *mut c_void) };
+                Some(s)
+            } else {
+                None
+            };
+            (rc, s)
+        };
+        assert_eq!(get(ptr, 0), (0, Some("/tmp/a.mp4".into())));
+        assert_eq!(get(ptr, -1).0, -6);
+        assert_eq!(get(ptr, 99).0, -6);
+        // Null surface: null ctx → -100; null out → -5.
+        let mut out: *mut c_char = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                engine_playlist_get(std::ptr::null(), 0, &mut out),
+                -100
+            );
+            assert_eq!(
+                engine_playlist_get(ptr, 0, std::ptr::null_mut()),
+                -5
+            );
+        }
+    }
+
+    #[test]
+    fn stale_eof_guard_table() {
+        use PlaybackState as S;
+        // Only a live Ended session with a next entry advances.
+        assert!(should_auto_advance(S::Ended, true));
+        assert!(!should_auto_advance(S::Ended, false));
+        for st in [S::Idle, S::Loading, S::Paused, S::Playing, S::Seeking, S::Error] {
+            assert!(!should_auto_advance(st, true), "{st:?} must not advance");
+            assert!(!should_auto_advance(st, false), "{st:?} must not advance");
+        }
+    }
+
+    #[test]
+    fn command_playlist_wiring() {
+        let mut ctx = bare_ctx();
+        assert_eq!(ctx.command("playlist-clear"), 0);
+        assert_eq!(*ctx.state.lock(), PlaybackState::Idle);
+        assert_eq!(ctx.command("playlist-bogus"), -6);
+        assert_eq!(ctx.command("loadfile"), -5);
+        // `loadfile a.mp4 append` queues without loading (no session needed).
+        assert_eq!(ctx.command("loadfile /tmp/a.mp4 append"), 0);
+        assert_eq!(ctx.property("playlist-count"), Some(1.0));
+        assert_eq!(ctx.property("playlist-pos"), Some(0.0));
+        // `playlist-next` at the single (last) entry → -5, no I/O.
+        assert_eq!(ctx.command("playlist-next"), -5);
+        assert_eq!(ctx.command("playlist-prev"), -5);
     }
 }

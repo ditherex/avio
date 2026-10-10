@@ -754,7 +754,7 @@ impl RenderThread {
             .shared
             .properties
             .lock()
-            .pump(&self.clock, &state, self.shared.duration_us, &params);
+            .pump(&self.clock, &state, self.shared.duration_us, &params, None);
         for change in changes {
             self.shared.event_bus.push(EngineEvent::PropertyChanged {
                 id: change.id,
