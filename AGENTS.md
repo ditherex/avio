@@ -97,6 +97,11 @@ cargo xtask check-header  # must be green before stopping
 - On-screen presentation / VAAPI hardware decode (impossible here).
 - Re-install or re-verify native libs after a green baseline.
 - Re-derive color struct logic from libplacebo headers alone — diff `../mpv/` first.
+- Hand-write GPU algorithms (tone mapping, allocators, bindings, codecs) —
+  bind the existing crates (see reuse table in `01-master-plan.md` §9); hand
+  work is sequences/orchestration/ABI only (`04-decisions.md` bind-don't-roll entry).
+- Claim GPU paths proven without validation layers on + profiler evidence
+  (test-against policy, same entry).
 - Commit `.cargo/config.toml`, test media, or `/tmp/` harnesses.
 - Adopt wgpu / GStreamer / libmpv-wrappers / direct codec crates as engine deps,
   or relitigate settled ecosystem calls — binding verdicts live in

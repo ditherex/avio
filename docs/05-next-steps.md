@@ -67,7 +67,8 @@ this structural runtime test.
 running without an hwdec (`video/hwdec/`, or a `software` frame variant).
 
 **Verification:** the example binary exits 0 and acquires/releases N frames;
-`vulkaninfo` on that machine shows `lavapipe`.
+`vulkaninfo` on that machine shows `lavapipe`; validation layers report zero
+errors (run once with layers forced on — wire the debug toggle at that time).
 
 ---
 
@@ -79,8 +80,9 @@ DMA-BUF → VkImage → libplacebo render → swapchain present. This completes 
 Phase 1 vertical slice and proves the Phase 2 C-ABI frame handoff.
 
 **Verification:** visible correct image in the window; `vainfo`/`vulkaninfo`
-both functional; zero-copy confirmed via profiling if desired. Do not attempt
-this in the headless VM.
+both functional; validation layers clean; zero-copy proven via profiling
+(DMA-BUF/import path shows no CPU round-trip — required, not optional).
+Do not attempt this in the headless VM.
 
 ---
 

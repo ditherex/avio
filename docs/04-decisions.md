@@ -2,6 +2,37 @@
 
 Recorded decisions with rationale. New entries go on top. Dates are approximate (session dates).
 
+## 2026-10 — Bind, don't hand-roll: scope of the reuse rule (+ test-against policy)
+
+Affirmed (verified 2026-10: every reuse binding is both declared AND used —
+`ash` in `gpu-vulkan/src/{device,frame,swapchain}.rs` + `present/src/presenter.rs`
++ `interop/src/linux_vaapi_vulkan.rs`, `windows`/`objc2-metal` behind their
+feature gates, `gpu_allocator::vulkan::Allocator` owned by `VulkanDevice`,
+`raw-window-handle` throughout `present/`, FFmpeg behind `decode`,
+`cpal`/`rubato` behind `cpal-output`; FFmpeg build confirmed with
+`--enable-libdav1d`, so Tier-2 AV1 needs no direct dep). The rule, stated
+precisely so agents stop at the right line:
+
+- **Banned:** hand-written GPU algorithms — tone mapping, color science,
+  texture-sharing protocols, memory allocators, window-system bindings,
+  codec internals. If a mature crate/C-lib owns it, depend on it.
+- **Required hand-work (the actual product):** the *sequences and
+  orchestration* no library provides — per-pair import steps (export surface →
+  image with modifiers → plane binding → sync), present blit loops, clock/
+  threading/sync state machines, and the C ABI design itself. A binding
+  existing never means integrated: `gpu-allocator` is wired yet frame-pool
+  reuse (Step 2C) is still NOT STARTED — crates don't do the work for us.
+- **Glue exception:** thin hand-written bridges where bindgen is fragile
+  (`render/src/engine_placebo_shim.c` builds `pl_*` structs in C) are *using*
+  the library, not reimplementing it. Same allowance for future libass glue.
+- **Test-against policy (new):** bindings are proven only against real
+  implementations — validation layers ON for every debug GPU run (wired at
+  Phase-1 hardware time, not here), lavapipe/SwiftShader as the CI
+  software-Vulkan floor (Step 3), and zero-copy claimed only with profiler
+  evidence (`05-next-steps.md` Steps 3–4 verification updated accordingly).
+  Correctness comes from usage patterns validated against `../mpv`
+  (`vo_gpu_next.c`, `hwdec/*`), never from a binding's existence.
+
 ## 2026-10 — libmpv diff: two unbucketed items (per-symbol audit vs `../mpv`)
 
 A per-symbol audit of our 22-function ABI 0.4 against libmpv's 45 `client.h`
