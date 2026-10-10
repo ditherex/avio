@@ -114,3 +114,6 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
    `engine_free`; `filename`/`path`/`media-title`/`format`/`video-codec`/
    `audio-codec`; `MediaInfo` filled by `engine_load_file`; `ENGINE_API_VERSION`
    0.5→0.6; `prop_str_test` (ephemeral `/tmp` harness) PASS).
+9. Committed C ABI harnesses (`ffi/tests/c/run.sh`: smoke 18 + props 32 +
+   eof 19, ALL GREEN; `agent/c-harness` finished by coordinator incl. POSIX,
+   native-link, and sampling-race fixes).

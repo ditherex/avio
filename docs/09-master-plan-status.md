@@ -20,9 +20,9 @@ code, compile/link-verified only · **DESIGNED** = architecture fixed, not coded
 | `engine_frame_native_handle` / `pts` / `width` / `height` | DONE | |
 | `engine_wait_event(ctx, out, timeout)` | DONE | blocking-wait with timeout + poll; overflow-surfaced |
 | Property getters (`engine_position` / `duration` / `state`) | DONE | ABI 0.3 (additive) |
-| Property observe (mpv `mpv_observe_property` analog) | DONE | ABI 0.4; `props_test.c` 32/32 PASS (harness lived in `/tmp/opencode/`, wiped on reset; fixture recipe in `archive/07-session-summary-2026-08.md`) |
+| Property observe (mpv `mpv_observe_property` analog) | DONE | ABI 0.4; committed `ffi/tests/c/run.sh` props harness 32/32 PASS (was `props_test.c` ephemeral) |
 | Write-side properties + command dispatch (`engine_set_property` / `get_property` / `command`) | DONE | ABI 0.5: `core/src/params.rs` (`PlaybackParams`), `PropertyKind::Volume/Speed/Mute` + mpv aliases, `ENGINE_PROPERTY_* 4–6`, `prop_set_test.c` PASS (ephemeral `/tmp` harness; fixture recipe in `archive/07-session-summary-2026-08.md`) |
-| Typed values + string properties (`engine_get_property_string` / `format` / `free`) | DONE | ABI 0.6: `engine_format_t` + `ENGINE_FORMAT_*`, `PropertyKind` 7–12 + `PropertyValue`/`PropertyFormat`/`MediaInfo` (`core/src/property.rs`), `MediaInfo` filled by `engine_load_file`, `prop_str_test.c` PASS (ephemeral `/tmp` harness) |
+| Typed values + string properties (`engine_get_property_string` / `format` / `free`) | DONE | ABI 0.6: `engine_format_t` + `ENGINE_FORMAT_*`, `PropertyKind` 7–12 + `PropertyValue`/`PropertyFormat`/`MediaInfo` (`core/src/property.rs`), `MediaInfo` filled by `engine_load_file`, `prop_str_test` (ephemeral `/tmp` harness) PASS |
 | Header generated via cbindgen; `ENGINE_API_VERSION` | DONE | `engine.h` regenerated, `check-header` green |
 | Error convention (return codes + `engine_last_error`) | DONE | ratified in `04-decisions.md` |
 | C/C++ consumers compile against `engine.h` | DONE | verified `-Wall -Wextra -pedantic` |

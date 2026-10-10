@@ -62,7 +62,7 @@ int main(int argc, char **argv)
     int play_no_file_rc = engine_play(ctx);
     CHECK(play_no_file_rc != 0, "04 play with no file rejected (rc=%d)", play_no_file_rc);
     CHECK(engine_seek(ctx, 1.0) != 0, "05 seek with no file rejected");
-    CHECK(engine_observe_property(ctx, 900u, "volume") == -6,
+    CHECK(engine_observe_property(ctx, 900u, "no-such-property") == -6,
           "06 observe unknown property -> -6");
 
     /* ── post-load polls (7-11) ── */
