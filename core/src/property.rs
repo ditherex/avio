@@ -32,6 +32,25 @@ pub enum PropertyKind {
     Speed = 5,
     /// Mute flag as 0.0/1.0 (mpv `mute`).
     Mute = 6,
+    /// Basename of the loaded file (mpv `filename`, `command.c:4614`).
+    /// String-typed: not double-readable (see [`PropertyValue`]).
+    Filename = 7,
+    /// Path as given to `engine_load_file` (mpv `path`, `command.c:4618`).
+    Path = 8,
+    /// `title` metadata tag, falling back to [`PropertyKind::Filename`]
+    /// (mpv `media-title`, `command.c:4619`).
+    MediaTitle = 9,
+    /// Container format name(s) from `iformat->name` (mpv
+    /// `demuxer-lavf-format`). Exposed as-is, e.g. the mov-demuxer list
+    /// `"mov,mp4,m4a,3gp,3g2,mj2"` for MP4.
+    Format = 10,
+    /// First video stream codec name from `avcodec_get_name`
+    /// (mpv `video-codec`).
+    VideoCodec = 11,
+    /// First non-video stream codec name (mpv `audio-codec`). The demuxer
+    /// only distinguishes video from non-video, so with exotic containers
+    /// this may name a subtitle/data stream; fixtures carry audio only.
+    AudioCodec = 12,
 }
 
 impl PropertyKind {
@@ -44,6 +63,12 @@ impl PropertyKind {
             "volume" => Some(Self::Volume),
             "speed" | "playback-speed" => Some(Self::Speed),
             "mute" => Some(Self::Mute),
+            "filename" => Some(Self::Filename),
+            "path" => Some(Self::Path),
+            "media-title" => Some(Self::MediaTitle),
+            "format" => Some(Self::Format),
+            "video-codec" => Some(Self::VideoCodec),
+            "audio-codec" => Some(Self::AudioCodec),
             _ => None,
         }
     }
@@ -51,6 +76,90 @@ impl PropertyKind {
     /// Stable C code for the property (`ENGINE_PROPERTY_*`).
     pub fn to_c_code(self) -> i32 {
         self as i32
+    }
+
+    /// Declared value type of the property (see [`PropertyFormat`]).
+    pub fn format(self) -> PropertyFormat {
+        match self {
+            Self::Mute => PropertyFormat::Flag,
+            Self::Filename
+            | Self::Path
+            | Self::MediaTitle
+            | Self::Format
+            | Self::VideoCodec
+            | Self::AudioCodec => PropertyFormat::String,
+            _ => PropertyFormat::Double,
+        }
+    }
+}
+
+/// Declared value type of a property (mpv `mpv_format` analog, scoped to
+/// what ABI 0.6 needs; INT64/NODE arrive with 0.7/0.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PropertyFormat {
+    /// `f64` channel (`engine_get_property`, observe events).
+    Double,
+    /// Boolean; `0.0`/`1.0` on the double channel, `"yes"`/`"no"` as string.
+    Flag,
+    /// Owned text; not double-readable.
+    String,
+}
+
+/// Typed value of a property (mpv's per-format read path, `m_property.h`).
+///
+/// The double `engine_get_property` and observe events stay `f64`
+/// (flag → `0.0`/`1.0`); the string getter unwraps every variant.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PropertyValue {
+    /// Double-typed property value.
+    Double(f64),
+    /// Flag-typed property value.
+    Flag(bool),
+    /// String-typed property value.
+    String(String),
+}
+
+/// Metadata about the loaded file backing the string properties
+/// (`docs/12-master-plan-0-6.md` §2.5).
+///
+/// Filled by `engine_load_file` from the decode layer (streams carry
+/// `codec_name`; a metadata-only `Demuxer` open reads `format_name`/`tags`)
+/// and read by [`value_for_typed`]. `media-title` lookup order mirrors mpv
+/// (`tags["title"]`, else filename).
+#[derive(Debug, Clone, Default)]
+pub struct MediaInfo {
+    /// Path as given to `engine_load_file`.
+    pub path: String,
+    /// Short container name(s) (`iformat->name`), if reported.
+    pub format_name: Option<String>,
+    /// Container-level metadata tags in dict order.
+    pub tags: Vec<(String, String)>,
+    /// First video stream codec name, if any.
+    pub video_codec: Option<String>,
+    /// First non-video stream codec name, if any.
+    pub audio_codec: Option<String>,
+}
+
+impl MediaInfo {
+    /// Basename of [`MediaInfo::path`] (mpv `mp_basename`); both `/` and
+    /// `\` separate, so foreign paths still resolve. Falls back to the full
+    /// path when there is no trailing component.
+    pub fn filename(&self) -> &str {
+        let base = self.path.rsplit(&['/', '\\'][..]).next().unwrap_or(&self.path);
+        if base.is_empty() {
+            &self.path
+        } else {
+            base
+        }
+    }
+
+    /// `title` tag (first wins, dict order), else [`MediaInfo::filename`].
+    pub fn media_title(&self) -> &str {
+        if let Some((_, title)) = self.tags.iter().find(|(k, _)| k == "title") {
+            title
+        } else {
+            self.filename()
+        }
     }
 }
 
@@ -93,6 +202,60 @@ pub fn value_for(
             } else {
                 0.0
             }
+        }
+        // String-typed kinds are not double-readable: observe events stay
+        // `f64`, so they report a constant 0.0 placeholder here (never NaN —
+        // the pump's `last.is_nan()` check would re-emit NaN forever).
+        // Consumers read them via the typed/string getters.
+        PropertyKind::Filename
+        | PropertyKind::Path
+        | PropertyKind::MediaTitle
+        | PropertyKind::Format
+        | PropertyKind::VideoCodec
+        | PropertyKind::AudioCodec => 0.0,
+    }
+}
+
+/// Typed read of `kind` from the engine state. `None` when unavailable:
+/// string kinds without loaded [`MediaInfo`], or `format`/`video-codec`/
+/// `audio-codec` whose backing value is absent.
+///
+/// Session gating for position/duration (no file loaded) stays with the
+/// caller (`EngineCtx`), which owns the session — this function only reads.
+pub fn value_for_typed(
+    kind: PropertyKind,
+    clock: &MediaClock,
+    state: &PlaybackState,
+    duration_us: Option<i64>,
+    params: &PlaybackParams,
+    media: Option<&MediaInfo>,
+) -> Option<PropertyValue> {
+    match kind.format() {
+        PropertyFormat::Double => Some(PropertyValue::Double(value_for(
+            kind,
+            clock,
+            state,
+            duration_us,
+            params,
+        ))),
+        PropertyFormat::Flag => match kind {
+            PropertyKind::Mute => Some(PropertyValue::Flag(params.mute)),
+            // No other flag kinds exist in 0.6; unreachable via `from_name`.
+            _ => None,
+        },
+        PropertyFormat::String => {
+            let m = media?;
+            let s = match kind {
+                PropertyKind::Filename => m.filename().to_owned(),
+                PropertyKind::Path => m.path.clone(),
+                PropertyKind::MediaTitle => m.media_title().to_owned(),
+                PropertyKind::Format => m.format_name.clone()?,
+                PropertyKind::VideoCodec => m.video_codec.clone()?,
+                PropertyKind::AudioCodec => m.audio_codec.clone()?,
+                // Double/flag kinds never reach here (matched on `format()`).
+                _ => return None,
+            };
+            Some(PropertyValue::String(s))
         }
     }
 }
@@ -304,6 +467,27 @@ mod tests {
             Some(PropertyKind::Speed)
         );
         assert_eq!(PropertyKind::from_name("mute"), Some(PropertyKind::Mute));
+        assert_eq!(
+            PropertyKind::from_name("filename"),
+            Some(PropertyKind::Filename)
+        );
+        assert_eq!(PropertyKind::from_name("path"), Some(PropertyKind::Path));
+        assert_eq!(
+            PropertyKind::from_name("media-title"),
+            Some(PropertyKind::MediaTitle)
+        );
+        assert_eq!(
+            PropertyKind::from_name("format"),
+            Some(PropertyKind::Format)
+        );
+        assert_eq!(
+            PropertyKind::from_name("video-codec"),
+            Some(PropertyKind::VideoCodec)
+        );
+        assert_eq!(
+            PropertyKind::from_name("audio-codec"),
+            Some(PropertyKind::AudioCodec)
+        );
         assert_eq!(PropertyKind::from_name("nonexistent"), None);
     }
 
@@ -336,5 +520,145 @@ mod tests {
             value_for(PropertyKind::Mute, &clock, &state, duration_us, &unmuted),
             0.0
         );
+    }
+
+    #[test]
+    fn format_table_matches_plan_12() {
+        use PropertyFormat as F;
+        assert_eq!(PropertyKind::Position.format(), F::Double);
+        assert_eq!(PropertyKind::Duration.format(), F::Double);
+        assert_eq!(PropertyKind::State.format(), F::Double);
+        assert_eq!(PropertyKind::Volume.format(), F::Double);
+        assert_eq!(PropertyKind::Speed.format(), F::Double);
+        assert_eq!(PropertyKind::Mute.format(), F::Flag);
+        for kind in [
+            PropertyKind::Filename,
+            PropertyKind::Path,
+            PropertyKind::MediaTitle,
+            PropertyKind::Format,
+            PropertyKind::VideoCodec,
+            PropertyKind::AudioCodec,
+        ] {
+            assert_eq!(kind.format(), F::String, "{kind:?} must be STRING");
+        }
+    }
+
+    fn media(tagged: bool) -> MediaInfo {
+        MediaInfo {
+            path: "/tmp/smoke.mp4".into(),
+            format_name: Some("mov,mp4,m4a,3gp,3g2,mj2".into()),
+            tags: if tagged {
+                vec![("title".into(), "Smoke Title".into())]
+            } else {
+                Vec::new()
+            },
+            video_codec: Some("h264".into()),
+            audio_codec: Some("aac".into()),
+        }
+    }
+
+    fn typed(kind: PropertyKind, media: Option<&MediaInfo>) -> Option<PropertyValue> {
+        let (clock, state, duration_us) = fresh();
+        value_for_typed(
+            kind,
+            &clock,
+            &state,
+            duration_us,
+            &PlaybackParams::default(),
+            media,
+        )
+    }
+
+    #[test]
+    fn typed_reader_returns_double_flag_string() {
+        let m = media(true);
+        assert_eq!(
+            typed(PropertyKind::Volume, None),
+            Some(PropertyValue::Double(100.0))
+        );
+        assert_eq!(
+            typed(PropertyKind::Mute, None),
+            Some(PropertyValue::Flag(false))
+        );
+        assert_eq!(
+            typed(PropertyKind::Filename, Some(&m)),
+            Some(PropertyValue::String("smoke.mp4".into()))
+        );
+        assert_eq!(
+            typed(PropertyKind::Path, Some(&m)),
+            Some(PropertyValue::String("/tmp/smoke.mp4".into()))
+        );
+        assert_eq!(
+            typed(PropertyKind::MediaTitle, Some(&m)),
+            Some(PropertyValue::String("Smoke Title".into()))
+        );
+        // No title tag → falls back to filename.
+        let plain = media(false);
+        assert_eq!(
+            typed(PropertyKind::MediaTitle, Some(&plain)),
+            Some(PropertyValue::String("smoke.mp4".into()))
+        );
+        assert_eq!(
+            typed(PropertyKind::Format, Some(&m)),
+            Some(PropertyValue::String("mov,mp4,m4a,3gp,3g2,mj2".into()))
+        );
+        assert_eq!(
+            typed(PropertyKind::VideoCodec, Some(&m)),
+            Some(PropertyValue::String("h264".into()))
+        );
+        assert_eq!(
+            typed(PropertyKind::AudioCodec, Some(&m)),
+            Some(PropertyValue::String("aac".into()))
+        );
+    }
+
+    #[test]
+    fn typed_reader_none_without_media_or_value() {
+        // String kinds need loaded MediaInfo.
+        assert_eq!(typed(PropertyKind::Filename, None), None);
+        assert_eq!(typed(PropertyKind::MediaTitle, None), None);
+        // Absent backing values are unavailable, not empty.
+        let mut m = media(true);
+        m.format_name = None;
+        m.video_codec = None;
+        m.audio_codec = None;
+        assert_eq!(typed(PropertyKind::Format, Some(&m)), None);
+        assert_eq!(typed(PropertyKind::VideoCodec, Some(&m)), None);
+        assert_eq!(typed(PropertyKind::AudioCodec, Some(&m)), None);
+        // Filename/path/title always resolve once media exists.
+        assert!(typed(PropertyKind::Filename, Some(&m)).is_some());
+        assert!(typed(PropertyKind::MediaTitle, Some(&m)).is_some());
+    }
+
+    #[test]
+    fn string_kinds_report_zero_on_double_channel() {
+        // Observe events stay f64: string kinds hold a constant 0.0 so the
+        // pump emits exactly one initial event and then stays silent.
+        let (clock, state, duration_us) = fresh();
+        let params = PlaybackParams::default();
+        for kind in [
+            PropertyKind::Filename,
+            PropertyKind::Path,
+            PropertyKind::MediaTitle,
+            PropertyKind::Format,
+            PropertyKind::VideoCodec,
+            PropertyKind::AudioCodec,
+        ] {
+            assert_eq!(value_for(kind, &clock, &state, duration_us, &params), 0.0);
+        }
+    }
+
+    #[test]
+    fn filename_handles_separators_and_trailing_slash() {
+        let mut m = MediaInfo::default();
+        m.path = "/a/b/clip.mkv".into();
+        assert_eq!(m.filename(), "clip.mkv");
+        m.path = "C:\\vids\\clip.mp4".into();
+        assert_eq!(m.filename(), "clip.mp4");
+        m.path = "bare.webm".into();
+        assert_eq!(m.filename(), "bare.webm");
+        // Trailing slash has no basename → full path (never empty).
+        m.path = "/tmp/".into();
+        assert_eq!(m.filename(), "/tmp/");
     }
 }

@@ -63,6 +63,8 @@ prefix = ""
 include = [
     "EngineBackend",
     "engine_backend_t",
+    "EngineFormat",
+    "engine_format_t",
     "engine_ctx",
     "engine_frame",
     "engine_event_t",

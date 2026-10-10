@@ -90,6 +90,18 @@
 
 #define ENGINE_PROPERTY_MUTE 6
 
+#define ENGINE_PROPERTY_FILENAME 7
+
+#define ENGINE_PROPERTY_PATH 8
+
+#define ENGINE_PROPERTY_MEDIA_TITLE 9
+
+#define ENGINE_PROPERTY_FORMAT 10
+
+#define ENGINE_PROPERTY_VIDEO_CODEC 11
+
+#define ENGINE_PROPERTY_AUDIO_CODEC 12
+
 /**
  * Playback state discriminants, exposed to C as `ENGINE_STATE_*` `#define`s.
  * Returned by `engine_state`; order matches `PlaybackState::to_c_code`.
@@ -117,6 +129,23 @@ typedef enum EngineBackend {
   ENGINE_BACKEND_D3D12 = 2,
   ENGINE_BACKEND_METAL = 3,
 } EngineBackend;
+
+/**
+ * Declared value type of a property (mpv `mpv_format` analog, scoped to
+ * ABI 0.6).
+ *
+ * `INT64`/`NODE` are reserved for the 0.7/0.8 playlist/track-list work and
+ * have no producers yet; `OSD_STRING` is reserved for display-prettified
+ * strings (parity verified on a real file later).
+ */
+typedef enum EngineFormat {
+  ENGINE_FORMAT_STRING = 1,
+  ENGINE_FORMAT_OSD_STRING = 2,
+  ENGINE_FORMAT_FLAG = 3,
+  ENGINE_FORMAT_INT64 = 4,
+  ENGINE_FORMAT_DOUBLE = 5,
+  ENGINE_FORMAT_NODE = 6,
+} EngineFormat;
 
 /**
  * Opaque engine context. Created by `engine_create`, destroyed by `engine_destroy`.
@@ -205,6 +234,14 @@ typedef struct engine_event_t {
    */
   union engine_event_data_t data;
 } engine_event_t;
+
+/**
+ * Stable C ABI name for the format selector.
+ *
+ * cbindgen emits this as `typedef EngineFormat engine_format_t;` while the
+ * variant names render as `ENGINE_FORMAT_STRING`, etc.
+ */
+typedef enum EngineFormat engine_format_t;
 
 #ifdef __cplusplus
 extern "C" {
@@ -331,6 +368,10 @@ int engine_state(const struct engine_ctx *ctx);
  * Supported names: `"position"` / `"time-pos"`, `"duration"`, `"state"`,
  * `"volume"`, `"speed"` / `"playback-speed"`, `"mute"`.
  *
+ * String-typed properties (`"filename"`, `"path"`, `"media-title"`,
+ * `"format"`, `"video-codec"`, `"audio-codec"`) are NOT double-readable:
+ * they report -1.0 here — read them with `engine_get_property_string`.
+ *
  * Returns the value on success, or -1.0 when the property is unavailable
  * (null ctx, null/unparseable name, no file loaded for position/duration,
  * unknown name).
@@ -349,7 +390,10 @@ double engine_get_property(const struct engine_ctx *ctx, const char *property_na
  * `id` is an opaque caller-chosen value that is echoed back on every
  * `ENGINE_EVENT_PROPERTY_CHANGED` event (mpv `reply_userdata`). `property_name`
  * is one of: `"position"` / `"time-pos"`, `"duration"`, `"state"`,
- * `"volume"`, `"speed"` / `"playback-speed"`, `"mute"`. The observer receives an
+ * `"volume"`, `"speed"` / `"playback-speed"`, `"mute"`, `"filename"`,
+ * `"path"`, `"media-title"`, `"format"`, `"video-codec"`, `"audio-codec"`.
+ * String-typed properties observe as a constant 0.0 placeholder (events stay
+ * `f64`); read their text with `engine_get_property_string`. The observer receives an
  * initial event with the current value, then an event on every subsequent
  * change. Events are delivered over the same bounded bus as `engine_wait_event`.
  *
@@ -412,6 +456,63 @@ int engine_set_property(struct engine_ctx *ctx, const char *property_name, doubl
  * `run_command`; command table at `command.c:7485`.
  */
 int engine_command(struct engine_ctx *ctx, const char *command);
+
+/**
+ * Declared value type of a property (mpv's `mpv_get_property` format
+ * negotiation / `M_PROPERTY_GET_TYPE` analog).
+ *
+ * Returns an `ENGINE_FORMAT_*` discriminant (non-negative), or a negative
+ * error code: `-1` when `name` is null, non-UTF-8, or unknown; `-100` on
+ * null ctx. Never panics across FFI.
+ *
+ * The return type is `int`, not `engine_format_t`, so the `-1`/`-100`
+ * sentinels stay sound (constructing an out-of-range C enum on the Rust
+ * side would be UB — the same reason `engine_state` returns `int`).
+ * C consumers compare non-negative results against `ENGINE_FORMAT_*`.
+ */
+int engine_get_property_format(const struct engine_ctx *ctx, const char *property_name);
+
+/**
+ * String value of any property (mpv `mpv_get_property_string`,
+ * `player/client.c:1493` analog).
+ *
+ * DOUBLE → decimal, FLAG → `"yes"`/`"no"`, STRING → passthrough. On success
+ * writes a `libc::malloc`'d NUL-terminated string to `*out`; the caller must
+ * free it with `engine_free()`.
+ *
+ * Returns 0 on success, or a negative error code:
+ *   -5  ENGINE_ERR_INVALID_STATE  (null/unparseable name, null out, or no
+ *                                  file loaded for file-backed properties)
+ *   -6  ENGINE_ERR_NOT_FOUND      (unknown property name)
+ * -100  null ctx, or OOM
+ */
+int engine_get_property_string(const struct engine_ctx *ctx, const char *property_name, char **out);
+
+/**
+ * Parse `value` per the property's format and set it (mpv
+ * `mpv_set_property_string`, `client.c:1345` analog).
+ *
+ * DOUBLE props parse `f64` (ranges enforced as in `engine_set_property`);
+ * FLAG props accept `yes/no/true/false/1/0`; STRING props pass through
+ * (all 0.6 string properties are read-only → `-6`). `"pause"` accepts flag
+ * strings as an alias for play/pause.
+ *
+ * Returns 0 on success, or a negative error code:
+ *   -5  ENGINE_ERR_INVALID_STATE  (unparseable value, or null name/value)
+ *   -6  ENGINE_ERR_NOT_FOUND      (unknown or read-only property)
+ * -100  null ctx (or out-of-range numeric, via `engine_set_property`)
+ */
+int engine_set_property_string(struct engine_ctx *ctx,
+                               const char *property_name,
+                               const char *value);
+
+/**
+ * Free memory returned by the ABI — the strings from
+ * `engine_get_property_string` (mpv `mpv_free`, `client.c:2128` analog).
+ * A null pointer is a no-op. Must pair exactly once with each returned
+ * string; anything else is a caller bug (double-free / foreign pointer).
+ */
+void engine_free(void *ptr);
 
 /**
  * Acquire the next presentable frame.
