@@ -104,3 +104,6 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
    `core/src/params.rs`; `do_play`/`do_pause`/`do_seek` internals).
 6. Decode metadata plumbing (0.6 §2.5, `agent/decode-meta`): codec/format/tags
    extraction + test, additive only; core/ffi readers pending.
+7. Interim audible `CpalBackend` (cpal 0.18 + rubato 5, `agent/audio-cpal`):
+   `cpal-output` feature default-off, 21+1 tests green headless; ALSA env
+   folded into `setup-cargo-config.sh`; native backends still Phase 5.
