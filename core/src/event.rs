@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::log::LogMessage;
 use crate::node::event_node_id;
 
 /// Every observable engine event.
@@ -154,6 +155,15 @@ pub enum EngineEvent {
         /// Echo of the `engine_hook_add` `reply_userdata`.
         userdata: u64,
     },
+
+    /// A subscribed log message (mpv `MPV_EVENT_LOG_MESSAGE`, S12a).
+    ///
+    /// Queued only while a subscription is active (see
+    /// [`crate::log::LogRegistry`]: default off, level-filtered at push).
+    /// Overflow of the log queue surfaces as a single synthesized message
+    /// with prefix `"overflow"` (mpv `client.h:1440-1445` parity) — never as
+    /// a second `EventQueueOverflow` (that event accounts the *event* queue).
+    LogMessage(LogMessage),
 }
 
 /// Static introspection name for an `ENGINE_EVENT_*` code (mpv
@@ -167,7 +177,7 @@ pub enum EngineEvent {
 /// `SEEK_START`). Names are kebab-case
 /// of our constant suffixes (note `seek-done`: mpv's deprecated-adjacent
 /// `SEEK` is `"seek"`, but our event reports completion only). S9 adds code
-/// 14 `HOOK` (`"hook"`). Returns `None`
+/// 14 `HOOK` (`"hook"`), 15 `LOG_MESSAGE` (`"log-message"`). Returns `None`
 /// for unknown codes; the FFI layer maps that to NULL (mpv `:1392` parity:
 /// unknown ⇒ NULL, never a placeholder).
 pub fn event_name(event_type: u32) -> Option<&'static str> {
@@ -187,6 +197,7 @@ pub fn event_name(event_type: u32) -> Option<&'static str> {
         12 => Some("audio-reconfig"),
         13 => Some("seek-start"),
         14 => Some("hook"),
+        15 => Some("log-message"),
         _ => None,
     }
 }
@@ -593,11 +604,12 @@ mod tests {
             (12, "audio-reconfig"),
             (13, "seek-start"),
             (14, "hook"),
+            (15, "log-message"),
         ];
         for (code, want) in table {
             assert_eq!(event_name(code), Some(want), "code {code}");
         }
-        assert_eq!(event_name(15), None);
+        assert_eq!(event_name(16), None);
         assert_eq!(event_name(100), None);
         assert_eq!(event_name(u32::MAX), None);
     }
@@ -607,10 +619,10 @@ mod tests {
     #[test]
     fn mask_defaults_all_on_and_filters_at_push() {
         let bus = EventBus::new(8);
-        for code in 0..15 {
+        for code in 0..16 {
             assert!(bus.is_enabled(code), "code {code} on by default");
         }
-        assert!(!bus.is_enabled(15));
+        assert!(!bus.is_enabled(16));
         assert!(!bus.is_enabled(100));
         // Disable file-loaded: pushes are dropped silently (no queue entry,
         // no overflow marker).
@@ -637,7 +649,7 @@ mod tests {
     #[test]
     fn mask_rejects_unknown_codes() {
         let bus = EventBus::new(8);
-        assert_eq!(bus.set_enabled(15, false), Err(MaskError::UnknownEvent));
+        assert_eq!(bus.set_enabled(16, false), Err(MaskError::UnknownEvent));
         assert_eq!(bus.set_enabled(100, true), Err(MaskError::UnknownEvent));
         assert_eq!(bus.set_enabled(u32::MAX, true), Err(MaskError::UnknownEvent));
         assert!(bus.set_enabled(0, false).is_ok());

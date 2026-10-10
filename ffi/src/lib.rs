@@ -31,8 +31,9 @@ use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 
 use engine_core::{
-    EngineError, EngineNode as CoreNode, EventBus, MediaInfo, PlaybackParams, PlaybackState,
-    PlaylistQueue, PropertyFormat, PropertyKind, PropertyRegistry, PropertyValue,
+    EngineError, EngineNode as CoreNode, EventBus, LogLevel, LogRegistry, MediaInfo,
+    PlaybackParams, PlaybackState, PlaylistQueue, PropertyFormat, PropertyKind, PropertyRegistry,
+    PropertyValue,
 };
 
 mod playback;
@@ -120,6 +121,19 @@ pub struct EngineCtx {
     /// `name` pointer in the delivered `HookData` (same lifetime as
     /// `event_message`).
     event_hook_name: Option<CString>,
+    /// Last `LogMessage` triple surfaced through `engine_wait_event`. Backs
+    /// the `prefix` / `level` / `text` pointers in the delivered
+    /// `LogMessageData` (same lifetime as `event_message`).
+    event_log: Option<(CString, CString, CString)>,
+    /// Log-message subscription queue (S12a, mpv `mpv_request_log_messages`
+    /// analog). Default off; level-filtered at push; bounded (1000 entries,
+    /// 10000 at `v` or noisier — the `client.c:1894-1897` precedent).
+    /// Drained into `LOG_MESSAGE` events by [`EngineCtx::pump_logs`]. Like
+    /// `playlist`, touched only on the calling thread — producers
+    /// (`push_log`) and the pump both run there, so no lock is needed and no
+    /// producer ever blocks (the bridge is `try_send`-only by construction:
+    /// a full queue drops + flags overflow).
+    logs: LogRegistry,
     /// Hook registrations (S9, mpv `mpv_hook_add` analog). Touched only on
     /// the calling thread — like `playlist`, never shared with the
     /// decode/render threads. A load blocked in `fire_hooks` parks without
@@ -170,6 +184,8 @@ impl EngineCtx {
             media: None,
             event_message: None,
             event_hook_name: None,
+            event_log: None,
+            logs: LogRegistry::new(1000),
             hooks: Vec::new(),
             hook_seq: 0,
             next_hook_id: 1,
@@ -851,6 +867,23 @@ fn parse_flag(s: &str) -> Option<bool> {
 /// `mpv_get_property_string` contract: the caller frees it with
 /// `engine_free`). Returns null on OOM. Never Rust-allocates across the ABI
 /// (`CString::into_raw` would pair the wrong allocator with `free`).
+/// Redact a path/URL for log text (S12b security rule, applied to the
+/// S12a producers early): plain file paths pass through untouched; anything
+/// with a `scheme://` shape reduces to `scheme://host` — no userinfo, no
+/// path/query/fragment (credentials live in exactly those parts). The port,
+/// when present, survives as part of the host.
+fn redact_url(path: &str) -> String {
+    let Some(sep) = path.find("://") else {
+        return path.to_owned();
+    };
+    let (scheme, rest) = path.split_at(sep);
+    let after = &rest[3..];
+    let host_end = after.find(['/', '?', '#']).unwrap_or(after.len());
+    let authority = &after[..host_end];
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    format!("{scheme}://{host}")
+}
+
 fn malloc_cstring(s: &str) -> *mut c_char {
     let bytes = s.as_bytes();
     // SAFETY: `bytes.len() + 1` bytes are malloc'd and fully initialised
@@ -941,6 +974,11 @@ pub const ENGINE_EVENT_SEEK_START: u32 = 13;
 /// `engine_event_data_t` carries the hook name, continuation id, and the
 /// `engine_hook_add` userdata. Born S7-mask-gated, default ON.
 pub const ENGINE_EVENT_HOOK: u32 = 14;
+/// A subscribed log message (mpv `MPV_EVENT_LOG_MESSAGE`).
+/// `engine_event_data_t` carries prefix, level string, text, and the numeric
+/// level. Only delivered while a subscription is active (default off — see
+/// `engine_request_log_messages`). Born S7-mask-gated, default ON.
+pub const ENGINE_EVENT_LOG_MESSAGE: u32 = 15;
 
 /// Property kind discriminants, exposed to C as `ENGINE_PROPERTY_*` `#define`s.
 /// Match `PropertyKind` discriminant order; used by `engine_observe_property`
@@ -1072,6 +1110,9 @@ pub union EngineEventData {
     /// Hook point name + continuation id + userdata (valid for
     /// `ENGINE_EVENT_HOOK`).
     pub hook: HookData,
+    /// Log prefix + level + text + numeric level (valid for
+    /// `ENGINE_EVENT_LOG_MESSAGE`).
+    pub log_message: LogMessageData,
     /// Observer id, property kind, and new value (valid for
     /// `ENGINE_EVENT_PROPERTY_CHANGED`). Packed in one member because union
     /// fields all share offset 0 and would otherwise overwrite each other.
@@ -1109,6 +1150,29 @@ pub struct HookData {
     /// Echo of the `engine_hook_add` `reply_userdata` (mpv
     /// `mpv_event::reply_userdata` for `MPV_EVENT_HOOK`).
     pub reply_userdata: u64,
+}
+
+/// Payload for `ENGINE_EVENT_LOG_MESSAGE` (S12a addition, additive).
+///
+/// Mirrors mpv's `mpv_event_log_message` (`client.h:1438-1463`): prefix /
+/// level string / text (one line + trailing newline) / numeric level. Union
+/// size stays 64 B; older consumers ignore the new member.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LogMessageData {
+    /// Module prefix identifying the sender (e.g. `"demux"`, `"hook"`).
+    /// Context-owned storage (see `EngineCtx::event_log`): valid until the
+    /// next `engine_wait_event` call; copy before then, never free it. As a
+    /// special case, a log-queue overflow synthesizes prefix `"overflow"`
+    /// (mpv `client.h:1440-1445` parity).
+    pub prefix: *const c_char,
+    /// Log level as string (`"fatal"` … `"trace"`; never `"no"`).
+    /// Same lifetime as `prefix`.
+    pub level: *const c_char,
+    /// One line of text with a trailing newline. Same lifetime as `prefix`.
+    pub text: *const c_char,
+    /// Numeric level (`mpv_log_level` values 10/20/…/70).
+    pub log_level: c_int,
 }
 
 // ── Hooks (libmpv parity S9) ───────────────────────────────────────────────
@@ -1477,12 +1541,103 @@ impl EngineCtx {
             } else {
                 drop(guard);
                 // Timeout: auto-continue. Drop the entry so a racing late
-                // continue reports unknown-id (exactly-once preserved) and
-                // warn so the stall is visible.
+                // continue reports unknown-id (exactly-once preserved), warn
+                // so the stall is visible, and log it for tap subscribers
+                // (S12a producer — same text on both channels).
                 self.pending_hooks.remove(&id);
-                self.event_bus.push(engine_core::EngineEvent::Warning(format!(
+                let stall = format!(
                     "hook '{hook_name}' id {id} timed out after 5 s — auto-continued"
-                    )));
+                );
+                self.push_log("hook", LogLevel::Warn, &stall);
+                self.event_bus
+                    .push(engine_core::EngineEvent::Warning(stall));
+            }
+        }
+    }
+
+    /// Ingest one internal log message (S12a producer choke point).
+    ///
+    /// Shape guarantee (mpv `client.h:1456-1460` parity): single line +
+    /// exactly one trailing newline — interior newlines fold to spaces,
+    /// missing/excess trailing newlines normalize to exactly one, interior
+    /// NULs (which would truncate the C string) fold to `?`. Filtered at push
+    /// when disabled or below the subscribed level ([`LogRegistry::log`]);
+    /// never blocks.
+    fn push_log(&mut self, prefix: &str, level: LogLevel, text: &str) {
+        let mut line = text
+            .trim_end_matches('\n')
+            .replace('\n', " ")
+            .replace('\0', "?");
+        line.push('\n');
+        self.logs.log(prefix, level, &line);
+    }
+
+    /// Drain the log queue into `LOG_MESSAGE` events (S12a pump).
+    ///
+    /// Called at the top of `engine_wait_event` (and the S10
+    /// `wait_async_requests` pump): every queued message becomes one
+    /// `LogMessage` event in order, and a pending overflow becomes one
+    /// synthesized `prefix = "overflow"` message (mpv `client.h:1440-1445`
+    /// parity — informative text, suggested level `warn`). The overflow
+    /// marker accounts the *log* queue only: it is never also reported as
+    /// `QUEUE_OVERFLOW` (that event accounts the *event* queue). Delivery
+    /// itself goes through the bus, so the S7 mask applies (a masked-off
+    /// `LOG_MESSAGE` drops the pumped events silently, like every other
+    /// event).
+    fn pump_logs(&mut self) {
+        let drained = self.logs.drain();
+        for msg in drained.messages {
+            self.event_bus
+                .push(engine_core::EngineEvent::LogMessage(msg));
+        }
+        if drained.overflowed {
+            self.event_bus.push(engine_core::EngineEvent::LogMessage(
+                engine_core::LogMessage::new(
+                    "overflow",
+                    LogLevel::Warn,
+                    "log message buffer overflowed, messages were dropped\n",
+                ),
+            ));
+        }
+    }
+
+    /// Subscribe/unsubscribe the log tap (body of
+    /// `engine_request_log_messages`; never re-enters the extern surface).
+    ///
+    /// * `"no"` disables and clears queue + overflow flag.
+    /// * A *different* level clears and re-subscribes with the level's bound
+    ///   (1000 entries, 10000 at `v` or noisier — `client.c:1894-1897`).
+    /// * Re-requesting the *current* level keeps the queue (no-op).
+    /// Returns 0, or `-100` for an unknown level string (mpv
+    /// `MPV_ERROR_INVALID_PARAMETER`; notably `"terminal-default"` — the
+    /// option layer it depends on does not exist here).
+    fn request_logs(&mut self, level: &str) -> c_int {
+        let Some(parsed) = LogLevel::from_str(level) else {
+            let e = EngineError::Other(anyhow::anyhow!("unknown log level '{level}'"));
+            self.set_error(&e);
+            return e.c_code();
+        };
+        if parsed == LogLevel::None {
+            self.logs.disable();
+            return 0;
+        }
+        let want_cap = if parsed.numeric() >= LogLevel::Verbose.numeric() {
+            10_000
+        } else {
+            1_000
+        };
+        if !self.logs.is_enabled() || self.logs.min_level() != parsed {
+            // Level change clears the queue anyway — a fresh registry with
+            // the level's bound is equivalent and keeps the bound honest.
+            self.logs = LogRegistry::new(want_cap);
+        }
+        match self.logs.request(level) {
+            Ok(()) => 0,
+            Err(_) => {
+                // Unreachable (validated above) — never panic on an FFI path.
+                let e = EngineError::Other(anyhow::anyhow!("unknown log level '{level}'"));
+                self.set_error(&e);
+                e.c_code()
             }
         }
     }
@@ -1518,6 +1673,11 @@ impl EngineCtx {
             match open_video_decoder(path, Arc::clone(&interrupt)) {
             Ok(x) => x,
             Err(e) => {
+                // S12a producer: load failures are log-visible (the tap only
+                // adds visibility — `last_error` + the return code are
+                // unchanged). Paths redact to scheme+host when they are URLs
+                // (S12b rule: never log userinfo/query credentials).
+                self.push_log("demux", LogLevel::Error, &format!("open failed: {}", redact_url(path)));
                 self.set_error(&e);
                 return e.c_code();
             }
@@ -2625,6 +2785,10 @@ pub unsafe extern "C" fn engine_wait_event(
         ctx.set_error(&e);
         return e.c_code();
     };
+    // S12a: drain the log tap first so subscribed messages surface on this
+    // call, ahead of whatever the bus wait returns (queued bus events still
+    // win per-event — pumped messages append behind them).
+    ctx.pump_logs();
     let timeout = std::time::Duration::from_secs_f64(timeout_seconds.max(0.0));
     match ctx.event_bus.wait(timeout) {
         None => 0, // timeout
@@ -2740,6 +2904,27 @@ pub unsafe extern "C" fn engine_wait_event(
                 engine_core::EngineEvent::SeekStart => {
                     out.event_type = ENGINE_EVENT_SEEK_START;
                     out.data = EngineEventData { none: 0 };
+                }
+                engine_core::EngineEvent::LogMessage(msg) => {
+                    out.event_type = ENGINE_EVENT_LOG_MESSAGE;
+                    // Back all three pointers with context-owned storage (mpv
+                    // `mpv_event::data` lifetime); NUL-lossy, never an error.
+                    let prefix =
+                        CString::new(msg.prefix.as_str()).unwrap_or_default();
+                    let level =
+                        CString::new(msg.level_str()).unwrap_or_default();
+                    let text = CString::new(msg.text.as_str()).unwrap_or_default();
+                    let (p_ptr, l_ptr, t_ptr) =
+                        (prefix.as_ptr(), level.as_ptr(), text.as_ptr());
+                    ctx.event_log = Some((prefix, level, text));
+                    out.data = EngineEventData {
+                        log_message: LogMessageData {
+                            prefix: p_ptr,
+                            level: l_ptr,
+                            text: t_ptr,
+                            log_level: c_int::from(msg.level_numeric()),
+                        },
+                    };
                 }
                 engine_core::EngineEvent::Hook { name, id, userdata } => {
                     out.event_type = ENGINE_EVENT_HOOK;
@@ -2874,6 +3059,8 @@ pub extern "C" fn engine_event_name(event_type: u32) -> *const c_char {
     static SEEKSTART: Lazy<CString> =
         Lazy::new(|| CString::new("seek-start").unwrap());
     static HOOK: Lazy<CString> = Lazy::new(|| CString::new("hook").unwrap());
+    static LOGMSG: Lazy<CString> =
+        Lazy::new(|| CString::new("log-message").unwrap());
     let s = match event_type {
         ENGINE_EVENT_NONE => &*NONE,
         ENGINE_EVENT_END_OF_FILE => &*EOF,
@@ -2890,6 +3077,7 @@ pub extern "C" fn engine_event_name(event_type: u32) -> *const c_char {
         ENGINE_EVENT_AUDIO_RECONFIG => &*ARECONFIG,
         ENGINE_EVENT_SEEK_START => &*SEEKSTART,
         ENGINE_EVENT_HOOK => &*HOOK,
+        ENGINE_EVENT_LOG_MESSAGE => &*LOGMSG,
         _ => return std::ptr::null(),
     };
     s.as_ptr()
@@ -3409,6 +3597,9 @@ fn property_kind_from_code(code: i32) -> Option<PropertyKind> {
 /// * `HOOK`: `"name"` (string hook point), `"hook-id"` (int64 continuation
 ///   id), `"reply-userdata"` (int64 echo). `"id"` stays the event code (14);
 ///   NULL `name` (synthetic events) reads as `""`.
+/// * `LOG_MESSAGE`: `"prefix"` / `"level"` / `"text"` (strings) plus
+///   `"log-level"` (int64 numeric). NULL pointers (synthetic events) read as
+///   `""` / 0 — lossy, never an error.
 /// * `END_OF_FILE` / `SHUTDOWN` / `QUEUE_OVERFLOW` / `NONE` / `START_FILE` /
 ///   `PLAYBACK_RESTART` / `AUDIO_RECONFIG` / `SEEK_START`: bare (no payload
 ///   — mpv likewise puts no `data` behind these).
@@ -3535,6 +3726,27 @@ fn c_event_to_node(ev: &EngineEvent) -> Result<CoreNode, c_int> {
             ("event".to_owned(), CoreNode::String("seek-start".to_owned())),
             ("id".to_owned(), CoreNode::Int64(13)),
         ])),
+        ENGINE_EVENT_LOG_MESSAGE => {
+            let m = unsafe { ev.data.log_message };
+            let cstr = |p: *const c_char| {
+                if p.is_null() {
+                    String::new()
+                } else {
+                    unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+                }
+            };
+            Ok(CoreNode::map([
+                (
+                    "event".to_owned(),
+                    CoreNode::String("log-message".to_owned()),
+                ),
+                ("id".to_owned(), CoreNode::Int64(15)),
+                ("prefix".to_owned(), CoreNode::String(cstr(m.prefix))),
+                ("level".to_owned(), CoreNode::String(cstr(m.level))),
+                ("text".to_owned(), CoreNode::String(cstr(m.text))),
+                ("log-level".to_owned(), CoreNode::Int64(i64::from(m.log_level))),
+            ]))
+        }
         ENGINE_EVENT_HOOK => {
             let h = unsafe { ev.data.hook };
             let name = if h.name.is_null() {
@@ -3567,8 +3779,8 @@ fn c_event_to_node(ev: &EngineEvent) -> Result<CoreNode, c_int> {
 /// `engine_free_node_contents`. `src` is not modified (mpv's "not const due
 /// to prejudice" is not repeated — ours is `*const`). Must handle all 15
 /// current events (VM-doable test matrix: one NODE per event variant, plus
-/// the S6 `file_loaded`/`message`, S8 `video_reconfig`, and S9 `hook` members
-/// for lossless payloads).
+/// the S6 `file_loaded`/`message`, S8 `video_reconfig`, S9 `hook`, and S12a
+/// `log_message` members for lossless payloads).
 ///
 /// Returns 0 on success, or a negative error code: `-100` on null `dst`/`src`
 /// or OOM, `-6` on unknown `event_type` / unknown `property_kind`. On error
@@ -3920,6 +4132,94 @@ pub unsafe extern "C" fn engine_hook_continue(ctx: *mut EngineCtx, id: u64) -> c
         return -100;
     };
     ctx.hook_continue(id)
+}
+
+// ── Log subscription (libmpv parity S12a) ──────────────────────────────────
+// `engine_request_log_messages` + the `LOG_MESSAGE` event.
+//
+// mpv precedent (`../mpv`, verified 2026-10-10): wire strings `no fatal
+// error warn info v debug trace` (default `no` = off, `client.h:1680-1683`),
+// unknown ⇒ INVALID_PARAMETER (`client.c:1871-1889`); backing tables
+// `mp_log_levels` / `mp_mpv_log_levels` (`msg.c:1198-1221`); `status`/`stats`
+// map to numeric 0, never emitted; buffer 1000 entries, 10000 at `V` or
+// noisier (`client.c:1894-1897`); delivery through the bounded per-client
+// queue with the `choked` overflow protocol; overflow re-tags the prefix as
+// `"overflow"` (`client.h:1442-1445`); payload = single line + trailing
+// newline, `prefix`/`level`/`text` + numeric level (`:1447-1456`,
+// `client.c:1911-1934`).
+//
+// Gate (`04-decisions.md` 2026-10-10, log): same wire strings minus
+// `terminal-default` (no terminal/options layer — requesting it ⇒
+// invalid-parameter); `tracing` mapping documented on the extern; default
+// `no` (today's `WARNING`/`ERROR` + `last_error` coverage unchanged —
+// enabling the tap never re-routes internal logging); 1000/10000 bound;
+// overflow through the existing bus flag + single `QUEUE_OVERFLOW`-style
+// marker is NOT reused — instead the log queue's own marker synthesizes one
+// `prefix = "overflow"` message (core handoff rule: never double-report via
+// the generic event); filter at push; payload owned under the `engine_free`
+// contract; `try_send`-only bridge (no producer blocks); URLs redact to
+// scheme+host.
+
+/// Enable or disable receiving log messages (mpv `mpv_request_log_messages`,
+/// `client.h:1687` analog).
+///
+/// `min_level` is one of `"no" fatal error warn info v debug trace`
+/// (case-sensitive, like mpv). `"no"` (the default) disables and clears the
+/// queue + overflow flag; a *different* level clears and re-subscribes with
+/// that level's bound (1000 entries, 10000 at `"v"` or noisier);
+/// re-requesting the current level keeps the queue. Subscribed messages
+/// surface as `ENGINE_EVENT_LOG_MESSAGE` on the next `engine_wait_event`
+/// (level-filtered at push — verbose messages arriving while unsubscribed or
+/// below the level leave no trace, not even an overflow flag).
+///
+/// `tracing` mapping (documented, mpv `msg.c` parity): `fatal`/`error` map
+/// from `ERROR`-and-above internals, `warn` from warnings, `info` from
+/// informational records, `v`/`debug` from debug records, `trace` from trace
+/// records. Enabling the tap never re-routes internal logging — today the
+/// producers are the demux-open failure (`"demux"`, error) and the hook
+/// auto-continue (`"hook"`, warn); a global `tracing` subscriber is
+/// deliberately NOT installed (core handoff: no global state, session-layer
+/// work if ever needed).
+///
+/// Performance note (binding): the bridge never blocks a producer — a full
+/// queue drops + flags overflow (surfaced once as `prefix = "overflow"` after
+/// the drain). Verbose levels can choke the queue; enable `debug`/`trace`
+/// only while draining (`client.h:287-294`, `:1697` caveat).
+///
+/// Security note (binding): log text never carries full URLs — producers
+/// redact to scheme+host (see [`redact_url`]); custom schemes receive no
+/// sandboxing (a malicious provider runs with host privileges — the embedder
+/// vets providers).
+///
+/// Returns 0 on success, or a negative error code: `-100` on null ctx / null
+/// level / non-UTF-8 level / unknown level string (mpv
+/// `MPV_ERROR_INVALID_PARAMETER` — including `"terminal-default"`,
+/// `"status"`, `"stats"`, and `""`).
+///
+/// mpv reference: `mpv_request_log_messages`, `client.h:1674-1692` (+ impl
+/// `player/client.c:1871-1936`, levels `common/msg.c:1198-1221`).
+#[no_mangle]
+pub unsafe extern "C" fn engine_request_log_messages(
+    ctx: *mut EngineCtx,
+    min_level: *const c_char,
+) -> c_int {
+    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+        return -100;
+    };
+    if min_level.is_null() {
+        let e = EngineError::Other(anyhow::anyhow!("request_log_messages: null level"));
+        ctx.set_error(&e);
+        return e.c_code();
+    }
+    let level = match unsafe { CStr::from_ptr(min_level) }.to_str() {
+        Ok(l) => l,
+        Err(_) => {
+            let e = EngineError::InvalidState("log level is not valid UTF-8".into());
+            ctx.set_error(&e);
+            return e.c_code();
+        }
+    };
+    ctx.request_logs(level)
 }
 
 // ── Wakeup + event mask (libmpv parity S7) ─────────────────────────────────
@@ -4532,6 +4832,7 @@ mod tests {
             ENGINE_EVENT_AUDIO_RECONFIG,
             ENGINE_EVENT_SEEK_START,
             ENGINE_EVENT_HOOK,
+            ENGINE_EVENT_LOG_MESSAGE,
         ];
         for code in codes {
             let ptr = engine_event_name(code);
@@ -4545,7 +4846,7 @@ mod tests {
             // Pointers are static: repeated calls return the same address.
             assert_eq!(engine_event_name(code), ptr);
         }
-        assert!(engine_event_name(15).is_null());
+        assert!(engine_event_name(16).is_null());
         assert!(engine_event_name(999).is_null());
         assert!(engine_event_name(u32::MAX).is_null());
     }
@@ -4769,6 +5070,184 @@ mod tests {
         unsafe {
             assert_eq!(engine_hook_continue(ptr, id), -6);
         }
+    }
+
+    // ── libmpv parity S12a: log subscription ─────────────────────────────
+
+    fn request_level(ctx_ptr: *mut EngineCtx, level: &str) -> c_int {
+        let c = CString::new(level).unwrap();
+        unsafe { engine_request_log_messages(ctx_ptr, c.as_ptr()) }
+    }
+
+    #[test]
+    fn log_request_validates_and_sizes() {
+        let level = CString::new("warn").unwrap();
+        unsafe {
+            assert_eq!(
+                engine_request_log_messages(std::ptr::null_mut(), level.as_ptr()),
+                -100
+            );
+        }
+        let mut ctx = bare_ctx();
+        let ptr: *mut EngineCtx = &mut ctx;
+        unsafe {
+            assert_eq!(engine_request_log_messages(ptr, std::ptr::null()), -100);
+            // Unknown strings leave the registry untouched (still disabled).
+            for bad in ["bogus", "terminal-default", "status", "stats", "", "WARN", "warning"] {
+                let c = CString::new(bad).unwrap();
+                assert_eq!(engine_request_log_messages(ptr, c.as_ptr()), -100, "{bad}");
+            }
+            assert!(!ctx.logs.is_enabled());
+            // Non-UTF-8 ⇒ -5 (invalid-state code, like other string params).
+            assert_eq!(
+                engine_request_log_messages(ptr, [0xFFu8, 0].as_ptr() as *const _),
+                -5
+            );
+        }
+        // "warn" enables with the 1000-entry bound …
+        assert_eq!(request_level(ptr, "warn"), 0);
+        assert!(ctx.logs.is_enabled());
+        assert_eq!(ctx.logs.min_level(), LogLevel::Warn);
+        assert_eq!(ctx.logs.capacity(), 1000);
+        // … "trace" re-subscribes with the 10000-entry bound (clears queue) …
+        ctx.push_log("m", LogLevel::Warn, "queued\n");
+        assert_eq!(ctx.logs.len(), 1);
+        assert_eq!(request_level(ptr, "trace"), 0);
+        assert_eq!(ctx.logs.capacity(), 10_000);
+        assert_eq!(ctx.logs.len(), 0);
+        // … and the same level re-requested keeps the queue (no-op).
+        ctx.push_log("m", LogLevel::Info, "kept\n");
+        assert_eq!(request_level(ptr, "trace"), 0);
+        assert_eq!(ctx.logs.len(), 1);
+        // "v" (numeric 50) is the 10000-bound threshold; "info" is 1000.
+        assert_eq!(request_level(ptr, "v"), 0);
+        assert_eq!(ctx.logs.capacity(), 10_000);
+        assert_eq!(request_level(ptr, "info"), 0);
+        assert_eq!(ctx.logs.capacity(), 1000);
+        // "no" disables and clears.
+        ctx.push_log("m", LogLevel::Warn, "doomed\n");
+        assert_eq!(request_level(ptr, "no"), 0);
+        assert!(!ctx.logs.is_enabled());
+        assert!(ctx.logs.is_empty());
+    }
+
+    #[test]
+    fn log_pump_delivers_messages_in_order() {
+        let mut ctx = bare_ctx();
+        let ptr: *mut EngineCtx = &mut ctx;
+        assert_eq!(request_level(ptr, "trace"), 0);
+        ctx.push_log("demux", LogLevel::Warn, "first");
+        ctx.push_log("hook", LogLevel::Error, "second\nwith newline");
+        ctx.pump_logs();
+        // Pumped messages arrive as LOG_MESSAGE with owned payloads.
+        let mut got = Vec::new();
+        while let Some(ev) = ctx.event_bus.try_recv() {
+            match ev {
+                engine_core::EngineEvent::LogMessage(m) => {
+                    got.push((m.prefix, m.level, m.text));
+                }
+                other => panic!("expected LogMessage, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            got,
+            vec![
+                ("demux".to_owned(), LogLevel::Warn, "first\n".to_owned()),
+                (
+                    "hook".to_owned(),
+                    LogLevel::Error,
+                    "second with newline\n".to_owned()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn log_overflow_synthesizes_overflow_prefix() {
+        let mut ctx = bare_ctx();
+        let ptr: *mut EngineCtx = &mut ctx;
+        // Shrink the queue so one drop is deterministic (same-module access;
+        // shrink AFTER subscribing — `request_logs` owns the bound otherwise).
+        assert_eq!(request_level(ptr, "trace"), 0);
+        ctx.logs = LogRegistry::new(1);
+        ctx.logs.request("trace").expect("re-enable the shrunken registry");
+        ctx.push_log("m", LogLevel::Info, "kept\n");
+        ctx.push_log("m", LogLevel::Info, "dropped\n");
+        ctx.pump_logs();
+        match ctx.event_bus.try_recv() {
+            Some(engine_core::EngineEvent::LogMessage(m)) => {
+                assert_eq!(m.prefix, "m");
+                assert_eq!(m.text, "kept\n");
+            }
+            other => panic!("expected the kept message, got {other:?}"),
+        }
+        // The marker accounts the log queue only: prefix "overflow", level
+        // warn, informative text — never a second QUEUE_OVERFLOW.
+        match ctx.event_bus.try_recv() {
+            Some(engine_core::EngineEvent::LogMessage(m)) => {
+                assert_eq!(m.prefix, "overflow");
+                assert_eq!(m.level, LogLevel::Warn);
+                assert!(m.text.contains("overflow"), "informative text: {}", m.text);
+            }
+            other => panic!("expected the overflow marker, got {other:?}"),
+        }
+        assert!(ctx.event_bus.try_recv().is_none());
+    }
+
+    #[test]
+    fn log_wait_event_mapping_and_mask() {
+        let mut ctx = bare_ctx();
+        let ptr: *mut EngineCtx = &mut ctx;
+        assert_eq!(request_level(ptr, "info"), 0);
+        ctx.push_log("demux", LogLevel::Error, "boom");
+        let mut out = EngineEvent {
+            event_type: 999,
+            _pad: 0,
+            data: EngineEventData { none: 0 },
+        };
+        let rc = unsafe { engine_wait_event(ptr, &mut out, 1.0) };
+        assert_eq!(rc, 1);
+        assert_eq!(out.event_type, ENGINE_EVENT_LOG_MESSAGE);
+        // SAFETY: pointers are ctx-owned until the next wait_event.
+        let logged = unsafe {
+            let m = out.data.log_message;
+            assert!(!m.prefix.is_null() && !m.level.is_null() && !m.text.is_null());
+            (
+                CStr::from_ptr(m.prefix).to_string_lossy().into_owned(),
+                CStr::from_ptr(m.level).to_string_lossy().into_owned(),
+                CStr::from_ptr(m.text).to_string_lossy().into_owned(),
+                m.log_level,
+            )
+        };
+        assert_eq!(logged, ("demux".to_owned(), "error".to_owned(), "boom\n".to_owned(), 20));
+        // Masked-off LOG_MESSAGE drops pumped events silently.
+        unsafe {
+            assert_eq!(engine_request_event(ptr, ENGINE_EVENT_LOG_MESSAGE, 0), 0);
+        }
+        ctx.push_log("demux", LogLevel::Error, "dropped by mask\n");
+        ctx.pump_logs();
+        assert!(ctx.event_bus.try_recv().is_none());
+        unsafe {
+            assert_eq!(engine_request_event(ptr, ENGINE_EVENT_LOG_MESSAGE, 1), 0);
+        }
+        // Disabling the tap clears queued-but-unpumped messages.
+        ctx.push_log("demux", LogLevel::Error, "doomed\n");
+        assert_eq!(request_level(ptr, "no"), 0);
+        let rc = unsafe { engine_wait_event(ptr, &mut out, 0.05) };
+        assert_eq!(rc, 0, "no LOG_MESSAGE after disable");
+    }
+
+    #[test]
+    fn redact_url_keeps_scheme_host_only() {
+        assert_eq!(redact_url("/tmp/smoke.mp4"), "/tmp/smoke.mp4");
+        assert_eq!(redact_url("relative/path.webm"), "relative/path.webm");
+        assert_eq!(
+            redact_url("https://user:pass@example.com:8443/p?q=1#f"),
+            "https://example.com:8443"
+        );
+        assert_eq!(redact_url("demo://host/path"), "demo://host");
+        assert_eq!(redact_url("foo://"), "foo://");
+        assert_eq!(redact_url("bogus-no-separator"), "bogus-no-separator");
     }
 
     // ── ABI 0.6 tests ────────────────────────────────────────────────────

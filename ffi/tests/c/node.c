@@ -292,6 +292,104 @@ int main(int argc, char **argv)
         engine_free_node_contents(&node);
     }
 
+    /* ── S12a log subscription: validation edges (no fixture) ── */
+    {
+        CHECK(engine_request_log_messages(NULL, "warn") == -100,
+              "request_log_messages null ctx -> -100");
+        CHECK(engine_request_log_messages(ctx, NULL) == -100,
+              "request_log_messages null level -> -100");
+        CHECK(engine_request_log_messages(ctx, "bogus") == -100,
+              "request_log_messages unknown level -> -100");
+        CHECK(engine_request_log_messages(ctx, "terminal-default") == -100,
+              "request_log_messages terminal-default -> -100 (no options layer)");
+        CHECK(engine_request_log_messages(ctx, "") == -100,
+              "request_log_messages empty level -> -100");
+        CHECK(engine_event_name(ENGINE_EVENT_LOG_MESSAGE) != NULL &&
+              strcmp(engine_event_name(ENGINE_EVENT_LOG_MESSAGE), "log-message") == 0,
+              "event_name(LOG_MESSAGE) is \"log-message\"");
+    }
+
+    /* ── S12a: synthetic LOG_MESSAGE event_to_node ── */
+    {
+        engine_node_t node = { .format = 999, ._pad = 0, .data = { .int64 = 0 } };
+        struct engine_event_t ev;
+        ev.event_type = ENGINE_EVENT_LOG_MESSAGE;
+        ev._pad = 0;
+        ev.data.log_message.prefix = "demux";
+        ev.data.log_message.level = "error";
+        ev.data.log_message.text = "boom\n";
+        ev.data.log_message.log_level = 20;
+        CHECK(engine_event_to_node(&node, &ev) == 0, "event_to_node(LOG_MESSAGE) rc=0");
+        CHECK(check_str_node(map_find(&node, "event"), "log-message"),
+              "LOG_MESSAGE node event=\"log-message\"");
+        CHECK(check_i64_node(map_find(&node, "id"), 15), "LOG_MESSAGE node id=15");
+        CHECK(check_str_node(map_find(&node, "prefix"), "demux"),
+              "LOG_MESSAGE node prefix=\"demux\"");
+        CHECK(check_str_node(map_find(&node, "level"), "error"),
+              "LOG_MESSAGE node level=\"error\"");
+        CHECK(check_str_node(map_find(&node, "text"), "boom\n"),
+              "LOG_MESSAGE node text carries the newline");
+        CHECK(check_i64_node(map_find(&node, "log-level"), 20),
+              "LOG_MESSAGE node log-level=20");
+        engine_free_node_contents(&node);
+    }
+
+    /* ── S12a: failed load surfaces a LOG_MESSAGE; disable clears ── */
+    {
+        CHECK(engine_request_log_messages(ctx, "warn") == 0,
+              "request_log_messages(warn) rc=0");
+        CHECK(engine_load_file(ctx, "/nonexistent-avio-fixture.mp4") != 0,
+              "load of a missing file fails");
+        int saw_log = 0, saw_loaded = 0;
+        const char *got_prefix = NULL, *got_level = NULL;
+        int got_numeric = 0;
+        double deadline = mono_now() + 5.0;
+        while (mono_now() < deadline && !saw_log) {
+            struct engine_event_t ev;
+            int r = engine_wait_event(ctx, &ev, 0.25);
+            if (r < 0)
+                break;
+            if (r == 0)
+                continue;
+            if (ev.event_type == ENGINE_EVENT_LOG_MESSAGE) {
+                saw_log = ev.data.log_message.prefix != NULL &&
+                    strcmp(ev.data.log_message.prefix, "demux") == 0 &&
+                    ev.data.log_message.level != NULL &&
+                    strcmp(ev.data.log_message.level, "error") == 0 &&
+                    ev.data.log_message.text != NULL &&
+                    strstr(ev.data.log_message.text, "open failed") != NULL;
+                got_prefix = ev.data.log_message.prefix;
+                got_level = ev.data.log_message.level;
+                got_numeric = ev.data.log_message.log_level;
+            }
+            if (ev.event_type == ENGINE_EVENT_FILE_LOADED)
+                saw_loaded = 1;
+        }
+        CHECK(saw_log, "failed load emits LOG_MESSAGE (demux/error/open failed)");
+        CHECK(got_numeric == 20, "LOG_MESSAGE numeric level is 20 (error)");
+        (void)got_prefix;
+        (void)got_level;
+        CHECK(!saw_loaded, "no FILE_LOADED for a failed load");
+        /* Disable clears: another failure must surface no LOG_MESSAGE. */
+        CHECK(engine_request_log_messages(ctx, "no") == 0,
+              "request_log_messages(no) rc=0");
+        CHECK(engine_load_file(ctx, "/nonexistent-avio-fixture.mp4") != 0,
+              "second missing-file load fails");
+        int saw_log_after_disable = 0;
+        deadline = mono_now() + 1.0;
+        while (mono_now() < deadline) {
+            struct engine_event_t ev;
+            int r = engine_wait_event(ctx, &ev, 0.25);
+            if (r < 0)
+                break;
+            if (r == 0)
+                continue;
+            if (ev.event_type == ENGINE_EVENT_LOG_MESSAGE)
+                saw_log_after_disable = 1;
+        }
+        CHECK(!saw_log_after_disable, "disable clears: no LOG_MESSAGE after off");
+    }
+
     if (fixture == NULL) {
         printf("node: no fixture arg — skipping S9 live-hook sections\n");
     } else {
@@ -395,6 +493,38 @@ int main(int argc, char **argv)
             CHECK(saw_warn, "timeout WARNING names the auto-continue");
             CHECK(saw_loaded, "FILE_LOADED follows the auto-continue");
             engine_destroy(t);
+        }
+
+        /* ── S12a: hook-timeout also logs for tap subscribers ── */
+        struct engine_ctx *g = engine_create(ENGINE_BACKEND_VULKAN, NULL);
+        CHECK(g != NULL, "engine_create for log-soak ctx");
+        if (g != NULL) {
+            CHECK(engine_request_log_messages(g, "trace") == 0,
+                  "log-soak subscribes at trace");
+            CHECK(engine_hook_add(g, 7, "on_preloaded", 0) == 0,
+                  "log-soak hook_add(on_preloaded) rc=0");
+            /* Main-thread load stalls 5 s at the un-continued hook. */
+            CHECK(engine_load_file(g, fixture) == 0, "log-soak load rc=0");
+            int saw_hook_log = 0;
+            double deadline = mono_now() + 10.0;
+            while (mono_now() < deadline && !saw_hook_log) {
+                struct engine_event_t ev;
+                int r = engine_wait_event(g, &ev, 0.25);
+                if (r < 0)
+                    break;
+                if (r == 0)
+                    continue;
+                if (ev.event_type == ENGINE_EVENT_LOG_MESSAGE &&
+                    ev.data.log_message.prefix != NULL &&
+                    strcmp(ev.data.log_message.prefix, "hook") == 0 &&
+                    ev.data.log_message.level != NULL &&
+                    strcmp(ev.data.log_message.level, "warn") == 0 &&
+                    ev.data.log_message.text != NULL &&
+                    strstr(ev.data.log_message.text, "auto-continued") != NULL)
+                    saw_hook_log = 1;
+            }
+            CHECK(saw_hook_log, "hook timeout surfaces LOG_MESSAGE (hook/warn)");
+            engine_destroy(g);
         }
     }
 

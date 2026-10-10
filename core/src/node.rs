@@ -543,7 +543,7 @@ pub fn property_node_name(kind: PropertyKind) -> &'static str {
 /// `file-loaded = 3`, `seek-done = 4`, `warning = 5`, `error = 6`,
 /// `queue-overflow = 7`, `property-changed = 8`, `start-file = 9`,
 /// `playback-restart = 10`, `video-reconfig = 11`, `audio-reconfig = 12`,
-/// `seek-start = 13`, `hook = 14`. (`ENGINE_EVENT_NONE = 0` has
+/// `seek-start = 13`, `hook = 14`, `log-message = 15`. (`ENGINE_EVENT_NONE = 0` has
 /// no core variant — there is no event to serialise.)
 pub fn event_node_id(event: &EngineEvent) -> i64 {
     match event {
@@ -561,6 +561,7 @@ pub fn event_node_id(event: &EngineEvent) -> i64 {
         EngineEvent::AudioReconfig => 12,
         EngineEvent::SeekStart => 13,
         EngineEvent::Hook { .. } => 14,
+        EngineEvent::LogMessage(_) => 15,
     }
     // NOTE: intentionally exhaustive with no wildcard. `EngineEvent` is
     // `#[non_exhaustive]` for downstream crates, but this same-crate match
@@ -574,7 +575,7 @@ pub fn event_node_id(event: &EngineEvent) -> i64 {
 /// `"end-of-file"`, `"shutdown"`, `"file-loaded"`, `"seek-done"`,
 /// `"warning"`, `"error"`, `"queue-overflow"`, `"property-changed"`,
 /// `"start-file"`, `"playback-restart"`, `"video-reconfig"`,
-/// `"audio-reconfig"`, `"seek-start"`, `"hook"`.
+/// `"audio-reconfig"`, `"seek-start"`, `"hook"`, `"log-message"`.
 /// (mpv spells its siblings `END_FILE`/`FILE_LOADED`/`PROPERTY_CHANGE`; ours
 /// follow the `ENGINE_EVENT_*` names, lowercased with underscores as dashes.)
 pub fn event_node_name(event: &EngineEvent) -> &'static str {
@@ -593,6 +594,7 @@ pub fn event_node_name(event: &EngineEvent) -> &'static str {
         EngineEvent::AudioReconfig => "audio-reconfig",
         EngineEvent::SeekStart => "seek-start",
         EngineEvent::Hook { .. } => "hook",
+        EngineEvent::LogMessage(_) => "log-message",
     }
     // NOTE: intentionally exhaustive — see `event_node_id`.
 }
@@ -616,6 +618,9 @@ pub fn event_node_name(event: &EngineEvent) -> &'static str {
 ///   id for `engine_hook_continue`), `"reply-userdata"` (int64 echo of the
 ///   `engine_hook_add` value). `"id"` stays the event code (14) — the
 ///   continuation id needs its own key.
+/// * `log-message`: `"prefix"` (string module), `"level"` (string level),
+///   `"text"` (string, one line + trailing newline), `"log-level"` (int64
+///   numeric level, mpv `mpv_log_level` values).
 /// * `end-of-file` / `shutdown` / `queue-overflow` / `start-file` /
 ///   `playback-restart` / `audio-reconfig` / `seek-start`: bare (no payload —
 ///   mpv likewise puts no `data` behind these).
@@ -676,6 +681,18 @@ pub fn event_to_node(event: &EngineEvent) -> EngineNode {
             pairs.push((
                 "height".to_owned(),
                 EngineNode::Int64(i64::from(*height)),
+            ));
+        }
+        EngineEvent::LogMessage(msg) => {
+            pairs.push(("prefix".to_owned(), EngineNode::String(msg.prefix.clone())));
+            pairs.push((
+                "level".to_owned(),
+                EngineNode::String(msg.level_str().to_owned()),
+            ));
+            pairs.push(("text".to_owned(), EngineNode::String(msg.text.clone())));
+            pairs.push((
+                "log-level".to_owned(),
+                EngineNode::Int64(i64::from(msg.level_numeric())),
             ));
         }
         EngineEvent::Hook { name, id, userdata } => {
@@ -913,6 +930,11 @@ mod tests {
                 id: 41,
                 userdata: 7,
             },
+            EngineEvent::LogMessage(crate::log::LogMessage::new(
+                "demux",
+                crate::log::LogLevel::Warn,
+                "fell back to swdec\n",
+            )),
         ];
         let names = [
             "end-of-file",
@@ -930,8 +952,9 @@ mod tests {
             "audio-reconfig",
             "seek-start",
             "hook",
+            "log-message",
         ];
-        let ids = [1i64, 2, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+        let ids = [1i64, 2, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
         for (event, (want_name, want_id)) in events.iter().zip(names.iter().zip(ids.iter())) {
             let node = event_to_node(event);
             assert!(
@@ -1023,6 +1046,29 @@ mod tests {
         );
         assert_eq!(hook.find("hook-id"), Some(&EngineNode::Int64(41)));
         assert_eq!(hook.find("reply-userdata"), Some(&EngineNode::Int64(7)));
+
+        // Log-message carries its mpv_event_log_message shape.
+        let log = event_to_node(&EngineEvent::LogMessage(
+            crate::log::LogMessage::new(
+                "demux",
+                crate::log::LogLevel::Error,
+                "boom\n",
+            ),
+        ));
+        assert_eq!(log.find("id"), Some(&EngineNode::Int64(15)));
+        assert_eq!(
+            log.find("prefix"),
+            Some(&EngineNode::String("demux".to_owned()))
+        );
+        assert_eq!(
+            log.find("level"),
+            Some(&EngineNode::String("error".to_owned()))
+        );
+        assert_eq!(
+            log.find("text"),
+            Some(&EngineNode::String("boom\n".to_owned()))
+        );
+        assert_eq!(log.find("log-level"), Some(&EngineNode::Int64(20)));
     }
 
     #[test]

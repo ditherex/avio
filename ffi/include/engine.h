@@ -113,6 +113,14 @@
 #define ENGINE_EVENT_HOOK 14
 
 /**
+ * A subscribed log message (mpv `MPV_EVENT_LOG_MESSAGE`).
+ * `engine_event_data_t` carries prefix, level string, text, and the numeric
+ * level. Only delivered while a subscription is active (default off — see
+ * `engine_request_log_messages`). Born S7-mask-gated, default ON.
+ */
+#define ENGINE_EVENT_LOG_MESSAGE 15
+
+/**
  * Property kind discriminants, exposed to C as `ENGINE_PROPERTY_*` `#define`s.
  * Match `PropertyKind` discriminant order; used by `engine_observe_property`
  * events to select the meaning of `engine_event_data_t.property_value`.
@@ -313,6 +321,37 @@ typedef struct HookData {
 } HookData;
 
 /**
+ * Payload for `ENGINE_EVENT_LOG_MESSAGE` (S12a addition, additive).
+ *
+ * Mirrors mpv's `mpv_event_log_message` (`client.h:1438-1463`): prefix /
+ * level string / text (one line + trailing newline) / numeric level. Union
+ * size stays 64 B; older consumers ignore the new member.
+ */
+typedef struct LogMessageData {
+  /**
+   * Module prefix identifying the sender (e.g. `"demux"`, `"hook"`).
+   * Context-owned storage (see `EngineCtx::event_log`): valid until the
+   * next `engine_wait_event` call; copy before then, never free it. As a
+   * special case, a log-queue overflow synthesizes prefix `"overflow"`
+   * (mpv `client.h:1440-1445` parity).
+   */
+  const char *prefix;
+  /**
+   * Log level as string (`"fatal"` … `"trace"`; never `"no"`).
+   * Same lifetime as `prefix`.
+   */
+  const char *level;
+  /**
+   * One line of text with a trailing newline. Same lifetime as `prefix`.
+   */
+  const char *text;
+  /**
+   * Numeric level (`mpv_log_level` values 10/20/…/70).
+   */
+  int log_level;
+} LogMessageData;
+
+/**
  * Payload for `ENGINE_EVENT_PROPERTY_CHANGED` (our analogue of mpv's
  * `mpv_event_property`, which `mpv_event::data` points to).
  */
@@ -369,6 +408,11 @@ typedef union engine_event_data_t {
    * `ENGINE_EVENT_HOOK`).
    */
   struct HookData hook;
+  /**
+   * Log prefix + level + text + numeric level (valid for
+   * `ENGINE_EVENT_LOG_MESSAGE`).
+   */
+  struct LogMessageData log_message;
   /**
    * Observer id, property kind, and new value (valid for
    * `ENGINE_EVENT_PROPERTY_CHANGED`). Packed in one member because union
@@ -1061,8 +1105,8 @@ void engine_free_node_contents(struct EngineNodeC *node);
  * `engine_free_node_contents`. `src` is not modified (mpv's "not const due
  * to prejudice" is not repeated — ours is `*const`). Must handle all 15
  * current events (VM-doable test matrix: one NODE per event variant, plus
- * the S6 `file_loaded`/`message`, S8 `video_reconfig`, and S9 `hook` members
- * for lossless payloads).
+ * the S6 `file_loaded`/`message`, S8 `video_reconfig`, S9 `hook`, and S12a
+ * `log_message` members for lossless payloads).
  *
  * Returns 0 on success, or a negative error code: `-100` on null `dst`/`src`
  * or OOM, `-6` on unknown `event_type` / unknown `property_kind`. On error
@@ -1183,6 +1227,48 @@ int engine_hook_add(struct engine_ctx *ctx,
  * `player/command.c:273-298`).
  */
 int engine_hook_continue(struct engine_ctx *ctx, uint64_t id);
+
+/**
+ * Enable or disable receiving log messages (mpv `mpv_request_log_messages`,
+ * `client.h:1687` analog).
+ *
+ * `min_level` is one of `"no" fatal error warn info v debug trace`
+ * (case-sensitive, like mpv). `"no"` (the default) disables and clears the
+ * queue + overflow flag; a *different* level clears and re-subscribes with
+ * that level's bound (1000 entries, 10000 at `"v"` or noisier);
+ * re-requesting the current level keeps the queue. Subscribed messages
+ * surface as `ENGINE_EVENT_LOG_MESSAGE` on the next `engine_wait_event`
+ * (level-filtered at push — verbose messages arriving while unsubscribed or
+ * below the level leave no trace, not even an overflow flag).
+ *
+ * `tracing` mapping (documented, mpv `msg.c` parity): `fatal`/`error` map
+ * from `ERROR`-and-above internals, `warn` from warnings, `info` from
+ * informational records, `v`/`debug` from debug records, `trace` from trace
+ * records. Enabling the tap never re-routes internal logging — today the
+ * producers are the demux-open failure (`"demux"`, error) and the hook
+ * auto-continue (`"hook"`, warn); a global `tracing` subscriber is
+ * deliberately NOT installed (core handoff: no global state, session-layer
+ * work if ever needed).
+ *
+ * Performance note (binding): the bridge never blocks a producer — a full
+ * queue drops + flags overflow (surfaced once as `prefix = "overflow"` after
+ * the drain). Verbose levels can choke the queue; enable `debug`/`trace`
+ * only while draining (`client.h:287-294`, `:1697` caveat).
+ *
+ * Security note (binding): log text never carries full URLs — producers
+ * redact to scheme+host (see [`redact_url`]); custom schemes receive no
+ * sandboxing (a malicious provider runs with host privileges — the embedder
+ * vets providers).
+ *
+ * Returns 0 on success, or a negative error code: `-100` on null ctx / null
+ * level / non-UTF-8 level / unknown level string (mpv
+ * `MPV_ERROR_INVALID_PARAMETER` — including `"terminal-default"`,
+ * `"status"`, `"stats"`, and `""`).
+ *
+ * mpv reference: `mpv_request_log_messages`, `client.h:1674-1692` (+ impl
+ * `player/client.c:1871-1936`, levels `common/msg.c:1198-1221`).
+ */
+int engine_request_log_messages(struct engine_ctx *ctx, const char *min_level);
 
 /**
  * Enable or disable delivery of one event (mpv `mpv_request_event`,
