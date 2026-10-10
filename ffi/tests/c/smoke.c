@@ -1,0 +1,90 @@
+/* smoke.c — load -> play -> N paced frames -> seek(0.5) -> SEEK_DONE ~= 0.5
+ * -> post-seek frame PTS lower-bound assert.
+ *
+ * Fixture: 2 s, 25 fps mpeg4, keyframes every 12 frames (0.48 s). A seek to
+ * 0.5 snaps back to the 0.48 keyframe (mpv demux_lavf BACKWARD semantics),
+ * while SEEK_DONE reports the REQUESTED target (0.5).
+ *
+ * The post-seek PTS check is deliberately a LOWER BOUND (pts >= 0.4), not an
+ * equality: the seek flush clears the output queue, so any frame popped after
+ * SEEK_DONE is genuinely post-seek, but with evict-oldest + un-paced decode
+ * the freshest post-seek frame by pop time could be near EOF rather than at
+ * the seek target.
+ *
+ * Usage: smoke <fixture.mp4>
+ */
+#include "common.h"
+
+int main(int argc, char **argv)
+{
+    const char *path = argc > 1 ? argv[1] : "smoke.mp4";
+    struct engine_ctx *ctx = engine_create(ENGINE_BACKEND_VULKAN, NULL);
+    CHECK(ctx != NULL, "engine_create returned non-NULL");
+    if (ctx == NULL)
+        return 1;
+
+    CHECK(engine_load_file(ctx, path) == 0, "load %s rc=0", path);
+
+    double dur = -1.0;
+    int got = wait_file_loaded(ctx, &dur, 15.0);
+    CHECK(got == 1, "FILE_LOADED arrived (got=%d)", got);
+    CHECK(dur > 1.5 && dur < 2.5, "loaded duration %.3f in [1.5, 2.5]", dur);
+    CHECK(engine_state(ctx) == ENGINE_STATE_PAUSED, "state PAUSED after load (got %d)",
+          engine_state(ctx));
+    CHECK(engine_position(ctx) == 0.0, "position 0.0 after load (got %.3f)",
+          engine_position(ctx));
+
+    CHECK(engine_play(ctx) == 0, "play rc=0");
+
+    /* N paced frames straight from segment start: pts 0.000/0.040/0.080. */
+    double pts[3] = { -1.0, -1.0, -1.0 };
+    uint32_t w = 0, h = 0;
+    int frame_ok = 1;
+    for (int i = 0; i < 3; i++) {
+        struct engine_frame *f = poll_frame(ctx, 10.0);
+        if (f == NULL) {
+            frame_ok = 0;
+            break;
+        }
+        pts[i] = engine_frame_pts(f);
+        if (i == 0) {
+            w = engine_frame_width(f);
+            h = engine_frame_height(f);
+        }
+        printf("info - pre-seek frame %d pts=%.3f\n", i, pts[i]);
+        engine_release_frame(ctx, f);
+    }
+    CHECK(frame_ok, "acquired 3 pre-seek frames");
+    if (frame_ok) {
+        CHECK(pts[0] >= -0.001 && pts[0] <= 0.08, "first frame pts=%.3f near 0", pts[0]);
+        CHECK(pts[1] - pts[0] > 0.03 && pts[1] - pts[0] < 0.05,
+              "paced step1 %.3f (~0.04)", pts[1] - pts[0]);
+        CHECK(pts[2] - pts[1] > 0.03 && pts[2] - pts[1] < 0.05,
+              "paced step2 %.3f (~0.04)", pts[2] - pts[1]);
+        CHECK(w == 64 && h == 48, "frame dims %" PRIu32 "x%" PRIu32 " (want 64x48)", w, h);
+    }
+
+    CHECK(engine_seek(ctx, 0.5) == 0, "seek(0.5) rc=0");
+
+    double seek_pos = -1.0;
+    got = wait_seek_done(ctx, &seek_pos, 15.0);
+    CHECK(got == 1, "SEEK_DONE arrived (got=%d)", got);
+    CHECK(seek_pos > 0.48 && seek_pos < 0.52, "seek_done pos=%.3f ~= 0.5", seek_pos);
+
+    /* Clock was frozen at the target by engine_seek; the first post-seek
+     * frame re-anchors it to the 0.48 keyframe and resumes. Either way the
+     * poll must land near the target, not run away. */
+    double p = engine_position(ctx);
+    CHECK(p > 0.4 && p < 0.7, "pos_after_seek=%.3f near target", p);
+
+    struct engine_frame *f = poll_frame(ctx, 10.0);
+    CHECK(f != NULL, "post-seek frame arrived");
+    if (f != NULL) {
+        double post_pts = engine_frame_pts(f);
+        printf("info - post-seek frame pts=%.3f\n", post_pts);
+        CHECK(post_pts >= 0.4, "post-seek frame pts=%.3f >= 0.4 (lower bound)", post_pts);
+        engine_release_frame(ctx, f);
+    }
+
+    return finish(ctx, "smoke");
+}
