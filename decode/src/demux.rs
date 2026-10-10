@@ -13,6 +13,88 @@ use std::sync::Arc;
 
 use crate::{DecodeError, HwAccelKind};
 
+// ── 0.6 metadata plumbing (docs/12-master-plan-0-6.md §2.5) ────────────────
+
+/// Copy a possibly-null NUL-terminated FFmpeg string into an owned `String`.
+///
+/// Null → `None`. Non-UTF-8 bytes become U+FFFD rather than dropping the
+/// value (container metadata is never dropped on encoding grounds).
+#[cfg(feature = "ffmpeg")]
+fn owned_cstr(ptr: *const std::ffi::c_char) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: the caller guarantees `ptr` is either null (checked above) or
+    // a valid NUL-terminated string owned by FFmpeg or in static storage.
+    unsafe {
+        Some(
+            std::ffi::CStr::from_ptr(ptr)
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+}
+
+/// `avcodec_get_name` wrapper: null-safe, never panics.
+#[cfg(feature = "ffmpeg")]
+fn codec_name_of(codec_id: ffmpeg_sys_next::AVCodecID) -> Option<String> {
+    // SAFETY: takes the id by value; returns a static string (documented as
+    // never NULL, but we check anyway via `owned_cstr`).
+    unsafe { owned_cstr(ffmpeg_sys_next::avcodec_get_name(codec_id) as *const std::ffi::c_char) }
+}
+
+/// Read `iformat->name` / `iformat->long_name`. Every pointer is null-checked.
+#[cfg(feature = "ffmpeg")]
+unsafe fn format_names(
+    fmt_ctx: *const ffmpeg_sys_next::AVFormatContext,
+) -> (Option<String>, Option<String>) {
+    // SAFETY: the caller guarantees a valid non-null `fmt_ctx` (post-open).
+    unsafe {
+        let iformat = (*fmt_ctx).iformat;
+        if iformat.is_null() {
+            return (None, None);
+        }
+        (
+            owned_cstr((*iformat).name as *const std::ffi::c_char),
+            owned_cstr((*iformat).long_name as *const std::ffi::c_char),
+        )
+    }
+}
+
+/// Collect `fmt_ctx->metadata` with the canonical
+/// `av_dict_get(m, "", prev, AV_DICT_IGNORE_SUFFIX)` iteration loop.
+/// Never reads `AVDictionaryEntry` list pointers directly.
+#[cfg(feature = "ffmpeg")]
+unsafe fn format_tags(
+    fmt_ctx: *const ffmpeg_sys_next::AVFormatContext,
+) -> Vec<(String, String)> {
+    use ffmpeg_sys_next::*;
+    // SAFETY: the caller guarantees a valid non-null `fmt_ctx` (post-open).
+    unsafe {
+        let metadata = (*fmt_ctx).metadata;
+        if metadata.is_null() {
+            return Vec::new();
+        }
+        // Empty key + IGNORE_SUFFIX iterates every entry (FFmpeg idiom).
+        let empty = std::ffi::CString::new("").expect("empty CString is infallible");
+        let mut out = Vec::new();
+        let mut prev: *const AVDictionaryEntry = std::ptr::null();
+        loop {
+            let entry = av_dict_get(metadata, empty.as_ptr(), prev, AV_DICT_IGNORE_SUFFIX);
+            if entry.is_null() {
+                break;
+            }
+            let key = owned_cstr((*entry).key as *const std::ffi::c_char);
+            let value = owned_cstr((*entry).value as *const std::ffi::c_char);
+            if let (Some(k), Some(v)) = (key, value) {
+                out.push((k, v));
+            }
+            prev = entry as *const AVDictionaryEntry;
+        }
+        out
+    }
+}
+
 // ── Stream metadata ─────────────────────────────────────────────────────────
 
 /// Information about a single stream inside a container.
@@ -24,6 +106,12 @@ pub struct StreamInfo {
     pub is_video: bool,
     /// Codec ID (`AV_CODEC_ID_*` value as u32).
     pub codec_id: u32,
+    /// Human-readable codec name from `avcodec_get_name` (e.g. `"h264"`).
+    ///
+    /// `None` only if FFmpeg reports a null name (documented as impossible,
+    /// checked anyway). Decode-layer plumbing for 0.6 (`media-title`/`format`/
+    /// `video-codec`/`audio-codec` properties read from this data).
+    pub codec_name: Option<String>,
     /// Pixel width of the video frame (0 for non-video streams).
     pub width: u32,
     /// Pixel height of the video frame (0 for non-video streams).
@@ -57,6 +145,17 @@ pub struct StreamInfo {
 pub struct Demuxer {
     path: String,
     streams: Vec<StreamInfo>,
+    /// Short container name(s) from `AVFormatContext.iformat->name`
+    /// (e.g. `"mov,mp4,m4a,3gp,3g2,mj2"`). `None` if unavailable.
+    /// Decode-layer plumbing for the 0.6 `format` property.
+    format_name: Option<String>,
+    /// Human-readable container name from `iformat->long_name`. `None` if
+    /// unavailable.
+    long_format_name: Option<String>,
+    /// Container-level metadata (`AVFormatContext.metadata`) in dict order.
+    /// Decode-layer plumbing for the 0.6 `media-title` property (which reads
+    /// the `title` tag, falling back to filename — fallback lives in 0.6).
+    tags: Vec<(String, String)>,
     /// Cancellation flag checked by the FFmpeg interrupt callback. Shared with
     /// the session so `shutdown()` can unblock a decode thread stuck in I/O.
     interrupt: Arc<AtomicBool>,
@@ -204,6 +303,7 @@ impl Demuxer {
                         index: (*st).index as u32,
                         is_video,
                         codec_id: (*par).codec_id as u32,
+                        codec_name: codec_name_of((*par).codec_id),
                         width: if is_video { (*par).width as u32 } else { 0 },
                         height: if is_video { (*par).height as u32 } else { 0 },
                         sample_rate: if !is_video { (*par).sample_rate.max(0) as u32 } else { 0 },
@@ -216,9 +316,18 @@ impl Demuxer {
                 out
             };
 
+            // Container name + tags (§2.5 plumbing for the 0.6 readers).
+            // SAFETY: fmt_ctx is valid and non-null (open + stream-info both
+            // succeeded); the helpers only read from it.
+            let (format_name, long_format_name) = unsafe { format_names(fmt_ctx) };
+            let tags = unsafe { format_tags(fmt_ctx) };
+
             Ok(Demuxer {
                 path: path.to_owned(),
                 streams,
+                format_name,
+                long_format_name,
+                tags,
                 interrupt,
                 fmt_ctx,
             })
@@ -233,6 +342,23 @@ impl Demuxer {
     /// The path this demuxer was opened from.
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    /// Short container format name(s) (`iformat->name`, e.g.
+    /// `"mov,mp4,m4a,3gp,3g2,mj2"`), if the container reports one.
+    pub fn format_name(&self) -> Option<&str> {
+        self.format_name.as_deref()
+    }
+
+    /// Long human-readable container format name (`iformat->long_name`),
+    /// if the container reports one.
+    pub fn long_format_name(&self) -> Option<&str> {
+        self.long_format_name.as_deref()
+    }
+
+    /// Container-level metadata tags (`fmt_ctx->metadata`) in dict order.
+    pub fn tags(&self) -> &[(String, String)] {
+        &self.tags
     }
 
     /// Index of the first video stream, if one exists.
