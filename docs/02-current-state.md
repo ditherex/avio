@@ -78,6 +78,12 @@ and `cargo test --workspace --no-default-features`.
 - **Doc-layout drift:** the workspace was flattened (crates live at the repo
   root, not under `engine/`); older archive docs still use the `engine/`
   prefix and `attached_assets/mpv` — treat `../mpv/` as the reference path.
+- **Load-flake (pre-existing, 2026-10):** `ffi::playback::session_coalesces_rapid_seeks`
+  has a 5 s wall-clock deadline and FAILS under full-workspace parallel test
+  load (verified identical failure on `main` without 0.7 code — not a 0.7
+  regression). Passes in isolation and in per-crate runs (35/35). Mitigation:
+  run `cargo test -p engine-ffi` separately, or raise/quench the deadline;
+  recorded for a hardening pass, not fixed in 0.7.
 
 ## 2026-08 work history (one line per slice)
 
