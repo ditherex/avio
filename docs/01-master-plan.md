@@ -174,6 +174,13 @@ NVDEC fast path, HDR pass-through correctness, subtitle rendering, audio pipelin
 **Phase 6 — API stabilization**
 Freeze `ENGINE_API_VERSION` 1.0 once your own UI has shipped against it across all three platforms and the shape has stopped changing.
 
+**Tiers — runs-anywhere ladder (added 2026-10):** Tier 0 HW decode → zero-copy
+(Phases 1–4); Tier 1 HW decode → readback → upload (fallback arm in each
+`interop/` row — design pending); Tier 2 SW decode → upload (`HwFrame::Software`
+path, half-built); Tier 3 CPU present (`softbuffer`, last resort). Per-codec
+runtime probing selects the tier. Binding rationale: `04-decisions.md` (2026-10
+ecosystem entry).
+
 ---
 
 ## 8. Open decisions to make early (don't defer these)

@@ -42,6 +42,9 @@ runtime exists (mpv model: `video/mp_image_pool.c` LRU reuse, `:122-187`).
 
 - **ABI 0.5** (write-side properties + command dispatch): `docs/11-next-feature-plan.md`.
 - **ABI 0.6** (format-aware/string properties + media-metadata plumbing): `docs/12-master-plan-0-6.md` (playlist is ABI 0.7).
+- **Tier-1 fallback spec** (HW decode→readback→upload arm per interop row +
+  per-codec tier probing): design doc, headless-designable, highest
+  robustness-per-effort item on the board (`04-decisions.md` 2026-10 entry).
 
 These are the only headless-testable surface left before hardware is required.
 

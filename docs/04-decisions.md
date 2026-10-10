@@ -2,6 +2,56 @@
 
 Recorded decisions with rationale. New entries go on top. Dates are approximate (session dates).
 
+## 2026-10 — Ecosystem fit: what we adopt, reject, or defer (Tier ladder + no-wgpu + cpal interim)
+
+Full per-layer mapping was worked out against the crates.io/C ecosystem (FFmpeg,
+wgpu, libplacebo, VideoToolbox/MediaFoundation/VA-API bindings, cpal, libass,
+streaming libs) and the real `../mpv` checkout. Rules below are binding; proposing
+otherwise means reopening this entry with new evidence.
+
+- **Runs-anywhere = Tier ladder, not "HW decode everywhere".** HW decode is
+  per-silicon-per-codec (old iGPUs are H.264-only; Vulkan Video needs modern
+  drivers), so Tier 0 can never cover "any device". The guarantee is playback
+  anywhere: Tier 0 HW→zero-copy (Phases 1–4) → Tier 1 HW→readback→upload
+  (fallback arm in each `interop/` row — design pending, headless-doable, highest
+  robustness-per-effort) → Tier 2 SW decode→upload (`HwFrame::Software` path,
+  half-built, never executed) → Tier 3 CPU present (`softbuffer`, last resort).
+  Per-codec runtime probing selects the tier (study `mediadecode-ffmpeg`'s probe
+  order). Tier 2, not Tier 0, is the "any device" answer.
+- **wgpu rejected as core renderer.** It is a lowest-common-denominator layer
+  (violates `01-master-plan.md` principle #2), breaks Tier 0 (HAL-only import,
+  external textures DX12+Metal-only, fast API churn, no D3D11 backend — and our
+  Windows target is D3D11/FL 11.0), and yields `wgpu::Texture` where our
+  compositor contract needs native handles. Narrow Tier-3 evaluation only, and
+  even there `softbuffer` is the default candidate. Same verdict for `naga`
+  (wgpu-only), `glow`/`glutin`/`ANGLE` (no raw-GL path), `Geyser` (not ready).
+  `surfman` skipped (context manager, not renderer; surfaces come from
+  `raw-window-handle`).
+- **libplacebo stays (v1); WGSL rewrite stays v2.** The "no Rust story" claim is
+  false for us: `render/src/engine_placebo_shim.c` + `render/src/ffi.rs` +
+  `render/src/pipeline.rs` is the committed pattern and tracks v7. `librashader`
+  rejected for the engine (consumer-side FX).
+- **Decode backbone stays `ffmpeg-sys-next`.** Rejected: `ffmpeg-next` 9
+  (maintenance-only), `rsmpeg` (revisit on FFmpeg-major need only), direct
+  codec crates (`openh264`/`libde265`/`vpx-rs` — FFmpeg covers them),
+  pure-Rust H.264 (not production), GStreamer (heavier, placeholder Vulkan),
+  libmpv/VLC wrappers (wrapping mpv contradicts the project). dav1d comes via
+  the FFmpeg build, not direct. Study list: `cros-codecs` (post-1.0 native Linux
+  path), `vk-video` (H.264-only today), `symphonia` (pure-Rust audio path).
+- **Native HW APIs at their phases:** `objc2-video-toolbox`/`core-video`
+  (Phase 3), `windows` Media Foundation/D3D11 (Phase 4; expect AV1→SW routing
+  and D3D11↔DX12 sync pain per prior art), QSV/AMF/CUDA stay via FFmpeg.
+- **Audio interim: `cpal` + `rubato` first, native backends after.** `08-audio-
+  design.md` stays the target (PipeWire/WASAPI/AUHAL), but today we ship
+  silence (`NullBackend`). `cpal` buys audible audio on all three OSes fast;
+  `rubato` covers device-rate resampling (mandatory). `rodio`/`kira` rejected
+  (we own the trait); direct Opus deferred.
+- **Subtitles: libass stays; `rassa` rejected for now** (too new, fansub-corpus
+  risk); `cosmic-text` rejected for the engine (UI text is consumer-side).
+- **Windowing: `winit` as dev-dependency only** (harnesses/examples); the library
+  takes `raw-window-handle` surfaces. Streaming/adaptive (DASH/HLS/RTSP/WebRTC)
+  is post-1.0, not 0.5–1.0.
+
 ## 2026-08 — Audio decode + A/V sync core + format coverage + subtitle doc + CI (Step 2G-4/5/6)
 
 - **`AudioFrame` carries raw `AVSampleFormat` as an `i32`, and the backend layer maps it — not the decode layer.** `AudioFrame.sample_fmt` keeps the FFmpeg enum value so `engine-decode` stays a thin wrapper; `audio/`'s `SampleFormat` enum (`#[repr(i32)]`, values = `AV_SAMPLE_FMT_*`) owns the `bytes_per_sample`/`is_planar` mapping for negotiation. The decode crate's `bytes_per_sample()` helper keeps a non-ffmpeg fallback table so the crate compiles without the `ffmpeg` feature.

@@ -156,5 +156,7 @@ audio ABI (`08-audio-design.md` §5 — thin, C-consumer-driven, no hidden threa
 Decision made: **libass via FFI, `ass_renderer` owned by the render thread,
 PTS-driven rendering composited as a BGRA overlay in the libplacebo pass, bitmap
 subtitles via libavcodec converging on one overlay type, feature-gated so the
-default build stays libplacebo-only.** Revisit only if a platform's API forces a
+default build stays libplacebo-only.** Alternatives 2026-10: `rassa` rejected
+for now (too new, fansub-corpus risk); `cosmic-text` rejected for the engine (UI
+text is consumer-side). Revisit only if a platform's API forces a
 deviation (tracked in `04-decisions.md`).

@@ -68,6 +68,13 @@ Rules:
 - **macOS:** AUHAL pull callback is primary (mpv `ao_audiounit.m`); it pairs
   with the Metal/IOSurface video path's display link timing.
 
+**Interim (2026-10):** `cpal` as the first audible backend on all three OSes —
+a unifying abstraction accepted temporarily for speed (today we ship silence
+via `NullBackend`); native backends per the tree above follow. `rubato` covers
+resampling when device rate ≠ source rate (mandatory, not optional).
+`rodio`/`kira` are rejected (we own the `AudioBackend` trait). Binding
+rationale: `04-decisions.md` (2026-10 ecosystem entry).
+
 ## 4. Audio clock / A/V sync contract
 
 - `MediaClock` is the master; audio must *follow* video (video is the primary

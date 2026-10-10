@@ -59,6 +59,7 @@ Notes:
 | Interop rows | `interop/src/linux_*.rs`, `windows_*.rs`, `macos_*.rs` | **Yes — ideal split** (one row per agent) |
 | GPU backends | `gpu-vulkan/`, `gpu-d3d/`, `gpu-metal/` | **Yes — ideal split** (one backend per agent) |
 | Render / present | `render/`, `present/` | Yes — one crate per agent |
+| Tier-1 fallback arms | per-row fallback in `interop/src/*` + upload in `render/` | Yes — one row per agent, same owner as the Tier-0 row |
 | Tooling / CI | `xtask/`, `.github/`, `scripts/` | Yes |
 | Docs | `docs/` | Yes (update your own rows; status docs merge last) |
 

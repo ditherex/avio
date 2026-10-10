@@ -56,7 +56,7 @@ code, compile/link-verified only · **DESIGNED** = architecture fixed, not coded
 | 5 — NVDEC fast path | NOT STARTED | |
 | 5 — HDR pass-through correctness | **COMPILE** | AV→PL colour mapping verified vs mpv; tone-mapping runtime-unverified |
 | 5 — Subtitle rendering | **DESIGNED** | `docs/10-subtitle-design.md` (libass lifecycle, render-thread ownership, BGRA overlay); no code yet |
-| 5 — Audio pipeline | **PARTIAL** | `audio/` crate landed: `AudioBackend` trait + `NullBackend` + negotiation types (headless-tested); A/V sync core (`core/sync.rs`: PTS-ordered FIFO + delay→clock correction) headless-tested; platform backends (WASAPI/AUHAL/PipeWire) not coded — `docs/08-audio-design.md` |
+| 5 — Audio pipeline | **PARTIAL** | `audio/` crate landed: `AudioBackend` trait + `NullBackend` + negotiation types (headless-tested); A/V sync core (`core/sync.rs`: PTS-ordered FIFO + delay→clock correction) headless-tested; platform backends (WASAPI/AUHAL/PipeWire) not coded — `docs/08-audio-design.md`; interim 2026-10: `cpal` + `rubato` first, then native |
 | 5 — Seeking edge cases | MOSTLY DONE | clamp, coalesce, clock-freeze, EOF deferral, post-EOF resume |
 | 5 — Format coverage | **DONE (headless)** | `decode/tests/format_coverage.rs`: h264/mpeg4/vp8/vp9/av1 decode+seek matrix (3 tests, 6 codecs) |
 | 6 — API stabilization (freeze 1.0) | NOT STARTED | currently 0.4; roadmap 0.5→1.0 in `docs/12-master-plan-0-6.md` (Part 1) |
@@ -88,6 +88,7 @@ code, compile/link-verified only · **DESIGNED** = architecture fixed, not coded
 | Item | Status |
 |---|---|
 | Zero-copy decode→GPU and GPU→UI | DESIGNED/COMPILE; runtime-unverified |
+| Tier-1 fallback (HW→readback→upload) + per-codec probing | NOT STARTED — design pending, headless-doable (`04-decisions.md` 2026-10) |
 | Principle 6 ("two platforms prove the architecture first") | respected (D3D last) — but **0** platforms runtime-proven yet |
 | Frame-pool reuse (Step 2C) | NOT STARTED — hardware-gated (needs runnable libplacebo) |
 | A/V sync (audio buffer by PTS + delay→clock correction) | DONE (headless) | `core/sync.rs` (`PtsQueue`/`AvSync`) + `audio/tests/av_sync_roundtrip.rs` |

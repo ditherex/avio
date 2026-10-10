@@ -49,6 +49,8 @@ and `cargo test --workspace --no-default-features`.
 | Subtitle rendering | DESIGNED (`10-subtitle-design.md`, libass via FFI); not implemented (Phase 5) |
 | Write-side property API, command dispatch | ABI 0.5 plan → `11-next-feature-plan.md` |
 | macOS/Metal + Windows/D3D | Skeletons (Phases 3–4) |
+| Tier-1 fallback (HW→readback→upload arm per interop row) | NOT STARTED (design pending, headless-doable) |
+| Tier-2 path (SW decode→upload) | PARTIAL (`HwFrame::Software` + `render_software` exist, never executed) |
 
 ## Known debt
 
@@ -80,3 +82,15 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
 5. Product shape ratified: libmpv-only library; frontends are consumers' job.
 6. Property observe, seek/pacing deadlock fix, dead-code removal (ABI 0.4).
 7. Audio decode + A/V sync core + format coverage + subtitle doc + CI.
+
+## 2026-10 work history (one line per slice)
+
+1. Agent infrastructure: `AGENTS.md` (+`CLAUDE.md`), `scripts/` bootstrap
+   (proven green from a wiped box), `docs/13-parallel-agents.md`, `.github/`
+   CI + templates; mpv reference cloned to `../mpv`.
+2. Env lessons corrected: channel-pinned nix installs, both pkg-config vars
+   (crate forwards plain `PKG_CONFIG_PATH` only), bindgen header discovery.
+3. Ecosystem fit mapped (binding, in `04-decisions.md`): Tier ladder, no-wgpu,
+   libplacebo-shim confirmed, cpal+rubato interim, study list.
+4. Docs hygiene sweep: fixed stale prefixes/paths/versions/scopes across
+   `README.md` + `docs/` (see `04-decisions.md` process note below).

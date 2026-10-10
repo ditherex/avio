@@ -98,3 +98,6 @@ cargo xtask check-header  # must be green before stopping
 - Re-install or re-verify native libs after a green baseline.
 - Re-derive color struct logic from libplacebo headers alone — diff `../mpv/` first.
 - Commit `.cargo/config.toml`, test media, or `/tmp/` harnesses.
+- Adopt wgpu / GStreamer / libmpv-wrappers / direct codec crates as engine deps,
+  or relitigate settled ecosystem calls — binding verdicts live in
+  `docs/04-decisions.md` (2026-10 entry); reopen there with new evidence.
