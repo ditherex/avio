@@ -9,6 +9,7 @@ reference implementation is the full mpv tree at `../mpv/` (sibling clone via
 
 | Doc | Role | Freshness |
 |---|---|---|
+| [00-context.md](00-context.md) | One-page agentic project brief (by reference) — start here | authoritative |
 | [01-master-plan.md](01-master-plan.md) | Vision, non-negotiable principles, architecture, C ABI shape, interop matrix, phased roadmap | authoritative |
 | [02-current-state.md](02-current-state.md) | What is real vs. not real today, verified baseline, known debt | authoritative (rewritten 2026-08) |
 | [03-environment.md](03-environment.md) | Build env, pkg-config fix, VM hardware reality | authoritative |
@@ -25,7 +26,8 @@ reference implementation is the full mpv tree at `../mpv/` (sibling clone via
 ## Agent bootstrap
 
 New agent or fresh box? Start at the repo root: [`AGENTS.md`](../AGENTS.md)
-(canonical instructions) → `./scripts/bootstrap.sh` (provisions Rust, native
+(canonical instructions) → [`TODO.md`](../TODO.md) (work index; `09-master-plan-status.md`
+wins on conflict) → `./scripts/bootstrap.sh` (provisions Rust, native
 libs, `.cargo/config.toml`, `../mpv` reference, baseline check). Script docs:
 [`scripts/README.md`](../scripts/README.md).
 

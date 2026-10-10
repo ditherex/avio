@@ -80,6 +80,7 @@ cargo xtask check-header  # must be green before stopping
 
 ## Reading order (before writing code)
 
+0. `docs/00-context.md` — one-page project brief (start here)
 1. `docs/01-master-plan.md` — product + roadmap
 2. `docs/02-current-state.md` — what is real vs not real right now
 3. `docs/09-master-plan-status.md` — authoritative gap list
@@ -103,6 +104,7 @@ cargo xtask check-header  # must be green before stopping
 
 ## Parallel agents (many agents, one repo)
 
+- Each crate dir has its own `AGENTS.md` delta — read the nearest one before editing anything inside it.
 - **One agent = one branch = one git worktree.** Never share a checkout:
   `git worktree add ../avio-<topic> -b agent/<topic>`. Merge sequentially,
   smallest first. See `docs/13-parallel-agents.md`.
