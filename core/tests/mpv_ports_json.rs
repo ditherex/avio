@@ -39,13 +39,15 @@
 //!
 //! CUT / divergences (each with a reason):
 //!
-//! * `talloc` contexts + `MAX_JSON_DEPTH` scaffolding (`json.c:78-92`,
-//!   `misc/json.h:21` sets the limit to 50): owning `String`s need no
+//! * `talloc` contexts (`json.c:78-83`) + `MAX_JSON_DEPTH` scaffolding
+//!   (`misc/json.h:21` sets the limit to 50; the budget arg rides at
+//!   `json.c:82`): owning `String`s need no
 //!   arenas; depth is bounded at 50 here (same value) and every success row
-//!   additionally asserts `EngineNode::check_depth(MAX_NODE_DEPTH)`.
+//!   additionally asserts the parsed nesting `depth()` equals the expected
+//!   node's depth (see `check_entry`).
 //! * `json_write_pretty` (`misc/json.c:360-363`): no consumer in a
 //!   libmpv-shape library; not ported.
-//! * C `strtoll(..., 0)` base-0 quirk (`misc/json.c:224`): upstream parses
+//! * C `strtoll(..., 0)` base-0 quirk (`misc/json.c:223`): upstream parses
 //!   `0123` as octal and accepts `0x…` hex ints. The port accepts decimal
 //!   ints only (plus general floats); no test row covers the quirk.
 //! * `\xHH` bytes ≥ 0x80 and lone low surrogates: mpv's `bstr` can hold
@@ -53,11 +55,15 @@
 //!   `EngineNode::String` is always valid UTF-8, so these are parse errors
 //!   here — no valid-UTF-8 row is affected.
 //! * Literal prefix matching keeps mpv's no-word-boundary behavior
-//!   (`strncmp`, `misc/json.c:200-213`); trailing garbage after the value is
-//!   ignored exactly like the upstream driver, which never checks the end
-//!   pointer (`json.c:74-94`).
+//!   (`strncmp`, `misc/json.c:200-213`); trailing input after the value is
+//!   ignored like the upstream driver, which never checks the end pointer
+//!   (`json.c:74-95`) — but ONLY for whitespace/punctuation tails. mpv's
+//!   `strtoll`/`strtod` prefix scan (`misc/json.c:223`) consumes a numeric
+//!   prefix out of an alphanumeric tail (`"123abc"` → `123`), while this
+//!   port scans the whole alphanumeric token and rejects it. The
+//!   `trailing_input_and_alnum_tail_semantics` test pins both halves.
 
-use engine_core::{EngineNode, MAX_NODE_DEPTH};
+use engine_core::EngineNode;
 
 /// Parse depth limit, mirroring mpv's `MAX_JSON_DEPTH` (50,
 /// `../mpv/misc/json.h:21`, verified 2026-10-10).
@@ -361,8 +367,10 @@ impl<'a> Parser<'a> {
 }
 
 /// Parse one JSON value with leading-whitespace skip (`json_skip_whitespace`
-/// + `json_parse` driver shape, `json.c:78-83`). Trailing input is ignored,
-/// exactly like the upstream driver, which never checks the end pointer.
+/// + `json_parse` driver shape, `json.c:78-83`). Trailing whitespace or
+/// punctuation after the value is ignored, like the upstream driver, which
+/// never checks the end pointer (`json.c:74-95`); alphanumeric tails are a
+/// documented divergence (see the header CUT bullet).
 fn parse_json(src: &str) -> Result<EngineNode, ParseError> {
     Parser::new(src).value(MAX_JSON_DEPTH)
 }
@@ -486,16 +494,16 @@ fn check_entry(e: &Entry) {
                 .out_txt
                 .as_ref()
                 .unwrap_or_else(|| panic!("row {:?} must fail, parsed as {node:?}", e.src));
-            node.check_depth(MAX_NODE_DEPTH)
-                .expect("ported rows are shallow");
-            let got_txt = write_json(&node);
-            assert_eq!(&got_txt, want_txt, "row {:?} re-serialization", e.src);
+            let want_node = e.out_data.clone().unwrap();
             assert_eq!(
-                node,
-                e.out_data.clone().unwrap(),
-                "row {:?} deep-compare",
+                node.depth(),
+                want_node.depth(),
+                "row {:?} nesting depth",
                 e.src
             );
+            let got_txt = write_json(&node);
+            assert_eq!(&got_txt, want_txt, "row {:?} re-serialization", e.src);
+            assert_eq!(node, want_node, "row {:?} deep-compare", e.src);
         }
     }
 }
@@ -619,4 +627,53 @@ fn nesting_depth_is_bounded_like_max_json_depth() {
         Parser::new(&ok).value(MAX_JSON_DEPTH).is_ok(),
         "10-deep nesting must parse"
     );
+}
+
+#[test]
+fn trailing_input_and_alnum_tail_semantics() {
+    // The upstream driver never checks the end pointer (`json.c:78-83`):
+    // leading whitespace is skipped and anything after the value is
+    // ignored. This port matches for whitespace/punctuation tails …
+    for (src, want) in [
+        ("123   ", int(123)),
+        ("null ", EngineNode::Null),
+        ("[1,2] ", EngineNode::Array(vec![int(1), int(2)])),
+        ("1,", int(1)),
+    ] {
+        assert_eq!(parse_json(src).unwrap(), want, "tail of {src:?} ignored");
+    }
+    // … but DIVERGES on alphanumeric tails: upstream's `strtoll`/`strtod`
+    // prefix scan (`misc/json.c:223`) consumes a numeric prefix out of an
+    // alphanumeric tail (`"123abc"` → `123`), while this port scans the
+    // whole alphanumeric token and rejects it.
+    assert!(
+        parse_json("123abc").is_err(),
+        "alnum tail is a parse error here, not a strtoll prefix"
+    );
+    // Same divergence for the base-0 quirk: upstream reads `0x10` as hex
+    // 16; this port accepts decimal ints (plus general floats) only.
+    assert!(
+        parse_json("0x10").is_err(),
+        "hex ints are not accepted here"
+    );
+}
+
+#[test]
+fn parsed_fixture_depths_are_exact() {
+    // `EngineNode::depth`: scalars are 0, one-level collections are 1.
+    for (src, want_depth) in [
+        ("null", 0),
+        ("true", 0),
+        ("123", 0),
+        ("\"a\"", 0),
+        ("[1,2,3]", 1),
+        ("[ ]", 1),
+        ("{\"a\":1}", 1),
+        ("{ }", 1),
+        ("[[1]]", 2),
+        ("{\"a\":[1]}", 2),
+    ] {
+        let node = parse_json(src).unwrap();
+        assert_eq!(node.depth(), want_depth, "depth of {src:?}");
+    }
 }

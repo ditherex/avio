@@ -33,7 +33,7 @@
 //!   (volume) and trimmed 4 (speed) only.
 //! * `inf` rows: our time OSD maps non-finite input to `"unknown"`
 //!   (`ffi/src/lib.rs:859-871`), never `"inf"`.
-//! * `H:MM:SS` time rendering (`mp_format_time`, `common/common.c:92-94):
+//! * `H:MM:SS` time rendering (`mp_format_time`, `common/common.c:92-95):
 //!   a different function, owned by the FFI (`format_osd_time`,
 //!   `ffi/src/lib.rs:859-871`, tested at `:7660-7665`); the FFI OSD-string
 //!   edges stay in `ffi/tests/c` per the boundary split.

@@ -11,7 +11,7 @@
 //! What this file does:
 //!
 //! * The arithmetic block ports **exactly**: `time_ns_add` below replicates
-//!   `mp_time_ns_add` (`../mpv/osdep/timer.c:58-67`) including the
+//!   `mp_time_ns_add` (`../mpv/osdep/timer.c:58-68`) including the
 //!   `MPCLAMP(timeout_sec * 1e9, -0x1p63, 0x1p63)` clamp, the `INT64_MAX`
 //!   short-circuit, and the `<= -time_ns → 1` floor. Unit-word parity with
 //!   `../mpv/osdep/timer.h:59-70` (`MP_TIME_S_TO_NS`, `MP_TIME_MS_TO_NS`,
@@ -43,7 +43,7 @@ const NS_PER_S: i64 = 1_000_000_000;
 const NS_PER_MS: i64 = 1_000_000;
 
 /// Standalone equivalent of mpv's `mp_time_ns_add`
-/// (`../mpv/osdep/timer.c:58-67`, verified 2026-10-10).
+/// (`../mpv/osdep/timer.c:58-68`, verified 2026-10-10).
 ///
 /// Adds `timeout_sec` seconds to an `int64` nanosecond timestamp with
 /// saturation: clamps the scaled delta to `[-2^63, 2^63]`, returns
@@ -66,13 +66,21 @@ fn time_ns_add(time_ns: i64, timeout_sec: f64) -> i64 {
 
 #[test]
 fn unit_macros_match_mpv_timer_h() {
-    // `osdep/timer.h:59-66` conversion factors, as observable arithmetic.
-    assert_eq!(1 * NS_PER_S, 1_000_000_000);
-    assert_eq!(10 * NS_PER_MS, 10_000_000);
-    assert_eq!(NS_PER_S / NS_PER_MS, 1_000);
-    // `MP_TIME_NS_TO_S(ns) = ns / 1e9`.
-    let ns: i64 = 1_500_000_000;
-    assert_eq!(ns as f64 / 1_000_000_000.0, 1.5);
+    // Factor definitions (`osdep/timer.h:59-61`): pin the values themselves,
+    // not arithmetic identities over them.
+    assert_eq!(NS_PER_S, 1_000_000_000, "MP_TIME_S_TO_NS factor");
+    assert_eq!(NS_PER_MS, 1_000_000, "MP_TIME_MS_TO_NS factor");
+    assert_eq!(NS_PER_S, 1_000 * NS_PER_MS, "s/ms factors agree");
+    // The exact macro applications the `timer.c` rows depend on: the 10 ms
+    // sleeps (`timer.c:17,22`), the +1 s / −20 s arithmetic edges (`:31,35`),
+    // and the ns→s division (`:25`).
+    assert_eq!(10 * NS_PER_MS, 10_000_000, "MP_TIME_MS_TO_NS(10)");
+    assert_eq!(20 * NS_PER_S, 20_000_000_000, "MP_TIME_S_TO_NS(20)");
+    assert_eq!(
+        1_500_000_000i64 as f64 / NS_PER_S as f64,
+        1.5,
+        "MP_TIME_NS_TO_S"
+    );
 }
 
 #[test]

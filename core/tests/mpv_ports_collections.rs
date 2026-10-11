@@ -5,7 +5,7 @@
 //! macros (`../mpv/misc/linked_list.h`: `LL_APPEND`, `LL_PREPEND`,
 //! `LL_INSERT_BEFORE`, `LL_INSERT_AFTER`, `LL_REMOVE`, `LL_CLEAR`) through
 //! append/prepend/insert/remove/clear sequences, checking the expected order
-//! after every step (`linked_list.c:75-158`: `1`, `1,2`, `1,2,4`,
+//! after every step (`linked_list.c:74-158`: `1`, `1,2`, `1,2,4`,
 //! `3,5,6,1,4,2`, …) with head/tail/prev/next invariant checks
 //! (`do_check_list`, `:22-56`).
 //!
@@ -35,7 +35,7 @@
 //!   queue navigation data, not as insert ops.
 //! * `LL_REMOVE` sequences (`:117-140`): no remove analog (`PlaylistQueue`
 //!   only empties via `clear`). Pointer-identity removal has no VLSI here.
-//! * `STUPID_SHIT` address-warming helper (`:17-20`): `-Waddress` warning
+//! * `STUPID_SHIT` address-warming helper (`:16-20`): `-Waddress` warning
 //!   workaround, meaningless in Rust.
 //! * NULL head/tail pointer invariants: mapped to `pos`/`len`/`current`
 //!   consistency checks (see `assert_queue`).
@@ -67,7 +67,7 @@ fn assert_queue(queue: &PlaylistQueue, want: &[&str]) {
 }
 
 #[test]
-fn append_clear_rebuild_sequences() {
+fn append_clear_rebuild_prepend_order_intentionally_divergent() {
     // `linked_list.c:74-86`: empty → APPEND 1 → [1] → APPEND 2 → [1,2] →
     // APPEND 4 → [1,2,4] → CLEAR → empty.
     let mut queue = PlaylistQueue::new();
@@ -83,7 +83,10 @@ fn append_clear_rebuild_sequences() {
 
     // `linked_list.c:87-96` shape (PREPEND 4,2,1 → [1,2,4]): no prepend
     // exists, so the rebuild appends instead — order is OUR order [4,2,1].
-    // Divergence from upstream's [1,2,4] is inherent (see header).
+    // INTENTIONAL DIVERGENCE from upstream's [1,2,4] (see the header CUT
+    // bullet): the test name carries the `_intentionally_divergent` suffix
+    // so the split from upstream order reads at the call site, not just in
+    // prose.
     queue.append("4".into());
     assert_queue(&queue, &["4"]);
     queue.append("2".into());

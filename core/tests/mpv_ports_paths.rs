@@ -3,10 +3,11 @@
 //! Upstream registers the test as `test('paths', paths)` in
 //! `../mpv/test/meson.build:129-132` (with `options/path.c` objects). The
 //! exercised helpers actually live in `../mpv/misc/path_utils.h` /
-//! `../mpv/misc/path_utils.c` (verified 2026-10-10): `mp_path_is_absolute`,
-//! `mp_path_join` (`path_utils.c:125-166`), `mp_normalize_path` (URL/`-`
-//! passthrough + cwd-join + component walk, `:185-260`; `..` resolves via
-//! `realpath`), `mp_basename` / `mp_dirname` (`:42-71`).
+//! `../mpv/misc/path_utils.c` (verified 2026-10-10): `mp_path_is_absolute`
+//! (`path_utils.c:125-140`), `mp_path_join` (`:142-166`),
+//! `mp_normalize_path` (URL/`-` passthrough + cwd-join + component walk,
+//! `:185-260`; `..` resolves via `realpath`, `:247-261`), `mp_basename` /
+//! `mp_dirname` (`:42-75`).
 //!
 //! What this file does: standalone Unix-only equivalents (no production path
 //! helper exists in `core` — `std::path` covers the need, per the ledger)
@@ -32,7 +33,7 @@ use std::path::PathBuf;
 
 use engine_core::MediaInfo;
 
-/// Unix `mp_path_is_absolute` (`path_utils.c:125-139`, non-DOS branch):
+/// Unix `mp_path_is_absolute` (`path_utils.c:125-140`, non-DOS branch):
 /// leading `/` only.
 fn path_is_absolute(p: &str) -> bool {
     p.starts_with('/')
@@ -58,7 +59,7 @@ fn path_join(p1: &str, p2: &str) -> String {
     }
 }
 
-/// `mp_is_url` (`path_utils.c:285+`): `scheme://` with an RFC3986-shaped
+/// `mp_is_url` (`path_utils.c:289-305`): `scheme://` with an RFC3986-shaped
 /// scheme (first char alphabetic, rest alnum or `.`/`-`/`+`).
 fn is_url(p: &str) -> bool {
     let Some(sep) = p.find("://") else {
@@ -113,7 +114,7 @@ fn normalize_path(path: &str, cwd: &str) -> String {
     out
 }
 
-/// Unix `mp_basename` (`path_utils.c:42-60`, non-DOS branch): text after
+/// Unix `mp_basename` (`path_utils.c:42-65`, non-DOS branch): text after
 /// the last `/`, or the whole path.
 fn basename(p: &str) -> &str {
     match p.rfind('/') {
@@ -122,7 +123,7 @@ fn basename(p: &str) -> &str {
     }
 }
 
-/// Unix `mp_dirname` (`path_utils.c:67-73`): leading part through the final
+/// Unix `mp_dirname` (`path_utils.c:67-75`): leading part through the final
 /// separator, or `"."` when that would be empty.
 fn dirname(p: &str) -> &str {
     let dir = &p[..p.len() - basename(p).len()];
@@ -177,17 +178,28 @@ fn normalize_rows_match_paths_c_76_92_106_112() {
         ("/foo///bar", "/foo/bar"),
         ("/foo/bar/", "/foo/bar"),
         ("/foo/./bar", "/foo/bar"),
-        ("/usr/bin/..", "/usr"),
     ] {
-        // The `/usr/bin/..` row resolves through the real filesystem like
-        // upstream's `realpath` branch; every other row is lexical.
         assert_eq!(
             normalize_path(path, "/cwd-unused"),
             want,
             "normalize({path:?})"
         );
     }
-    // `-` (stdin placeholder) passes through (`path_utils.c:188`).
+    // The `/usr/bin/..` → `/usr` row (`paths.c:78`-shape) resolves through
+    // the real filesystem via the `realpath` branch, so it is rebuilt here
+    // on a created temp tree (`<tmp>/usr/bin/..` → `<tmp>/usr`) instead of
+    // depending on the host path.
+    let usrdir = scratch_dir("usrbin");
+    let bin_dotdot = format!("{}/usr/bin/..", usrdir.to_string_lossy());
+    std::fs::create_dir_all(format!("{}/usr/bin", usrdir.to_string_lossy()))
+        .expect("usr/bin tree");
+    assert_eq!(
+        normalize_path(&bin_dotdot, "/cwd-unused"),
+        format!("{}/usr", usrdir.to_string_lossy()),
+        "created-tree /usr/bin/.. resolves to /usr"
+    );
+    drop_scratch(&usrdir);
+    // `-` (stdin placeholder) passes through (`path_utils.c:190`).
     assert_eq!(normalize_path("-", "/cwd-unused"), "-");
 
     // `getcwd`-relative row (`paths.c:81-91` shape) with an injected
@@ -205,7 +217,7 @@ fn normalize_rows_match_paths_c_76_92_106_112() {
 #[test]
 fn normalize_dotdot_uses_created_tempdirs() {
     // `..` resolves via canonicalize (the `realpath` branch,
-    // `path_utils.c:227-236`) — hermetic: the tree is created here.
+    // `path_utils.c:247-261`) — hermetic: the tree is created here.
     let dir = scratch_dir("dotdot");
     let cwd = dir.to_string_lossy().into_owned();
     assert_eq!(
