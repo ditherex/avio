@@ -49,10 +49,11 @@ on failure + `test_open_out` + `assert_text_files_equal`), `img_utils.c/h`
 error-level log, `check_*` property helpers, `initialize()` with
 `vo=null ao=null`, `reload_file()`).
 
-Our baseline (verified, grounds the "mapped-to" column): `ENGINE_EVENT_*`
-0–18, `ENGINE_PROPERTY_*` 1–14 (**no `track-list`/`current-tracks` yet**);
+Our baseline (verified, grounds the "mapped-to" column; updated 2026-10-11): `ENGINE_EVENT_*`
+0–18, `ENGINE_PROPERTY_*` 1–17 (`track-list`/`track-count` real since the chapters slice;
+`current-tracks` still absent);
 `decode/src/demux.rs` has `TrackKind`/`TrackEntry`/`StreamInfo` with language
-tags, documented as "plumbing for a future libmpv-parity `track-list`";
+tags, now read by the `track-list` NODE builder;
 `audio/src/lib.rs` has `SampleFormat`/`AudioFormat`/`NullBackend`, **no
 chmap type**; no zimg dependency anywhere; C-harness rule
 (`ffi/tests/c/AGENTS.md`): new binary ⇒ extend `run.sh` compile+run loops.
@@ -293,7 +294,7 @@ driver+matrix loops (~1100 of 1209 lines — no filter graph); options'
 vo/frontend rows (7 names); paths' DOS rows; timer's sleep-duration asserts;
 format's non-overlapping precision matrix (parked as `mpv-diverges`).
 
-## §6 — Suggested sibling sequencing
+## §6 — Suggested sibling sequencing (historical — wave 1 followed this order)
 
 1. core agents first (rows 1,2,5,6,7,8 — no cross-crate deps; row 2's new
    module needs no FFI hotspot touch).
@@ -305,3 +306,21 @@ format's non-overlapping precision matrix (parked as `mpv-diverges`).
    change keeps `cargo check --workspace --all-targets
    --features linux-vaapi-vulkan,libplacebo` green + `cargo xtask
    check-header` green (no ABI change expected from any row here).
+
+## §7 — Wave-1 landing record (2026-10-11)
+
+Wave 1 executed per §6. Landed vs ledger:
+
+| Row | Status |
+|---|---|
+| 1 json, 5 linked_list, 6 timer, 7 format, 8 paths | LANDED as `core/tests/mpv_ports_{json,collections,clock,format,paths}.rs` (22 tests) |
+| 3 chmap, 9 swresample | LANDED as `audio/tests/mpv_{chmap,swresample}.rs` (+ pre-existing `mpv_language.rs` subset); chmap as behaviour model over channel counts, AVChannelLayout loops cut per header |
+| 4 file_loading, 10 options, 11 lifetime, 21 lavfi_complex, 12 track_selection | LANDED as `ffi/tests/c/mpv_*.c` (98 static CHECK sites; all `run.sh` binaries green). Row 21 landed as input-side port (documented override of its NO verdict); row 12 with real `track-list` rows 18/23 since kinds 16–17 |
+| 17 img_format, 18 repack | LANDED as `decode/tests/mpv_{img_format,repack}.rs` (ffmpeg-gated tables; execution override of their NO verdicts, audit-blessed) |
+| 2 language | MODULE LANDED-unmerged (`agent/lang`: `core/src/lang.rs`, full tables, inline tests). File-form `core/tests/mpv_ports_language.rs` still missing — see `TODO.md` NEXT 2a |
+| 13 sdh_filter, 14 codepoint_width | PARKED specs, no files (unchanged) |
+| 15 avio_crypto, 16 gl_video, 19 scale_sws, 20 scale_zimg, 22 encode | NOT ported, standing (§5) |
+
+Leftovers (all headless, none hotspot-touching): row-2 file-form test,
+row-4 README equivalence note, row-12a `run.sh` §3b fixture-matrix recipe.
+Tracked in `TODO.md` NEXT 2.
