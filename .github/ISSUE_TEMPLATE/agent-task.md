@@ -9,7 +9,7 @@ labels: [agent-task]
 ## Scope (non-overlapping files)
 
 <!-- List exact files/dirs. Check docs/13-parallel-agents.md ownership table.
-Hotspots (ffi/src/lib.rs, ffi/src/playback.rs, engine.h) must be sequenced. -->
+Hotspots (ffi/src/lib.rs, ffi/src/playback.rs, engine.h, core/src/property.rs, core/src/params.rs) must be sequenced. -->
 
 ## Plan reference
 

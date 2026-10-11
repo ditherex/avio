@@ -41,7 +41,7 @@ code, compile/link-verified only · **DESIGNED** = architecture fixed, not coded
 |---|---|---|
 | VAAPI → Vulkan (`VASurfaceID`→DRM fd→`VK_EXT_external_memory_dma_buf`) | **COMPILE** | `interop/src/linux_vaapi_vulkan.rs` (488 ln) — never runtime-validated |
 | NVDEC → Vulkan (CUDA ext-memory fast path) | **NOT STARTED** | skeleton (Phase 5) |
-| D3D11VA → D3D11/D3D12 (native) | **NOT STARTED** | skeleton (Phase 4) |
+| D3D11VA → D3D11/D3D12 (native) | **COMPILE (device 1a+1a′)** | `gpu-d3d/src/device.rs` real device creation + lock/format/FL11.0 gates + `device_tests.rs`; swapchain/frame/import/converter pending per `docs/21` tracks A–C; runtime-unverified (no Windows box here) |
 | D3D11VA → Vulkan (NT shared handle) | **NOT STARTED** | skeleton (Phase 4) |
 | VideoToolbox → Metal (CVPixelBuffer→IOSurface→MTLTexture) | **NOT STARTED** | skeleton (Phase 3) |
 
@@ -60,7 +60,7 @@ code, compile/link-verified only · **DESIGNED** = architecture fixed, not coded
 | 1 — Linux/Vulkan vertical slice | **COMPILE** | `gpu-vulkan/`+interop+render+present all real code; "play a file in a window" NOT achieved (headless VM) |
 | 2 — Composite into UI | **PARTIAL** | C-ABI `VkImage` handoff done + headless-verified; real webcore-compositor integration not done |
 | 3 — macOS/Metal | NOT STARTED | skeleton |
-| 4 — Windows/D3D | NOT STARTED | skeleton |
+| 4 — Windows/D3D | **PARTIAL (device)** | 1a+1a′ merged (device creation + gates, headless); Pixels 0–2 + interim audio pending per `docs/19`/`docs/21` |
 | 5 — NVDEC fast path | NOT STARTED | |
 | 5 — HDR pass-through correctness | **COMPILE** | AV→PL colour mapping verified vs mpv; tone-mapping runtime-unverified |
 | 5 — Subtitle rendering | **DESIGNED** | `docs/10-subtitle-design.md` (libass lifecycle, render-thread ownership, BGRA overlay); no code yet |

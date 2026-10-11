@@ -218,3 +218,17 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     Sync 1µs flake fixed on main (5 ms bands, 5/5 + full workspace) to unblock
     `verify.ps1` green on rebase. Next: `agent/d3d11-phase4` per
     `docs/19-d3d11-first-pixels.md` (first pixels, H.264 native path).
+21. D3D11 phase4 merged (`agent/d3d11-phase4`, steps 1a+1a′, 2026-10-11):
+    real `D3D11CreateDevice` in `gpu-d3d/src/device.rs` (explicit FL 11.0,
+    AddRef-adopt rule, `CheckFormatSupport` fail-closed, device lock +
+    FFmpeg lock callbacks, SINGLETHREADED reject) + `device_tests.rs`
+    (343 ln); `docs/20-d3d11-windows-traps.md` (five measured wrong
+    assumptions) is now mandatory pre-read for Windows code (root
+    AGENTS.md item 7); `docs/21-d3d11-parallel-plan.md` (tracks A–D to
+    end-to-end windowed H.264 + interim cpal audio); `docs/19`
+    Pixel-2 refinements (copy-default mpv-verified, zero-copy
+    non-negotiable per principle 4, visual proof = PNG artifact +
+    transcript). Branch hygiene: all agent branches verified
+    merged/contained and deleted — only `main` remains locally and on
+    remote; workspace-root zips removed. Next: tracks A+B+D parallel,
+    then C (converter + FFI wiring + Pixels 1–2).

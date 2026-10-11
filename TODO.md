@@ -26,7 +26,9 @@
 ## IN PROGRESS
 
 - Windows setup: `agent/windows-setup` MERGED (build + `run.ps1` C matrix 470/472, accounting resolved via the `eof.c` pipe branch).
-  Next: `agent/d3d11-phase4` executes `docs/19-d3d11-first-pixels.md` (1a/1a' merged) via the parallel plan `docs/21-d3d11-parallel-plan.md` (tracks A–D: swapchain, import, converter+wiring, interim audio).
+- D3D11 phase4: `agent/d3d11-phase4` MERGED (1a+1a′: real `D3D11CreateDevice` + lock/format/FL11.0 gates + `device_tests.rs`; traps doc `docs/20` now mandatory pre-read).
+  Next: tracks A–D per `docs/21-d3d11-parallel-plan.md` (A swapchain+Pixel 0, B frames+import, C converter+FFI wiring+Pixels 1–2, D interim cpal audio); Pixel-2 refinements landed (`docs/19`: copy-default mpv-verified, zero-copy non-negotiable, proof = PNG artifact + transcript).
+- Branch hygiene 2026-10-11: all agent branches verified merged/contained and deleted — only `main` remains locally and on remote; workspace-root zips removed (copies in `attached_assets/`).
 - Tier-1 next (`docs/14` steps 3–4): VAAPI readback arm (`interop/src/linux_vaapi_vulkan.rs` + per-frame fallback in `ffi/src/playback.rs`) → probing middle slot (`ffi/src/lib.rs`). Steps 5–7 OS-gated after.
 - Claim via `.github/ISSUE_TEMPLATE/agent-task.md` before starting new work.
 
@@ -34,11 +36,11 @@
 
 1. **FFI soundness hardening (own branch, own review — NOT inside setup slices).** Reviewer findings from the Windows-setup wave, verified headline first: `ffi/src/lib.rs:13` documents panic-catching but `ffi/` has zero `catch_unwind` (only two in `decode/src/demux.rs`); since Rust 1.81 escape aborts the host and profiles keep default unwind, `catch_unwind` works once added — never set `panic = "abort"` without revisiting the contract; `engine_seek`/`engine_wait_event` need finite-and-range validation (`Duration::from_secs_f64` panics on NaN/negative/INF); zero-initialize the event union; `handle_seek_flush` drain may swallow `EndOfStream` (seek-near-EOF parks in Playing); `unsafe impl Send for OutputFrame` SAFETY comment false on `SendError` path; 63/64 event-union bytes uninitialized per `wait_event`; `engine_create` ignores backend/device args (stale Phase-0 TODO). Order: panic contract first (soundness), then EOF-swallow + Send, then the rest. Gating flake FIXED: `core/src/sync.rs` live-clock asserts now use 5 ms bands (proven 5/5 + full workspace); CI Phase 4 unblocked on this item.
 2. **Tier-1 steps 3–4, `docs/14` (Linux, VM-testable)** — steps 1–2 DONE (merged): `CpuFrame` carrier → upload entry. Next: VAAPI readback (`interop/src/linux_vaapi_vulkan.rs` + per-frame fallback in `ffi/src/playback.rs`) → probing middle slot (`ffi/src/lib.rs`, `ffi/src/playback.rs`). Headless tests per `14` §10.3–10.5.
-1. **Test-ledger leftovers, `docs/17`** — DONE this wave (`agent/lang`: file-form `core/tests/mpv_ports_language.rs` + audio rewire; `agent/ledger`: README row-4 note + `run.sh` §3b matrix, full C matrix 10/10 green). No open ledger file work.
-2. **Tier-1 rows, `docs/14` steps 5–7 (OS-gated, parallel)** — D3D staging (`interop/src/windows_d3d11va_d3d.rs`), VT lock (`interop/src/macos_videotoolbox_metal.rs`), NVDEC copy (`interop/src/linux_nvdec_vulkan.rs`). One row per agent, each with its `gpu-*` backend owner.
-3. **Lavapipe runtime validation (`docs/05-next-steps.md` Step 3)** — needs a machine with a software-Vulkan ICD; unblocks frame-pool 2C. One-agent-sized, hardware-gated.
-4. **Platform backends (Phases 3–4)** — Metal present (`gpu-metal/`), D3D present (`gpu-d3d/`), then Phase 2 compositor wiring on real hardware. One backend per agent.
-5. **1.0 freeze** — criteria in `docs/12-master-plan-0-6.md` Part 1 (stable shape ×2 releases, ≥2 platforms, no headless-testable gaps, frozen errors, compositor consumer builds). Coordinator-owned.
+3. **Test-ledger leftovers, `docs/17`** — DONE this wave (`agent/lang`: file-form `core/tests/mpv_ports_language.rs` + audio rewire; `agent/ledger`: README row-4 note + `run.sh` §3b matrix, full C matrix 10/10 green). No open ledger file work.
+4. **Tier-1 rows, `docs/14` steps 5–7 (OS-gated, parallel)** — D3D staging (`interop/src/windows_d3d11va_d3d.rs`), VT lock (`interop/src/macos_videotoolbox_metal.rs`), NVDEC copy (`interop/src/linux_nvdec_vulkan.rs`). One row per agent, each with its `gpu-*` backend owner.
+5. **Lavapipe runtime validation (`docs/05-next-steps.md` Step 3)** — needs a machine with a software-Vulkan ICD; unblocks frame-pool 2C. One-agent-sized, hardware-gated.
+6. **Platform backends (Phases 3–4)** — Metal present (`gpu-metal/`), D3D present (`gpu-d3d/`), then Phase 2 compositor wiring on real hardware. One backend per agent.
+7. **1.0 freeze** — criteria in `docs/12-master-plan-0-6.md` Part 1 (stable shape ×2 releases, ≥2 platforms, no headless-testable gaps, frozen errors, compositor consumer builds). Coordinator-owned.
 
 ## NEVER (per `docs/04-decisions.md` — reopen there with new evidence, not in code)
 

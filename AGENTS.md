@@ -96,7 +96,9 @@ cargo xtask check-header  # must be green before stopping
    reading of the headers, plus the PowerShell and testing traps on this box.
    Five D3D assumptions in this repo were wrong until measured on real
    hardware. If a fact you need is not in that doc, measure it with a
-   throwaway probe rather than inferring it.
+   throwaway probe rather than inferring it. First-pixels plan:
+   `docs/19-d3d11-first-pixels.md`; parallel execution plan (tracks A–D):
+   `docs/21-d3d11-parallel-plan.md`.
 
 ## Session discipline (every session, no exceptions)
 
@@ -117,9 +119,10 @@ cargo xtask check-header  # must be green before stopping
   smallest first. See `docs/13-parallel-agents.md`.
 - Scope tasks to non-overlapping files (see ownership table there). Hotspots
   requiring sequencing: `ffi/src/lib.rs`, `ffi/include/engine.h`,
-  `ffi/src/playback.rs`, `core/src/property.rs`.
+  `ffi/src/playback.rs`, `core/src/property.rs`, `core/src/params.rs`.
 - Claim work via a GitHub issue (`.github/ISSUE_TEMPLATE/agent-task.md`);
-  open a PR with the verification table filled (`PULL_REQUEST_TEMPLATE.md`).
+  open a PR with the verification table filled
+  (`.github/PULL_REQUEST_TEMPLATE.md`).
   No direct pushes to `main`.
 - Never commit secrets, `*.mp4/*.mkv/*.webm` fixtures, `target/`, or the
   machine-specific `.cargo/config.toml` (all gitignored).

@@ -15,7 +15,7 @@ Without the feature every call returns `GpuError::NotBuilt` — stub builds stay
 
 - Ideal parallel split: one backend crate per agent (`docs/13-parallel-agents.md`) — this crate vs `gpu-d3d/` vs `gpu-metal/`.
 - `ash` + `gpu-allocator` are wired (`VulkanDevice` owns the `Allocator`) — yet frame-pool reuse (Step 2C) is still NOT STARTED; crates don't do the work (`docs/04-decisions.md`).
-- `VkImage` release contract: `UNDEFINED` layout + no semaphore (`render/src/pipeline.rs:259-269`, `docs/14` §6).
+- `VkImage` release contract: `UNDEFINED` layout + no semaphore (`render/src/pipeline.rs`:~348 doc, ~413–419 code; `docs/14` §6).
 
 ## Do NOT do here
 

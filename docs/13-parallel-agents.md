@@ -13,7 +13,7 @@ compiles but disagrees at runtime. This doc is the coordination infrastructure.
 3. **Merge sequentially, smallest first.** Rebase onto `main` before opening
    the PR; one PR merges at a time.
 4. **Evidence before merge.** Every PR fills the verification table in
-   `PULL_REQUEST_TEMPLATE.md` with real command output. No log, no merge.
+   `.github/PULL_REQUEST_TEMPLATE.md` with real command output. No log, no merge.
 5. **Claim work via an issue.** One issue per task
    (`.github/ISSUE_TEMPLATE/agent-task.md`). Comment `/claim` semantics: assign
    yourself, push only to your `agent/<topic>` branch. No direct pushes to `main`.
