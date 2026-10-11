@@ -72,13 +72,17 @@ pub enum AsyncOp {
 /// session-less `time-pos` after `playlist-clear`).
 ///
 /// Mirrors the sync channels: DOUBLE kinds read `-1.0` (the
-/// `engine_get_property` unavailable sentinel), FLAG kinds read `false`, and
-/// STRING kinds read `""`.
+/// `engine_get_property` unavailable sentinel), FLAG kinds read `false`,
+/// STRING kinds read `""` — and NODE kinds read `""` too (there is no NODE
+/// image in [`PropertyValue`]; the reply's nonzero error status carries the
+/// truth and the flattening renders the empty string beside its `-1.0`
+/// sentinel, exactly like a failed STRING read).
 pub fn unavailable_placeholder(kind: PropertyKind) -> PropertyValue {
     match kind.format() {
         crate::property::PropertyFormat::String => PropertyValue::String(String::new()),
         crate::property::PropertyFormat::Flag => PropertyValue::Flag(false),
         crate::property::PropertyFormat::Double => PropertyValue::Double(-1.0),
+        crate::property::PropertyFormat::Node => PropertyValue::String(String::new()),
     }
 }
 

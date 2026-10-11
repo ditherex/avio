@@ -31,9 +31,10 @@ use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 
 use engine_core::{
-    EngineError, EngineNode as CoreNode, EventBus, LogLevel, LogRegistry, MediaInfo,
-    PlaybackParams, PlaybackState, PlaylistQueue, PropertyFormat, PropertyKind, PropertyRegistry,
-    PropertyValue,
+    chapters_to_node, tracks_to_node, ChapterInfo as CoreChapterInfo, EngineError,
+    EngineNode as CoreNode, EventBus, LogLevel, LogRegistry, MediaInfo, PlaybackParams,
+    PlaybackState, PlaylistQueue, PropertyFormat, PropertyKind, PropertyRegistry, PropertyValue,
+    TrackInfo as CoreTrackInfo, TrackKind as CoreTrackKind,
 };
 use engine_core::{AsyncOp, AsyncRequest, AsyncRequestTable, unavailable_placeholder};
 use engine_core::protocols::{
@@ -242,10 +243,21 @@ impl EngineCtx {
         let duration_us = self.session.as_ref().and_then(|s| s.duration_us);
         let state = *self.state.lock();
         let params = self.params.lock().clone();
-        let changes = self
-            .properties
-            .lock()
-            .pump(&self.clock, &state, duration_us, &params, Some(&self.playlist));
+        // Authoritative media view for the list/count observers: the loaded
+        // snapshot, or an empty stand-in when no file is loaded (mpv reports
+        // empty chapter/track lists when idle, so a pre-load observer's
+        // initial event reads 0.0 rather than staying silent). The render
+        // thread never calls this — it pumps with `None` (no view, skip).
+        let no_file = MediaInfo::default();
+        let media_view = self.media.as_ref().unwrap_or(&no_file);
+        let changes = self.properties.lock().pump(
+            &self.clock,
+            &state,
+            duration_us,
+            &params,
+            Some(&self.playlist),
+            Some(media_view),
+        );
         for change in changes {
             self.event_bus
                 .push(engine_core::EngineEvent::PropertyChanged {
@@ -260,6 +272,9 @@ impl EngineCtx {
     /// unavailable (unknown name, no session for position/duration, or a
     /// string-typed property — those are not double-readable and return
     /// `None` here; read them via [`EngineCtx::property_typed`]).
+    /// NODE-typed properties (`chapter-list`/`track-list`) read here as
+    /// their entry count (mpv's `…/count` sub-paths); `track-count` is the
+    /// same scalar as a directly observable DOUBLE kind.
     fn property(&self, name: &str) -> Option<f64> {
         let kind = PropertyKind::from_name(name)?;
         if kind.format() == PropertyFormat::String {
@@ -278,6 +293,7 @@ impl EngineCtx {
             duration_us,
             &self.params.lock(),
             &self.playlist,
+            self.media.as_ref(),
         ))
     }
 
@@ -301,6 +317,43 @@ impl EngineCtx {
             self.media.as_ref(),
             &self.playlist,
         )
+    }
+
+    /// NODE value of any property (mpv `mpv_get_property` with
+    /// `MPV_FORMAT_NODE` semantics: every property is node-readable).
+    /// `None` exactly when the name is unknown or the value is unavailable
+    /// (no session for position/duration — the [`EngineCtx::property_typed`]
+    /// gate, reused here).
+    ///
+    /// * `chapter-list` / `track-list` build their array-of-maps from the
+    ///   session media snapshot ([`chapters_to_node`] / [`tracks_to_node`]);
+    ///   no file loaded ⇒ empty array (mpv returns empty lists when idle,
+    ///   not `M_PROPERTY_UNAVAILABLE`).
+    /// * Every other kind maps through its typed scalar image
+    ///   (`Double`→`Double`, `Flag`→`Flag`, `String`→`String` — the
+    ///   [`CoreNode::from`] total conversion).
+    ///
+    /// The caller (`engine_get_property_node`) snapshots into this owned tree
+    /// first, then malloc-fills the out-node — one threading model: the
+    /// snapshot is a plain clone of calling-thread-owned `media`, no new
+    /// threads, no locks beyond the existing `state`/`params` borrows.
+    fn property_node(&self, name: &str) -> Option<CoreNode> {
+        let kind = PropertyKind::from_name(name)?;
+        match kind {
+            PropertyKind::ChapterList => Some(chapters_to_node(
+                self.media
+                    .as_ref()
+                    .map(|m| m.chapters.as_slice())
+                    .unwrap_or(&[]),
+            )),
+            PropertyKind::TrackList => Some(tracks_to_node(
+                self.media
+                    .as_ref()
+                    .map(|m| m.tracks.as_slice())
+                    .unwrap_or(&[]),
+            )),
+            _ => self.property_typed(name).map(CoreNode::from),
+        }
     }
 
     /// String value of any property (mpv `M_PROPERTY_GET_STRING` semantics:
@@ -328,8 +381,13 @@ impl EngineCtx {
     ///   lives in mpv's OSD *template*, not the property string).
     /// * `speed` → trimmed `%.4f` (mpv `pretty_print_double`).
     /// * `mute` → `"yes"`/`"no"`; `state` → lowercase state name
-    ///   (`"playing"`, …); strings pass through; `playlist-pos`/`count` render
-    ///   as integers via [`stringify_double`].
+    ///   (`"playing"`, …); strings pass through; `playlist-pos`/`count` and
+    ///   `track-count` render as integers via [`stringify_double`].
+    /// * `chapter-list`/`track-list` (NODE) have no OSD string here (`None`):
+    ///   mpv's PRINT for these is a multi-line human dump with selection
+    ///   styling (`command.c:1094-1127`, `2280-2326`) — out of scope for a
+    ///   display-prettified scalar; read the tree via
+    ///   `engine_get_property_node`.
     /// * `None` exactly when the value is unavailable (unknown name, no
     ///   session for position/duration, unknown duration, absent backing
     ///   value for string properties).
@@ -352,6 +410,7 @@ impl EngineCtx {
                     duration_us,
                     &params,
                     &self.playlist,
+                    self.media.as_ref(),
                 );
                 Some(format_osd_time(v))
             }
@@ -363,6 +422,7 @@ impl EngineCtx {
                     duration_us,
                     &params,
                     &self.playlist,
+                    self.media.as_ref(),
                 );
                 if v < 0.0 {
                     None
@@ -378,6 +438,7 @@ impl EngineCtx {
                     duration_us,
                     &params,
                     &self.playlist,
+                    self.media.as_ref(),
                 ) as c_int;
                 Some(
                     match code {
@@ -405,7 +466,7 @@ impl EngineCtx {
                 PropertyValue::String(s) => Some(s),
                 _ => None,
             },
-            PropertyKind::PlaylistPos | PropertyKind::PlaylistCount => {
+            PropertyKind::PlaylistPos | PropertyKind::PlaylistCount | PropertyKind::TrackCount => {
                 Some(stringify_double(engine_core::value_for(
                     kind,
                     &self.clock,
@@ -413,8 +474,11 @@ impl EngineCtx {
                     duration_us,
                     &params,
                     &self.playlist,
+                    self.media.as_ref(),
                 )))
             }
+            // NODE lists: no OSD scalar (see doc above).
+            PropertyKind::ChapterList | PropertyKind::TrackList => None,
         }
     }
 
@@ -464,7 +528,7 @@ impl EngineCtx {
                     e.c_code()
                 }
             },
-            PropertyFormat::String => {
+            PropertyFormat::String | PropertyFormat::Node => {
                 let e =
                     EngineError::NotFound(format!("property '{name}' is read-only"));
                 self.set_error(&e);
@@ -1055,13 +1119,20 @@ pub const ENGINE_PROPERTY_AUDIO_CODEC: i32 = 12; // mpv `audio-codec`
 // --- new in ABI 0.7 (playlist scalars; `PropertyKind::PlaylistPos/PlaylistCount`) ---
 pub const ENGINE_PROPERTY_PLAYLIST_POS: i32 = 13; // mpv `playlist-pos`
 pub const ENGINE_PROPERTY_PLAYLIST_COUNT: i32 = 14; // mpv `playlist-count`
+// --- 0.8-candidate (chapter/track lists; `PropertyKind::ChapterList/TrackList/TrackCount`) ---
+// Additive only: no struct breaks, no version bump (`ENGINE_API_VERSION` stays
+// 0.7 until the 0.8 cut — a coordinator decision, not this slice).
+pub const ENGINE_PROPERTY_CHAPTER_LIST: i32 = 15; // mpv `chapter-list` (NODE)
+pub const ENGINE_PROPERTY_TRACK_LIST: i32 = 16; // mpv `track-list` (NODE)
+pub const ENGINE_PROPERTY_TRACK_COUNT: i32 = 17; // mpv `track-list/count` (DOUBLE)
 
 /// Declared value type of a property (mpv `mpv_format` analog, scoped to
-/// ABI 0.7).
+/// ABI 0.7 plus the 0.8-candidate chapter/track lists).
 ///
-/// `INT64`/`NODE` are reserved for the 0.8 playlist/track-list work and
-/// have no producers yet; `OSD_STRING` is reserved for display-prettified
-/// strings (parity verified on a real file later).
+/// `INT64` is still reserved (no producers yet); `NODE` is produced by the
+/// chapter/track lists and read via `engine_get_property_node`;
+/// `OSD_STRING` is reserved for display-prettified strings (parity verified
+/// on a real file later).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineFormat {
@@ -1086,6 +1157,7 @@ fn format_to_c(format: PropertyFormat) -> engine_format_t {
         PropertyFormat::Double => EngineFormat::Double,
         PropertyFormat::Flag => EngineFormat::Flag,
         PropertyFormat::String => EngineFormat::String,
+        PropertyFormat::Node => EngineFormat::Node,
     }
 }
 
@@ -1901,14 +1973,23 @@ impl EngineCtx {
             .find(|s| !s.is_video)
             .and_then(|s| s.codec_name.clone());
 
-        // Container format name + metadata tags for the 0.6 string properties.
-        // `VideoDecoder` owns the decode demuxer and exposes only its streams, so
-        // a second short-lived metadata-only `Demuxer` open reads
-        // `iformat->name` + `metadata` without touching the decode path (kept out
-        // of `decode/src/decoder.rs`, which is owned by another workstream). A
-        // metadata-open failure degrades to `None`/empty — filename/path/codecs
-        // above still work.
-        let (format_name, tags) = match engine_decode::demux::Demuxer::open(
+        // Container format name + metadata tags for the 0.6 string properties,
+        // plus the chapter/track snapshots for the 0.8-candidate list
+        // properties. `VideoDecoder` owns the decode demuxer and exposes only
+        // its streams, so a second short-lived metadata-only `Demuxer` open
+        // reads `iformat->name` + `metadata` + `chapters` + `tracks` without
+        // touching the decode path (kept out of `decode/src/decoder.rs`, which
+        // is owned by another workstream). A metadata-open failure degrades to
+        // `None`/empty — filename/path/codecs above still work, and the lists
+        // read empty (mpv-idle parity). Custom-protocol URLs degrade the same
+        // way (the metadata open is plain-file; the S12b AVIO bridge serves
+        // the decode demuxer only).
+        let (format_name, tags, chapters, tracks): (
+            Option<String>,
+            Vec<(String, String)>,
+            Vec<CoreChapterInfo>,
+            Vec<CoreTrackInfo>,
+        ) = match engine_decode::demux::Demuxer::open(
             path,
             engine_decode::HwAccelKind::Software,
             Arc::new(AtomicBool::new(false)),
@@ -1916,8 +1997,10 @@ impl EngineCtx {
             Ok(meta) => (
                 meta.format_name().map(str::to_owned),
                 meta.tags().to_vec(),
+                meta.chapters().iter().map(chapter_info_from).collect(),
+                meta.tracks().iter().map(track_info_from).collect(),
             ),
-            Err(_) => (None, Vec::new()),
+            Err(_) => (None, Vec::new(), Vec::new(), Vec::new()),
         };
         self.media = Some(MediaInfo {
             path: path.to_owned(),
@@ -1925,6 +2008,8 @@ impl EngineCtx {
             tags,
             video_codec,
             audio_codec,
+            chapters,
+            tracks,
         });
 
         // S9: `on_preloaded` fires after stream/codec probing, before the
@@ -2061,6 +2146,35 @@ impl EngineCtx {
         // pos → -1, count → 0 fire for observers.
         self.flush_properties();
         0
+    }
+}
+
+/// Map a decode-layer chapter to its core mirror (field-by-field: `core`
+/// must not depend on `decode` — see the `core/src/node.rs` mapping note).
+fn chapter_info_from(c: &engine_decode::demux::ChapterEntry) -> CoreChapterInfo {
+    CoreChapterInfo {
+        id: c.id,
+        title: c.title.clone(),
+        start_us: c.start_us,
+        end_us: c.end_us,
+    }
+}
+
+/// Map a decode-layer track to its core mirror (same no-dependency rule).
+/// There is no title to map: `TrackEntry` carries index/kind/codec/language
+/// only — mpv's per-track `title` comes from stream tags this layer does not
+/// plumb, so the NODE entries expose no `"title"` key (reported, not
+/// invented).
+fn track_info_from(t: &engine_decode::demux::TrackEntry) -> CoreTrackInfo {
+    CoreTrackInfo {
+        index: t.index,
+        kind: match t.kind {
+            engine_decode::demux::TrackKind::Audio => CoreTrackKind::Audio,
+            engine_decode::demux::TrackKind::Video => CoreTrackKind::Video,
+            engine_decode::demux::TrackKind::Subtitle => CoreTrackKind::Subtitle,
+        },
+        codec: t.codec_name.clone(),
+        lang: t.language.clone(),
     }
 }
 
@@ -2285,6 +2399,7 @@ pub unsafe extern "C" fn engine_position(ctx: *const EngineCtx) -> c_double {
         session.duration_us,
         &ctx.params.lock(),
         &ctx.playlist,
+        ctx.media.as_ref(),
     )
 }
 
@@ -2305,6 +2420,7 @@ pub unsafe extern "C" fn engine_duration(ctx: *const EngineCtx) -> c_double {
         session.duration_us,
         &ctx.params.lock(),
         &ctx.playlist,
+        ctx.media.as_ref(),
     )
 }
 
@@ -2323,6 +2439,7 @@ pub unsafe extern "C" fn engine_state(ctx: *const EngineCtx) -> c_int {
         None,
         &ctx.params.lock(),
         &ctx.playlist,
+        ctx.media.as_ref(),
     ) as c_int
 }
 
@@ -2330,11 +2447,16 @@ pub unsafe extern "C" fn engine_state(ctx: *const EngineCtx) -> c_int {
 ///
 /// Supported names: `"position"` / `"time-pos"`, `"duration"`, `"state"`,
 /// `"volume"`, `"speed"` / `"playback-speed"`, `"mute"`,
-/// `"playlist-pos"`, `"playlist-count"`.
+/// `"playlist-pos"`, `"playlist-count"`, `"chapter-list"`, `"track-list"`,
+/// `"track-count"`.
 ///
 /// String-typed properties (`"filename"`, `"path"`, `"media-title"`,
 /// `"format"`, `"video-codec"`, `"audio-codec"`) are NOT double-readable:
 /// they report -1.0 here — read them with `engine_get_property_string`.
+/// NODE-typed properties (`"chapter-list"`, `"track-list"`) read here as
+/// their entry count (mpv's `…/count` sub-paths); `"track-count"` is the same
+/// scalar as a directly observable DOUBLE kind. Full trees come from
+/// `engine_get_property_node`.
 ///
 /// Returns the value on success, or -1.0 when the property is unavailable
 /// (null ctx, null/unparseable name, no file loaded for position/duration,
@@ -2373,9 +2495,15 @@ pub unsafe extern "C" fn engine_get_property(
 /// is one of: `"position"` / `"time-pos"`, `"duration"`, `"state"`,
 /// `"volume"`, `"speed"` / `"playback-speed"`, `"mute"`, `"filename"`,
 /// `"path"`, `"media-title"`, `"format"`, `"video-codec"`, `"audio-codec"`,
-/// `"playlist-pos"`, `"playlist-count"`.
+/// `"playlist-pos"`, `"playlist-count"`, `"chapter-list"`, `"track-list"`,
+/// `"track-count"`.
 /// String-typed properties observe as a constant 0.0 placeholder (events stay
-/// `f64`); read their text with `engine_get_property_string`. The observer receives an
+/// `f64`); read their text with `engine_get_property_string`. NODE-typed
+/// properties (`chapter-list`/`track-list`) observe as their entry count —
+/// the scalar mpv exposes as the `…/count` sub-paths — so a length change
+/// fires; same-length content swaps do not (compare the NODE for identity).
+/// `track-count` is the directly observable DOUBLE form of that scalar.
+/// The observer receives an
 /// initial event with the current value, then an event on every subsequent
 /// change. Events are delivered over the same bounded bus as `engine_wait_event`.
 ///
@@ -2669,13 +2797,18 @@ pub unsafe extern "C" fn engine_get_property_format(
 /// String value of any property (mpv `mpv_get_property_string`,
 /// `player/client.c:1493` analog).
 ///
-/// DOUBLE → decimal, FLAG → `"yes"`/`"no"`, STRING → passthrough. On success
-/// writes a `libc::malloc`'d NUL-terminated string to `*out`; the caller must
-/// free it with `engine_free()`.
+/// DOUBLE → decimal, FLAG → `"yes"`/`"no"`, STRING → passthrough. NODE-typed
+/// properties (`chapter-list`/`track-list`) have no string image — like mpv's
+/// per-format read rules, each channel reads its own family: they report
+/// `-5` here, directing to `engine_get_property_node` (their entry count is
+/// available on the double channel as `track-count` / the list counts).
+/// On success writes a `libc::malloc`'d NUL-terminated string to `*out`; the
+/// caller must free it with `engine_free()`.
 ///
 /// Returns 0 on success, or a negative error code:
-///   -5  ENGINE_ERR_INVALID_STATE  (null/unparseable name, null out, or no
-///                                  file loaded for file-backed properties)
+///   -5  ENGINE_ERR_INVALID_STATE  (null/unparseable name, null out, no file
+///                                  loaded for file-backed properties, or a
+///                                  NODE-typed property read as string)
 ///   -6  ENGINE_ERR_NOT_FOUND      (unknown property name)
 /// -100  null ctx, or OOM
 #[no_mangle]
@@ -2701,10 +2834,14 @@ pub unsafe extern "C" fn engine_get_property_string(
         }
     };
     let Some(value) = ctx.property_string(name) else {
-        let e = if PropertyKind::from_name(name).is_none() {
-            EngineError::NotFound(format!("unknown property '{name}'"))
-        } else {
-            EngineError::InvalidState(format!("property '{name}' unavailable (no file loaded)"))
+        let e = match PropertyKind::from_name(name) {
+            None => EngineError::NotFound(format!("unknown property '{name}'")),
+            Some(kind) if kind.format() == PropertyFormat::Node => EngineError::InvalidState(
+                format!("property '{name}' is NODE-typed (read it with engine_get_property_node)"),
+            ),
+            Some(_) => EngineError::InvalidState(format!(
+                "property '{name}' unavailable (no file loaded)"
+            )),
         };
         ctx.set_error(&e);
         return e.c_code();
@@ -2747,12 +2884,14 @@ pub unsafe extern "C" fn engine_get_property_string(
 ///   (`"playing"`, …); strings pass through; `playlist-pos`/`count` render as
 ///   integers.
 /// * Unavailable values (no file for position/duration, unknown duration,
-///   absent string backing) are errors (`-5`), like mpv's
+///   absent string backing, NODE-typed properties — read those with
+///   `engine_get_property_node`) are errors (`-5`), like mpv's
 ///   `M_PROPERTY_UNAVAILABLE` — never fabricated stamps.
 ///
 /// Returns 0 on success, or a negative error code:
-///   -5  ENGINE_ERR_INVALID_STATE  (null/unparseable name, null out, or
-///                                  unavailable value)
+///   -5  ENGINE_ERR_INVALID_STATE  (null/unparseable name, null out,
+///                                  unavailable value, or a NODE-typed
+///                                  property read as OSD string)
 ///   -6  ENGINE_ERR_NOT_FOUND      (unknown property name)
 /// -100  null ctx, or OOM
 #[no_mangle]
@@ -2778,10 +2917,14 @@ pub unsafe extern "C" fn engine_get_property_osd_string(
         }
     };
     let Some(value) = ctx.property_osd_string(name) else {
-        let e = if PropertyKind::from_name(name).is_none() {
-            EngineError::NotFound(format!("unknown property '{name}'"))
-        } else {
-            EngineError::InvalidState(format!("property '{name}' unavailable (no file loaded)"))
+        let e = match PropertyKind::from_name(name) {
+            None => EngineError::NotFound(format!("unknown property '{name}'")),
+            Some(kind) if kind.format() == PropertyFormat::Node => EngineError::InvalidState(
+                format!("property '{name}' is NODE-typed (read it with engine_get_property_node)"),
+            ),
+            Some(_) => EngineError::InvalidState(format!(
+                "property '{name}' unavailable (no file loaded)"
+            )),
         };
         ctx.set_error(&e);
         return e.c_code();
@@ -2799,13 +2942,73 @@ pub unsafe extern "C" fn engine_get_property_osd_string(
     0
 }
 
+/// NODE value of any property (mpv `mpv_get_property` with `MPV_FORMAT_NODE`,
+/// `client.h:1134` analog — the read side of the S5/S6 NODE contract).
+///
+/// Every property is node-readable: scalars map through their natural image
+/// (`Double`→`DOUBLE`, `Flag`→`FLAG`, `String`→`STRING`) and
+/// `chapter-list`/`track-list` produce their array-of-maps
+/// (`chapters_to_node` / `tracks_to_node` key layouts); no file loaded ⇒
+/// empty arrays (mpv returns empty lists when idle). `track-count` reads as
+/// its `DOUBLE` scalar.
+///
+/// `*out` is fully overwritten (never read — safe on caller stack garbage)
+/// with `libc::malloc`'d allocations; release with
+/// `engine_free_node_contents` (the S6 uniform rule — the 0.6
+/// `engine_get_property_string` precedent, `ffi/src/lib.rs:malloc_cstring`).
+/// On error `*out` is reset to `NONE` (mpv: "may be left as an empty node").
+/// Do not call from inside the S7 wakeup C callback (no ABI calls there).
+///
+/// Returns 0 on success, or a negative error code:
+///   -5  ENGINE_ERR_INVALID_STATE  (null/unparseable name, null out, or no
+///                                  file loaded for file-backed scalars)
+///   -6  ENGINE_ERR_NOT_FOUND      (unknown property name)
+/// -100  null ctx, or OOM
+#[no_mangle]
+pub unsafe extern "C" fn engine_get_property_node(
+    ctx: *const EngineCtx,
+    property_name: *const c_char,
+    out: *mut EngineNodeC,
+) -> c_int {
+    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+        return -100;
+    };
+    if property_name.is_null() || out.is_null() {
+        let e = EngineError::InvalidState("null property name or out pointer".into());
+        ctx.set_error(&e);
+        return e.c_code();
+    }
+    let name = match unsafe { CStr::from_ptr(property_name) }.to_str() {
+        Ok(n) => n,
+        Err(_) => {
+            let e = EngineError::InvalidState("property name not UTF-8".into());
+            ctx.set_error(&e);
+            return e.c_code();
+        }
+    };
+    // Snapshot first (owned tree, cloned off calling-thread-owned state —
+    // one threading model, no new threads), then malloc-fill the out-node.
+    let Some(node) = ctx.property_node(name) else {
+        let e = if PropertyKind::from_name(name).is_none() {
+            EngineError::NotFound(format!("unknown property '{name}'"))
+        } else {
+            EngineError::InvalidState(format!("property '{name}' unavailable (no file loaded)"))
+        };
+        ctx.set_error(&e);
+        return e.c_code();
+    };
+    // SAFETY: `out` was null-checked above; `alloc_node_into` overwrites
+    // without reading and resets to NONE on OOM.
+    alloc_node_into(out, &node, 0)
+}
+
 /// Parse `value` per the property's format and set it (mpv
 /// `mpv_set_property_string`, `client.c:1345` analog).
 ///
 /// DOUBLE props parse `f64` (ranges enforced as in `engine_set_property`);
-/// FLAG props accept `yes/no/true/false/1/0`; STRING props pass through
-/// (all 0.6 string properties are read-only → `-6`). `"pause"` accepts flag
-/// strings as an alias for play/pause.
+/// FLAG props accept `yes/no/true/false/1/0`; STRING and NODE props pass
+/// through (all string properties and both list properties are read-only →
+/// `-6`). `"pause"` accepts flag strings as an alias for play/pause.
 ///
 /// Returns 0 on success, or a negative error code:
 ///   -5  ENGINE_ERR_INVALID_STATE  (unparseable value, or null name/value)
@@ -3833,7 +4036,7 @@ pub unsafe extern "C" fn engine_free_node_contents(node: *mut EngineNodeC) {
 }
 
 /// Resolve a stable `ENGINE_PROPERTY_*` code to its kind (inverse of
-/// `PropertyKind::to_c_code`, codes 1–14). `None` for anything else.
+/// `PropertyKind::to_c_code`, codes 1–17). `None` for anything else.
 fn property_kind_from_code(code: i32) -> Option<PropertyKind> {
     match code {
         1 => Some(PropertyKind::Position),
@@ -3850,6 +4053,9 @@ fn property_kind_from_code(code: i32) -> Option<PropertyKind> {
         12 => Some(PropertyKind::AudioCodec),
         13 => Some(PropertyKind::PlaylistPos),
         14 => Some(PropertyKind::PlaylistCount),
+        15 => Some(PropertyKind::ChapterList),
+        16 => Some(PropertyKind::TrackList),
+        17 => Some(PropertyKind::TrackCount),
         _ => None,
     }
 }
@@ -3880,7 +4086,9 @@ fn property_kind_from_code(code: i32) -> Option<PropertyKind> {
 ///   + `"error"` (int64 operation status).
 /// * `GET_PROPERTY_REPLY`: `"reply-userdata"` (int64), `"name"` (canonical
 ///   property string), `"value"` (double for DOUBLE/FLAG kinds — FLAG as
-///   `0.0`/`1.0`; string for STRING kinds, NULL pointer reading as `""`),
+///   `0.0`/`1.0`; string for STRING kinds, NULL pointer reading as `""`;
+///   NODE kinds never succeed here — the typed channel carries no trees, so
+///   the reply holds the async empty-string placeholder + a nonzero error),
 ///   + `"error"` (int64 read status). Unknown `property_kind` ⇒ `-6`.
 /// * `END_OF_FILE` / `SHUTDOWN` / `QUEUE_OVERFLOW` / `NONE` / `START_FILE` /
 ///   `PLAYBACK_RESTART` / `AUDIO_RECONFIG` / `SEEK_START`: bare (no payload
@@ -6615,6 +6823,8 @@ mod tests {
             tags: vec![("title".into(), "Smoke Title".into())],
             video_codec: Some("h264".into()),
             audio_codec: Some("aac".into()),
+            chapters: Vec::new(),
+            tracks: Vec::new(),
         });
         ctx
     }
@@ -6673,6 +6883,292 @@ mod tests {
         assert_eq!(EngineFormat::String as i32, 1);
         assert_eq!(EngineFormat::Flag as i32, 3);
         assert_eq!(EngineFormat::Double as i32, 5);
+        // 0.8-candidate lists: NODE trees + a DOUBLE scalar count.
+        assert_eq!(fmt("chapter-list"), EngineFormat::Node as i32);
+        assert_eq!(fmt("track-list"), EngineFormat::Node as i32);
+        assert_eq!(fmt("track-count"), EngineFormat::Double as i32);
+        assert_eq!(EngineFormat::Node as i32, 6);
+        // Stable property codes 15–17 (header regen covers the C side).
+        assert_eq!(ENGINE_PROPERTY_CHAPTER_LIST, 15);
+        assert_eq!(ENGINE_PROPERTY_TRACK_LIST, 16);
+        assert_eq!(ENGINE_PROPERTY_TRACK_COUNT, 17);
+    }
+
+    /// Context with chapter/track snapshots filled by hand (no fixture
+    /// needed, so these run in the stub `--no-default-features` build too):
+    /// 2 chapters (titled + untitled/unknown-end) and 2 tracks (video h264 +
+    /// audio aac/eng). Mirrors what `engine_load_file` stores via
+    /// [`chapter_info_from`] / [`track_info_from`].
+    fn lists_ctx() -> EngineCtx {
+        let mut ctx = media_ctx();
+        let media = ctx.media.as_mut().expect("media_ctx fills media");
+        media.chapters = vec![
+            CoreChapterInfo {
+                id: 0,
+                title: Some("Intro".into()),
+                start_us: 0,
+                end_us: 1_000_000,
+            },
+            CoreChapterInfo {
+                id: 1,
+                title: None,
+                start_us: 1_000_000,
+                end_us: i64::MIN,
+            },
+        ];
+        media.tracks = vec![
+            CoreTrackInfo {
+                index: 0,
+                kind: CoreTrackKind::Video,
+                codec: Some("h264".into()),
+                lang: None,
+            },
+            CoreTrackInfo {
+                index: 1,
+                kind: CoreTrackKind::Audio,
+                codec: Some("aac".into()),
+                lang: Some("eng".into()),
+            },
+        ];
+        ctx
+    }
+
+    /// Read a NODE property through the real extern surface (malloc'd tree,
+    /// freed before return). Panics on fill/parse failure — the caller
+    /// asserts on the owned shape.
+    fn get_node(ctx: *const EngineCtx, name: &str) -> (c_int, Option<CoreNode>) {
+        let cname = CString::new(name).unwrap();
+        // SAFETY: zeroed out-node; the extern overwrites without reading.
+        let mut out: EngineNodeC = unsafe { std::mem::zeroed() };
+        let rc = unsafe { engine_get_property_node(ctx, cname.as_ptr(), &mut out) };
+        if rc != 0 {
+            return (rc, None);
+        }
+        let owned = node_c_to_owned(&out, 0).expect("out-node must parse back");
+        unsafe { engine_free_node_contents(&mut out) };
+        (rc, Some(owned))
+    }
+
+    #[test]
+    fn chapter_track_conversion_maps_decode_fields() {
+        use engine_decode::demux::{ChapterEntry, TrackEntry, TrackKind};
+        let c = ChapterEntry {
+            id: 3,
+            title: Some("Solo".into()),
+            start_us: 500_000,
+            end_us: 1_500_000,
+        };
+        let mapped = chapter_info_from(&c);
+        assert_eq!(mapped.id, 3);
+        assert_eq!(mapped.title.as_deref(), Some("Solo"));
+        assert_eq!((mapped.start_us, mapped.end_us), (500_000, 1_500_000));
+        // Untitled / unknown-end pass through untouched: the `""`/null
+        // fallbacks live in the NODE layer, not the conversion.
+        let u = ChapterEntry {
+            id: 0,
+            title: None,
+            start_us: 0,
+            end_us: i64::MIN,
+        };
+        let um = chapter_info_from(&u);
+        assert_eq!(um.title, None);
+        assert_eq!(um.end_us, i64::MIN);
+        // Track kinds map 1:1; codec/language pass through, `None` included.
+        // (No title exists to map — the NODE entries expose no `"title"` key.)
+        for (decode, core) in [
+            (TrackKind::Audio, CoreTrackKind::Audio),
+            (TrackKind::Video, CoreTrackKind::Video),
+            (TrackKind::Subtitle, CoreTrackKind::Subtitle),
+        ] {
+            let t = TrackEntry {
+                index: 7,
+                kind: decode,
+                codec_name: Some("aac".into()),
+                language: Some("eng".into()),
+            };
+            let mapped = track_info_from(&t);
+            assert_eq!(mapped.index, 7);
+            assert_eq!(mapped.kind, core);
+            assert_eq!(mapped.codec.as_deref(), Some("aac"));
+            assert_eq!(mapped.lang.as_deref(), Some("eng"));
+        }
+        let bare = TrackEntry {
+            index: 0,
+            kind: TrackKind::Video,
+            codec_name: None,
+            language: None,
+        };
+        let mapped = track_info_from(&bare);
+        assert_eq!((mapped.codec, mapped.lang), (None, None));
+    }
+
+    #[test]
+    fn property_node_serves_lists_and_scalars() {
+        let ctx = lists_ctx();
+        // chapter-list: array of 2 entry maps in the frozen key layout.
+        let chapters = ctx.property_node("chapter-list").expect("chapter-list");
+        match &chapters {
+            CoreNode::Array(items) => {
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[0].find("id"), Some(&CoreNode::Int64(0)));
+                assert_eq!(
+                    items[0].find("title"),
+                    Some(&CoreNode::String("Intro".into()))
+                );
+                assert_eq!(items[0].find("time"), Some(&CoreNode::Double(0.0)));
+                assert_eq!(items[0].find("time-end"), Some(&CoreNode::Double(1.0)));
+                // Untitled → `""`, unknown end → null (mpv property-layer rules).
+                assert_eq!(
+                    items[1].find("title"),
+                    Some(&CoreNode::String(String::new()))
+                );
+                assert_eq!(items[1].find("time"), Some(&CoreNode::Double(1.0)));
+                assert_eq!(items[1].find("time-end"), Some(&CoreNode::Null));
+            }
+            other => panic!("chapter-list must be an array, got {other:?}"),
+        }
+        assert!(chapters.check_depth(engine_core::MAX_NODE_DEPTH).is_ok());
+        // track-list: mpv type spellings + nulls, and NO title key (the decode
+        // layer carries none — reported, not invented).
+        let tracks = ctx.property_node("track-list").expect("track-list");
+        match &tracks {
+            CoreNode::Array(items) => {
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[0].find("id"), Some(&CoreNode::Int64(0)));
+                assert_eq!(
+                    items[0].find("type"),
+                    Some(&CoreNode::String("video".into()))
+                );
+                assert_eq!(
+                    items[0].find("codec"),
+                    Some(&CoreNode::String("h264".into()))
+                );
+                assert_eq!(items[0].find("lang"), Some(&CoreNode::Null));
+                assert_eq!(items[0].find("title"), None);
+                assert_eq!(
+                    items[1].find("type"),
+                    Some(&CoreNode::String("audio".into()))
+                );
+                assert_eq!(
+                    items[1].find("lang"),
+                    Some(&CoreNode::String("eng".into()))
+                );
+            }
+            other => panic!("track-list must be an array, got {other:?}"),
+        }
+        // Scalars map through their natural image.
+        assert_eq!(
+            ctx.property_node("track-count"),
+            Some(CoreNode::Double(2.0))
+        );
+        assert_eq!(ctx.property_node("volume"), Some(CoreNode::Double(100.0)));
+        assert_eq!(ctx.property_node("mute"), Some(CoreNode::Flag(false)));
+        assert_eq!(
+            ctx.property_node("filename"),
+            Some(CoreNode::String("smoke.mp4".into()))
+        );
+        // Unknown → None; no media → empty arrays but live scalar defaults.
+        assert_eq!(ctx.property_node("no-such-prop"), None);
+        let bare = bare_ctx();
+        assert_eq!(
+            bare.property_node("chapter-list"),
+            Some(CoreNode::Array(vec![]))
+        );
+        assert_eq!(
+            bare.property_node("track-list"),
+            Some(CoreNode::Array(vec![]))
+        );
+        assert_eq!(
+            bare.property_node("track-count"),
+            Some(CoreNode::Double(0.0))
+        );
+        assert_eq!(
+            bare.property_node("volume"),
+            Some(CoreNode::Double(100.0))
+        );
+        assert_eq!(bare.property_node("filename"), None);
+    }
+
+    #[test]
+    fn get_property_node_extern_end_to_end() {
+        let ctx = lists_ctx();
+        let ptr: *const EngineCtx = &ctx;
+        // NODE lists round-trip through malloc + free with entry counts intact.
+        let (rc, chapters) = get_node(ptr, "chapter-list");
+        assert_eq!(rc, 0);
+        match chapters.expect("chapter-list tree") {
+            CoreNode::Array(items) => assert_eq!(items.len(), 2),
+            other => panic!("expected array, got {other:?}"),
+        }
+        let (rc, tracks) = get_node(ptr, "track-list");
+        assert_eq!(rc, 0);
+        match tracks.expect("track-list tree") {
+            CoreNode::Array(items) => assert_eq!(items.len(), 2),
+            other => panic!("expected array, got {other:?}"),
+        }
+        // Scalars read as their natural node image.
+        assert_eq!(
+            get_node(ptr, "track-count"),
+            (0, Some(CoreNode::Double(2.0)))
+        );
+        assert_eq!(get_node(ptr, "mute"), (0, Some(CoreNode::Flag(false))));
+        // Edges mirror the string getter: unknown → -6, null name/out → -5,
+        // null ctx → -100. The error paths never touch `*out`.
+        let unknown = CString::new("no-such-prop").unwrap();
+        let mut out: EngineNodeC = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { engine_get_property_node(ptr, unknown.as_ptr(), &mut out) },
+            -6
+        );
+        let list = CString::new("chapter-list").unwrap();
+        assert_eq!(
+            unsafe { engine_get_property_node(ptr, list.as_ptr(), std::ptr::null_mut()) },
+            -5
+        );
+        assert_eq!(
+            unsafe { engine_get_property_node(ptr, std::ptr::null(), &mut out) },
+            -5
+        );
+        assert_eq!(
+            unsafe {
+                engine_get_property_node(std::ptr::null(), list.as_ptr(), &mut out)
+            },
+            -100
+        );
+        // Cross-channel rules: lists count on the double channel, refuse the
+        // string/OSD channels (-5 + node-getter hint), and reject writes.
+        assert_eq!(unsafe { engine_get_property(ptr, list.as_ptr()) }, 2.0);
+        let count = CString::new("track-count").unwrap();
+        assert_eq!(unsafe { engine_get_property(ptr, count.as_ptr()) }, 2.0);
+        assert_eq!(get_string(ptr, "chapter-list").0, -5);
+        let mut s: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { engine_get_property_osd_string(ptr, list.as_ptr(), &mut s) },
+            -5
+        );
+        assert!(s.is_null());
+        assert_eq!(unsafe { engine_set_property(ptr as *mut EngineCtx, list.as_ptr(), 1.0) }, -6);
+        assert_eq!(
+            unsafe { engine_del_property(ptr as *mut EngineCtx, list.as_ptr()) },
+            -6
+        );
+        // Observe works on the scalar count: initial event reads 2.0.
+        let mut ctx = lists_ctx();
+        let mptr: *mut EngineCtx = &mut ctx;
+        assert_eq!(
+            unsafe {
+                engine_observe_property(mptr, 41u64, CString::new("track-count").unwrap().as_ptr())
+            },
+            0
+        );
+        let mut seen = None;
+        while let Some(ev) = ctx.event_bus.try_recv() {
+            if let engine_core::EngineEvent::PropertyChanged { id: 41, kind, value } = ev {
+                assert_eq!(kind, PropertyKind::TrackCount);
+                seen = Some(value);
+            }
+        }
+        assert_eq!(seen, Some(2.0));
     }
 
     #[test]
@@ -7762,6 +8258,8 @@ mod tests {
             tags: vec![("title".into(), "Smoke Title".into())],
             video_codec: Some("h264".into()),
             audio_codec: Some("aac".into()),
+            chapters: Vec::new(),
+            tracks: Vec::new(),
         });
         (ctx, tx)
     }

@@ -174,6 +174,12 @@
 
 #define ENGINE_PROPERTY_PLAYLIST_COUNT 14
 
+#define ENGINE_PROPERTY_CHAPTER_LIST 15
+
+#define ENGINE_PROPERTY_TRACK_LIST 16
+
+#define ENGINE_PROPERTY_TRACK_COUNT 17
+
 /**
  * Playback state discriminants, exposed to C as `ENGINE_STATE_*` `#define`s.
  * Returned by `engine_state`; order matches `PlaybackState::to_c_code`.
@@ -239,11 +245,12 @@ typedef enum EngineBackend {
 
 /**
  * Declared value type of a property (mpv `mpv_format` analog, scoped to
- * ABI 0.7).
+ * ABI 0.7 plus the 0.8-candidate chapter/track lists).
  *
- * `INT64`/`NODE` are reserved for the 0.8 playlist/track-list work and
- * have no producers yet; `OSD_STRING` is reserved for display-prettified
- * strings (parity verified on a real file later).
+ * `INT64` is still reserved (no producers yet); `NODE` is produced by the
+ * chapter/track lists and read via `engine_get_property_node`;
+ * `OSD_STRING` is reserved for display-prettified strings (parity verified
+ * on a real file later).
  */
 typedef enum EngineFormat {
   ENGINE_FORMAT_STRING = 1,
@@ -276,6 +283,75 @@ typedef struct engine_frame engine_frame;
  * variant names render as `ENGINE_BACKEND_VULKAN`, etc.
  */
 typedef enum EngineBackend engine_backend_t;
+
+/**
+ * An array or map payload (mpv `mpv_node_list` analog).
+ */
+typedef struct EngineNodeList {
+  /**
+   * Number of entries. Negative values are never valid.
+   */
+  int num;
+  /**
+   * Explicit padding so the layout is stable across compilers.
+   */
+  uint32_t _pad;
+  /**
+   * Array: `values[0..num]` are the items (`keys` unused, typically NULL).
+   * Map: `values[N]` belongs to key `keys[N]`; no NULL keys.
+   * `num == 0` ⇒ may be NULL.
+   */
+  struct EngineNodeC *values;
+  /**
+   * Array: unused. Map: `keys[0..num]` (no NULL entries). May be NULL iff
+   * `num == 0`.
+   */
+  char **keys;
+} EngineNodeList;
+
+/**
+ * Value payload of an [`EngineNodeC`] node (mpv `mpv_node::u`).
+ */
+typedef union EngineNodeData {
+  /**
+   * Valid if `format == ENGINE_NODE_STRING`.
+   */
+  char *string;
+  /**
+   * Valid if `format == ENGINE_NODE_FLAG` (0/1).
+   */
+  int flag;
+  /**
+   * Valid if `format == ENGINE_NODE_INT64`.
+   */
+  int64_t int64;
+  /**
+   * Valid if `format == ENGINE_NODE_DOUBLE`.
+   */
+  double double_;
+  /**
+   * Valid if `format == ENGINE_NODE_ARRAY` or `ENGINE_NODE_MAP`.
+   */
+  struct EngineNodeList *list;
+} EngineNodeData;
+
+/**
+ * A generic value node (mpv `mpv_node` analog, covered subset).
+ */
+typedef struct EngineNodeC {
+  /**
+   * Type discriminant (see `ENGINE_NODE_*` constants).
+   */
+  uint32_t format;
+  /**
+   * Explicit padding so the layout is stable across compilers.
+   */
+  uint32_t _pad;
+  /**
+   * Value payload (interpretation depends on `format`).
+   */
+  union EngineNodeData data;
+} EngineNodeC;
 
 /**
  * Payload for `ENGINE_EVENT_FILE_LOADED` (S6 addition, additive).
@@ -546,75 +622,6 @@ typedef struct engine_event_t {
    */
   union engine_event_data_t data;
 } engine_event_t;
-
-/**
- * An array or map payload (mpv `mpv_node_list` analog).
- */
-typedef struct EngineNodeList {
-  /**
-   * Number of entries. Negative values are never valid.
-   */
-  int num;
-  /**
-   * Explicit padding so the layout is stable across compilers.
-   */
-  uint32_t _pad;
-  /**
-   * Array: `values[0..num]` are the items (`keys` unused, typically NULL).
-   * Map: `values[N]` belongs to key `keys[N]`; no NULL keys.
-   * `num == 0` ⇒ may be NULL.
-   */
-  struct EngineNodeC *values;
-  /**
-   * Array: unused. Map: `keys[0..num]` (no NULL entries). May be NULL iff
-   * `num == 0`.
-   */
-  char **keys;
-} EngineNodeList;
-
-/**
- * Value payload of an [`EngineNodeC`] node (mpv `mpv_node::u`).
- */
-typedef union EngineNodeData {
-  /**
-   * Valid if `format == ENGINE_NODE_STRING`.
-   */
-  char *string;
-  /**
-   * Valid if `format == ENGINE_NODE_FLAG` (0/1).
-   */
-  int flag;
-  /**
-   * Valid if `format == ENGINE_NODE_INT64`.
-   */
-  int64_t int64;
-  /**
-   * Valid if `format == ENGINE_NODE_DOUBLE`.
-   */
-  double double_;
-  /**
-   * Valid if `format == ENGINE_NODE_ARRAY` or `ENGINE_NODE_MAP`.
-   */
-  struct EngineNodeList *list;
-} EngineNodeData;
-
-/**
- * A generic value node (mpv `mpv_node` analog, covered subset).
- */
-typedef struct EngineNodeC {
-  /**
-   * Type discriminant (see `ENGINE_NODE_*` constants).
-   */
-  uint32_t format;
-  /**
-   * Explicit padding so the layout is stable across compilers.
-   */
-  uint32_t _pad;
-  /**
-   * Value payload (interpretation depends on `format`).
-   */
-  union EngineNodeData data;
-} EngineNodeC;
 
 /**
  * Read callback for a custom-protocol stream instance (mpv
@@ -908,11 +915,16 @@ int engine_state(const struct engine_ctx *ctx);
  *
  * Supported names: `"position"` / `"time-pos"`, `"duration"`, `"state"`,
  * `"volume"`, `"speed"` / `"playback-speed"`, `"mute"`,
- * `"playlist-pos"`, `"playlist-count"`.
+ * `"playlist-pos"`, `"playlist-count"`, `"chapter-list"`, `"track-list"`,
+ * `"track-count"`.
  *
  * String-typed properties (`"filename"`, `"path"`, `"media-title"`,
  * `"format"`, `"video-codec"`, `"audio-codec"`) are NOT double-readable:
  * they report -1.0 here — read them with `engine_get_property_string`.
+ * NODE-typed properties (`"chapter-list"`, `"track-list"`) read here as
+ * their entry count (mpv's `…/count` sub-paths); `"track-count"` is the same
+ * scalar as a directly observable DOUBLE kind. Full trees come from
+ * `engine_get_property_node`.
  *
  * Returns the value on success, or -1.0 when the property is unavailable
  * (null ctx, null/unparseable name, no file loaded for position/duration,
@@ -934,9 +946,15 @@ double engine_get_property(const struct engine_ctx *ctx, const char *property_na
  * is one of: `"position"` / `"time-pos"`, `"duration"`, `"state"`,
  * `"volume"`, `"speed"` / `"playback-speed"`, `"mute"`, `"filename"`,
  * `"path"`, `"media-title"`, `"format"`, `"video-codec"`, `"audio-codec"`,
- * `"playlist-pos"`, `"playlist-count"`.
+ * `"playlist-pos"`, `"playlist-count"`, `"chapter-list"`, `"track-list"`,
+ * `"track-count"`.
  * String-typed properties observe as a constant 0.0 placeholder (events stay
- * `f64`); read their text with `engine_get_property_string`. The observer receives an
+ * `f64`); read their text with `engine_get_property_string`. NODE-typed
+ * properties (`chapter-list`/`track-list`) observe as their entry count —
+ * the scalar mpv exposes as the `…/count` sub-paths — so a length change
+ * fires; same-length content swaps do not (compare the NODE for identity).
+ * `track-count` is the directly observable DOUBLE form of that scalar.
+ * The observer receives an
  * initial event with the current value, then an event on every subsequent
  * change. Events are delivered over the same bounded bus as `engine_wait_event`.
  *
@@ -1060,13 +1078,18 @@ int engine_get_property_format(const struct engine_ctx *ctx, const char *propert
  * String value of any property (mpv `mpv_get_property_string`,
  * `player/client.c:1493` analog).
  *
- * DOUBLE → decimal, FLAG → `"yes"`/`"no"`, STRING → passthrough. On success
- * writes a `libc::malloc`'d NUL-terminated string to `*out`; the caller must
- * free it with `engine_free()`.
+ * DOUBLE → decimal, FLAG → `"yes"`/`"no"`, STRING → passthrough. NODE-typed
+ * properties (`chapter-list`/`track-list`) have no string image — like mpv's
+ * per-format read rules, each channel reads its own family: they report
+ * `-5` here, directing to `engine_get_property_node` (their entry count is
+ * available on the double channel as `track-count` / the list counts).
+ * On success writes a `libc::malloc`'d NUL-terminated string to `*out`; the
+ * caller must free it with `engine_free()`.
  *
  * Returns 0 on success, or a negative error code:
- *   -5  ENGINE_ERR_INVALID_STATE  (null/unparseable name, null out, or no
- *                                  file loaded for file-backed properties)
+ *   -5  ENGINE_ERR_INVALID_STATE  (null/unparseable name, null out, no file
+ *                                  loaded for file-backed properties, or a
+ *                                  NODE-typed property read as string)
  *   -6  ENGINE_ERR_NOT_FOUND      (unknown property name)
  * -100  null ctx, or OOM
  */
@@ -1098,12 +1121,14 @@ int engine_get_property_string(const struct engine_ctx *ctx, const char *propert
  *   (`"playing"`, …); strings pass through; `playlist-pos`/`count` render as
  *   integers.
  * * Unavailable values (no file for position/duration, unknown duration,
- *   absent string backing) are errors (`-5`), like mpv's
+ *   absent string backing, NODE-typed properties — read those with
+ *   `engine_get_property_node`) are errors (`-5`), like mpv's
  *   `M_PROPERTY_UNAVAILABLE` — never fabricated stamps.
  *
  * Returns 0 on success, or a negative error code:
- *   -5  ENGINE_ERR_INVALID_STATE  (null/unparseable name, null out, or
- *                                  unavailable value)
+ *   -5  ENGINE_ERR_INVALID_STATE  (null/unparseable name, null out,
+ *                                  unavailable value, or a NODE-typed
+ *                                  property read as OSD string)
  *   -6  ENGINE_ERR_NOT_FOUND      (unknown property name)
  * -100  null ctx, or OOM
  */
@@ -1112,13 +1137,41 @@ int engine_get_property_osd_string(const struct engine_ctx *ctx,
                                    char **out);
 
 /**
+ * NODE value of any property (mpv `mpv_get_property` with `MPV_FORMAT_NODE`,
+ * `client.h:1134` analog — the read side of the S5/S6 NODE contract).
+ *
+ * Every property is node-readable: scalars map through their natural image
+ * (`Double`→`DOUBLE`, `Flag`→`FLAG`, `String`→`STRING`) and
+ * `chapter-list`/`track-list` produce their array-of-maps
+ * (`chapters_to_node` / `tracks_to_node` key layouts); no file loaded ⇒
+ * empty arrays (mpv returns empty lists when idle). `track-count` reads as
+ * its `DOUBLE` scalar.
+ *
+ * `*out` is fully overwritten (never read — safe on caller stack garbage)
+ * with `libc::malloc`'d allocations; release with
+ * `engine_free_node_contents` (the S6 uniform rule — the 0.6
+ * `engine_get_property_string` precedent, `ffi/src/lib.rs:malloc_cstring`).
+ * On error `*out` is reset to `NONE` (mpv: "may be left as an empty node").
+ * Do not call from inside the S7 wakeup C callback (no ABI calls there).
+ *
+ * Returns 0 on success, or a negative error code:
+ *   -5  ENGINE_ERR_INVALID_STATE  (null/unparseable name, null out, or no
+ *                                  file loaded for file-backed scalars)
+ *   -6  ENGINE_ERR_NOT_FOUND      (unknown property name)
+ * -100  null ctx, or OOM
+ */
+int engine_get_property_node(const struct engine_ctx *ctx,
+                             const char *property_name,
+                             struct EngineNodeC *out);
+
+/**
  * Parse `value` per the property's format and set it (mpv
  * `mpv_set_property_string`, `client.c:1345` analog).
  *
  * DOUBLE props parse `f64` (ranges enforced as in `engine_set_property`);
- * FLAG props accept `yes/no/true/false/1/0`; STRING props pass through
- * (all 0.6 string properties are read-only → `-6`). `"pause"` accepts flag
- * strings as an alias for play/pause.
+ * FLAG props accept `yes/no/true/false/1/0`; STRING and NODE props pass
+ * through (all string properties and both list properties are read-only →
+ * `-6`). `"pause"` accepts flag strings as an alias for play/pause.
  *
  * Returns 0 on success, or a negative error code:
  *   -5  ENGINE_ERR_INVALID_STATE  (unparseable value, or null name/value)
