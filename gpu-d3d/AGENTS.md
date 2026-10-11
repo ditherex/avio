@@ -1,6 +1,6 @@
-# `gpu-d3d/` — engine-gpu-d3d (Windows-only skeleton)
+# `gpu-d3d/` — engine-gpu-d3d (Windows backend, Phase 4 in progress)
 
-D3D11/D3D12 device + DXGI swapchain; exports `ID3D12Resource*` / `ID3D11Texture2D*`. Skeleton (Phase 4) — real code lands on Windows hardware. Plan: `docs/05-next-steps.md` Step 6; machine plan: `docs/archive/11-windows-workstation.md`.
+D3D11/D3D12 device + DXGI swapchain; exports `ID3D12Resource*` / `ID3D11Texture2D*`. Device creation merged (docs/19 step 1a); swapchain/interop pending. Plan: `docs/19-d3d11-first-pixels.md`; machine plan: `docs/archive/11-windows-workstation.md`.
 
 ## Commands (from repo root)
 
@@ -20,15 +20,12 @@ cargo check -p engine-gpu-d3d   # stub on Linux (allow(unused) off-Windows); rea
 
 - Validate on Linux — no D3D runtime here; compile-level only.
 - Hand-write DXGI/D3D bindings — `windows-rs` owns them.
-- **Write D3D11/DXGI code from memory or from headers.** Read
-  [`docs/20-d3d11-windows-traps.md`](../docs/20-d3d11-windows-traps.md)
-  first. It records five D3D "facts" that were wrong until measured on real
-  hardware, each with the symptom it caused. In short:
-  `SetMultithreadProtected` returns the *previous* state (not a success flag);
-  `QueryInterface(ID3D11DeviceContext)` returns `E_NOINTERFACE` — use
-  `GetImmediateContext`; `Interface::from_raw` is owned and does **not**
-  AddRef (use `from_raw_borrowed` + `clone`); a `SINGLETHREADED` device
-  does not implement `ID3D11Multithread` at all; and there is no
-  `D3D11_FORMAT_SUPPORT_SHADER_RESOURCE` (it is `..._SHADER_SAMPLE`).
-  If you need a fact that is not in that doc, **measure it with a throwaway
-  probe** and record the observation — do not infer it.
+- Write D3D11/DXGI code from memory, from headers, or from the crate alone.
+  Workflow is **crate → plan → probe → code** (`docs/20` Part 7): the crate
+  enforces shapes for free and its `///` comments are usually accurate — read
+  both first — but a method with no doc comment tells you nothing about
+  runtime semantics, and that is exactly where the expensive bugs live. Probe
+  before coding, record the observation in `docs/20`.
+- Enable a `windows` feature you don't use, or miss one you need:
+  `windows-rs` has 334 `Win32_*` feature flags and a missing flag surfaces as
+  a confusing "no method named X", not a clean error (`docs/20` Part 7).

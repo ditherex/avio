@@ -334,3 +334,29 @@ Every hardware claim above was produced with a throwaway `#[test]` that
 created the device, printed the observed values, and was then deleted. To
 re-measure rather than trust this doc, write that probe again — do not read
 the numbers back out of these comments as if they were a fresh observation.
+
+---
+
+## Part 7 — Crate-first workflow: read → plan → probe → code
+
+The `windows` crate shows APIs and shapes, not semantics. Three tiers:
+
+| Tier | What the crate gives you | What to do |
+|---|---|---|
+| 1 — Shape | Signatures, types, constants; compiler-enforced. Free. (Trap #5: a nonexistent constant fails to compile — the crate working as intended.) | Trust the compiler. |
+| 2 — Contracts | `///` doc comments, usually accurate. (`from_raw` states ownership transfer in plain text — the over-release bug was three unread lines.) | Read every doc comment on every method you call, before writing the call. |
+| 3 — Runtime semantics | Nothing. The crate is generated from headers, which don't encode them: `SetMultithreadProtected` returns `BOOL` with no word on its meaning; QI behaviour and `SINGLETHREADED` limits live in MS docs + driver behaviour. | You know nothing until a probe prints it. Write the throwaway probe first, code second, record in this doc third. |
+
+Corollaries:
+
+- **Verify primitives are the crate's real gift.** It can't tell you the answer,
+  but it tells you what you're allowed to ask (`GetMultithreadProtected`
+  exists at the same file:10909 as the silent setter). Read the neighbours of
+  every method you use — the probe hook is usually one line away.
+- **Feature flags gate existence, not behaviour.** `windows-rs` has 334
+  `Win32_*` flags (`Win32_UI_WindowsAndMessaging` for `HWND`,
+  `Win32_System_Com` where needed); a missing flag is a confusing "no method
+  named X", not a clean error. Declare the needed set up front per step, and
+  treat a missing-method error as "check features first".
+- This workflow is mandatory for `gpu-d3d/` (`gpu-d3d/AGENTS.md`) and
+  recommended everywhere a generated binding meets hardware.
