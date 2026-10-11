@@ -135,3 +135,40 @@ Plus the §2 hardware transcript attached to the PR per
 | D3D11→Vulkan NT-handle row | needs Vulkan HW — not this box |
 | WASAPI backend | Phase 5 (`08-audio-design.md`), separate branch |
 | FFI soundness / lavapipe policy | `TODO.md` NEXT 1 / deferred with lavapipe |
+
+## 6. Design-review resolutions (external review, 2026-10-11 — verdicts)
+
+An external review of the pull-model design raised five objections. Verdicts,
+recorded so the branch doesn't relitigate them:
+
+1. **`pace_frame` sleep vs vsync-driven "best frame for T" — PARTLY TRUE, LATER.**
+   The objection misreads our split: pacing sleeps govern *production* (decode
+   → queue), while *presentation* is already pull-side — `engine_acquire_frame`
+   takes the newest ready frame whenever the embedder asks, which is
+   "best frame for T=now" in practice. What's genuinely missing is swap-timing
+   *feedback* (`report_swap` analog) and display-resample. Both need real HW +
+   a real consumer clock to validate, so they wait for S11 evidence like the
+   rest of render parity — not this branch. No pacing redesign here.
+2. **Explicit sync on the handoff — TRUE, SPECIFIED NOW.** Vulkan already has
+   `sem_in`/`sem_out` plumbing (`tex_release`/`hold_for_blit`) — written,
+   unproven. D3D11 has nothing yet, so this branch defines it: all avio
+   immediate-context calls happen on the render thread behind one mutex;
+   the embedder may `Present()` freely (thread-safe) but must not issue
+   context work concurrently with avio calls; if a shared texture ever needs
+   cross-queue/device sharing, keyed mutex/fence goes in then, not before.
+   Frames-in-flight already exists (bounded output queue + recycle channel).
+3. **Raw texture isn't enough — TRUE, MINIMAL NOW.** The native handle needs
+   format + color metadata beside it or the embedder can't sample correctly.
+   This branch adds small additive getters (`engine_frame_format` + color
+   matrix/range/transfer/primaries — same additive pattern as every 0.x bump,
+   no layout breaks). Full libplacebo-RGB-before-handoff stays a later
+   conversion decision. Subtitles/OSD: **neither** baked nor handed over in
+   this branch — recorded, not silently dropped; ownership decision waits for
+   the sub slice (`10-subtitle-design.md`).
+4. **Render-thread-owns-GPU vs embedder-owned device — TRUE NUANCE, RULE NOW.**
+   D3D11 immediate context is not thread-safe; the blanket "render thread owns
+   everything" rule gets its D3D11 codicil from item 2's mutex + the `AddRef`
+   ownership documented in 1a/1d. Borrowed devices are never released by us.
+5. **Framing — AGREED.** No "better than libmpv" claims until one platform
+   plays end to end; this vertical slice *is* that proof. Internal codenames
+   stay in internal docs; anything shared externally gets plain language first.
