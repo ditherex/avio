@@ -100,7 +100,8 @@ impl D3dDevice {
             D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0,
         };
         use windows::Win32::Graphics::Direct3D11::{
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT, ID3D11Device, ID3D11DeviceContext,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            ID3D11Device, ID3D11DeviceContext,
         };
 
         // ---------------- wrap path: adopt the caller's device -------------
@@ -184,13 +185,18 @@ impl D3dDevice {
 
         // ---------------- create path --------------------------------------
         // BGRA support: the swapchain uses BGRA (docs/19 §1b), and BGRA is not
-        // implicitly available on every D3D11 device.
+        // implicitly available on every D3D11 device. VIDEO_SUPPORT: the same
+        // device also feeds D3D11VA decode (mpv standalone decode sets it at
+        // video/d3d.c:189; avio wraps this one shared device for decode per
+        // docs/22 §1.2), and decode init fails on a merely present-capable
+        // device — so both flags ride on every device we create.
         //
         // FL 11.0 first, 10.1 as floor — the baseline Ivy Bridge box reports
         // FL 11.0 with no D3D12 (docs/archive/11-windows-workstation.md §2).
         let levels: [D3D_FEATURE_LEVEL; 2] =
             [D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1];
-        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        let flags =
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
         let sdk = windows::Win32::Graphics::Direct3D11::D3D11_SDK_VERSION;
 
         let try_create = |driver_type| -> Result<(Self, windows::core::HRESULT), windows::core::HRESULT> {
