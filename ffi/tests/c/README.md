@@ -16,6 +16,10 @@ harnesses lost to a VM reset (see
 | `node` | S6 NODE core over FFI (no fixture): `event_to_node` for synthetic `FILE_LOADED` (duration + stream counts) + `PROPERTY_CHANGED` (reply-userdata/name/value) + null/unknown edges → `command_node` ARRAY parity (`set`/`cycle-mute`, unknown → −6, result untouched) + MAP rules (`_name` runs zero-arg commands, named args → −6, missing `_name` → −100, reserved formats → −100) → `command_ret` argv + empty-MAP result → `free_node_contents` lifecycle |
 | `playlist` | ABI 0.7 queue + S8 lifecycle (two 1 s fixtures, 64x48 vs 80x60): append/get/pos/count → load A asserts `START_FILE`→`FILE_LOADED` order + `VIDEO_RECONFIG` 64x48 → play → EOF(entry 0) auto-advances → `FILE_LOADED(entry 1)` + `VIDEO_RECONFIG` 80x60 + OSD spot-checks (duration `00:00:0x`, volume `100`, mute `no`, unknown → −6) → drain to EOF(1), stays `ENDED` → seek chain `SEEK_START`→`PLAYBACK_RESTART`→`SEEK_DONE ~= 0.5` → prev/clear |
 
+Row-4 equivalence (`libmpv_test_file_loading`, no new coverage needed):
+`smoke.c` already does load→`FILE_LOADED`→`END_FILE`; upstream adds nothing
+except `vo=null ao=null`, which is our only mode.
+
 ## Build + run
 
 ```sh

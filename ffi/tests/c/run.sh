@@ -73,6 +73,204 @@ ffmpeg -hide_banner -loglevel error -y \
 [ -s "$FIX/trackAV.mp4" ] || fail "fixture $FIX/trackAV.mp4 missing/empty"
 echo "run.sh: fixture $FIX/trackAV.mp4 ($(stat -c%s "$FIX/trackAV.mp4") bytes)"
 
+# 3b. Track-selection fixture matrix (docs/17-mpv-test-ports.md §2 row 12a,
+#     recipe per the §4 sketch: lavfi regen-only under $FIX, exact -map/
+#     -metadata:s/-disposition args from mpv test/samples/meson.build).
+#     Regen-only: NO media is committed (target/ + *.mkv/*.ts are gitignored).
+#
+# Runtime discipline: the full matrix (12 mkv + multiprograms.ts + 4 sdh =
+# 17 outputs) would multiply harness wall time, so the DEFAULT build is a
+# small representative subset — one common-args disposition mux
+# (eng_default.mkv), one no-disposition mux (eng_no_default.mkv), one
+# explicit-map locale mux (locale.mkv), one multi-audio/sub mux
+# (multilang.mkv), one sdh mux (sdh_default.mkv). FULL_MATRIX=1 builds all
+# 17 (multiprograms.ts included when mpv's vobsub fixture is reachable).
+#
+# Gate: SKIP the whole section (not fail) when the ffmpeg CLI is older
+# than 6.1, mirroring meson's version gate. Every output gets a small-file
+# non-empty assert like §3. Base intermediates (mpeg2video 1280x720 +
+# sine flac) are encoded once and shared by all muxes.
+#
+# Wiring for the future row-12b slice: matrix files land directly in $FIX
+# under their upstream names, so a later mpv_track_selection invocation can
+# take e.g. "$FIX/eng_default.mkv" "$FIX/multilang.mkv" with no recipe
+# change. The CURRENT mpv_track_selection invocation in §6 is untouched
+# (smoke.mp4 + trackAV.mp4, proven green).
+FFMPEG_VER="$(ffmpeg -version 2>/dev/null | head -1 | grep -oE 'version [0-9]+\.[0-9]+' | grep -oE '[0-9]+\.[0-9]+' || true)"
+FFMPEG_MAJOR="${FFMPEG_VER%%.*}"
+FFMPEG_MINOR="${FFMPEG_VER##*.}"
+MATRIX_OK=0
+if [ -n "$FFMPEG_MAJOR" ] && [ -n "$FFMPEG_MINOR" ] \
+    && { [ "$FFMPEG_MAJOR" -gt 6 ] || { [ "$FFMPEG_MAJOR" -eq 6 ] && [ "$FFMPEG_MINOR" -ge 1 ]; }; }; then
+    MATRIX_OK=1
+fi
+if [ "$MATRIX_OK" -eq 1 ]; then
+    # srt text sources: byte content of mpv test/samples/*.srt (regen here,
+    # never vendored — the row-12 recipe commits nothing).
+    cat > "$FIX/matrix_sub.srt" <<'SRTEOF'
+1
+00:00:00,000 --> 00:00:01,000
+foo
+2
+00:00:01,000 --> 00:00:02,000
+bar
+SRTEOF
+    cat > "$FIX/matrix_sdh_default.srt" <<'SRTEOF'
+1
+00:00:00,000 --> 00:00:02,000
+MAN: Filter (SOME) (things) from [this] （random） string.
+SRTEOF
+    cat > "$FIX/matrix_sdh_mixed.srt" <<'SRTEOF'
+1
+00:00:00,000 --> 00:00:02,000
+all: (MIX) [some] 漢字 and وotherو non-ASCII characters、（together）
+SRTEOF
+    cat > "$FIX/matrix_sdh_all.srt" <<'SRTEOF'
+1
+00:00:00,000 --> 00:00:02,000
+[Everything][should][be][removed][except][maybe](this)
+SRTEOF
+    cat > "$FIX/matrix_sdh_mismatch.srt" <<'SRTEOF'
+1
+00:00:00,000 --> 00:00:02,000
+(No]　（filter) (should） (be） [applied)
+SRTEOF
+    # Base intermediates: meson `video` + `audio` custom_targets, verbatim.
+    MVID="$FIX/matrix_video.mkv"
+    MAUD="$FIX/matrix_audio.flac"
+    ffmpeg -hide_banner -loglevel error -y -f lavfi -i "testsrc=duration=2:size=1280x720" \
+        -c:v mpeg2video "$MVID" || fail "matrix base video regen failed"
+    [ -s "$MVID" ] || fail "matrix base $MVID missing/empty"
+    ffmpeg -hide_banner -loglevel error -y -f lavfi -i "sine=frequency=1000:duration=2" \
+        "$MAUD" || fail "matrix base audio regen failed"
+    [ -s "$MAUD" ] || fail "matrix base $MAUD missing/empty"
+    echo "run.sh: matrix base $MVID + $MAUD"
+    # common_args muxes (meson `common_args` + per-sample extras, verbatim).
+    matrix_common() { # $1 = output basename; rest = extra ffmpeg args
+        local out="$1"; shift
+        ffmpeg -hide_banner -loglevel error -y -i "$MVID" -i "$MAUD" \
+            -f srt -i "$FIX/matrix_sub.srt" -c copy \
+            -metadata:s:s:0 language=eng "$@" "$FIX/$out" \
+            || fail "matrix fixture $out regen failed"
+        [ -s "$FIX/$out" ] || fail "matrix fixture $FIX/$out missing/empty"
+        echo "run.sh: matrix $out ($(stat -c%s "$FIX/$out") bytes)"
+    }
+    matrix_sdh() { # $1 = sdh name (sdh_default|sdh_mixed|sdh_all|sdh_mismatch)
+        ffmpeg -hide_banner -loglevel error -y -i "$MAUD" \
+            -f srt -i "$FIX/matrix_$1.srt" -map 0:0 -map 1:0 \
+            -disposition:s:0 default "$FIX/$1.mkv" \
+            || fail "matrix fixture $1.mkv regen failed"
+        [ -s "$FIX/$1.mkv" ] || fail "matrix fixture $FIX/$1.mkv missing/empty"
+        echo "run.sh: matrix $1.mkv ($(stat -c%s "$FIX/$1.mkv") bytes)"
+    }
+    build_one() { # $1 = upstream sample name; explicit-map recipes verbatim
+        case "$1" in
+            eng_default.mkv) matrix_common eng_default.mkv -disposition:s:0 default ;;
+            eng_default_forced.mkv) matrix_common eng_default_forced.mkv -disposition:s:0 default+forced ;;
+            eng_forced_matching_audio.mkv) matrix_common eng_forced_matching_audio.mkv \
+                -metadata:s:a:0 language=eng -disposition:s:0 forced ;;
+            eng_forced_matching_audio_region.mkv) matrix_common eng_forced_matching_audio_region.mkv \
+                -metadata:s:a:0 language=en-US -disposition:s:0 forced ;;
+            eng_forced_no_matching_audio.mkv) matrix_common eng_forced_no_matching_audio.mkv \
+                -disposition:s:0 forced ;;
+            eng_forced_always_audio.mkv) matrix_common eng_forced_always_audio.mkv \
+                -metadata:s:a:0 language=ger -disposition:s:0 forced ;;
+            eng_no_default.mkv) matrix_common eng_no_default.mkv ;;
+            locale.mkv)
+                ffmpeg -hide_banner -loglevel error -y -i "$MVID" -i "$MAUD" \
+                    -f srt -i "$FIX/matrix_sub.srt" -i "$FIX/matrix_sub.srt" \
+                    -c copy -map 0:0 -map 1:0 -map 2:0 -map 3:0 \
+                    -metadata:s:s:0 language=ger -metadata:s:s:1 language=eng \
+                    -disposition:s:0 default -disposition:s:1 default \
+                    "$FIX/locale.mkv" || fail "matrix fixture locale.mkv regen failed"
+                [ -s "$FIX/locale.mkv" ] || fail "matrix fixture $FIX/locale.mkv missing/empty"
+                echo "run.sh: matrix locale.mkv ($(stat -c%s "$FIX/locale.mkv") bytes)" ;;
+            locale_forced.mkv)
+                ffmpeg -hide_banner -loglevel error -y -i "$MVID" -i "$MAUD" \
+                    -f srt -i "$FIX/matrix_sub.srt" -i "$FIX/matrix_sub.srt" \
+                    -c copy -map 0:0 -map 1:0 -map 2:0 -map 3:0 \
+                    -metadata:s:s:0 language=ger -metadata:s:s:1 language=eng \
+                    -disposition:s:0 default+forced -disposition:s:1 default+forced \
+                    "$FIX/locale_forced.mkv" || fail "matrix fixture locale_forced.mkv regen failed"
+                [ -s "$FIX/locale_forced.mkv" ] || fail "matrix fixture $FIX/locale_forced.mkv missing/empty"
+                echo "run.sh: matrix locale_forced.mkv ($(stat -c%s "$FIX/locale_forced.mkv") bytes)" ;;
+            locale_complex.mkv)
+                ffmpeg -hide_banner -loglevel error -y -i "$MVID" -i "$MAUD" \
+                    -f srt -i "$FIX/matrix_sub.srt" -c copy \
+                    -map 0:0 -map 1:0 -map 1:0 -map 1:0 -map 1:0 \
+                    -map 2:0 -map 2:0 -map 2:0 -map 2:0 -map 2:0 -map 2:0 \
+                    -metadata:s:a:0 language=eng -metadata:s:a:1 language=jpn \
+                    -metadata:s:a:2 language=ger -metadata:s:a:3 language=pol \
+                    -metadata:s:s:0 language=eng -metadata:s:s:1 language=jpn \
+                    -metadata:s:s:2 language=pol -metadata:s:s:3 language=eng \
+                    -metadata:s:s:4 language=ger -metadata:s:s:5 language=eng \
+                    -disposition:s:1 forced -disposition:s:2 default+forced \
+                    -disposition:s:3 default+forced -disposition:s:4 default \
+                    -disposition:s:5 default+forced \
+                    "$FIX/locale_complex.mkv" || fail "matrix fixture locale_complex.mkv regen failed"
+                [ -s "$FIX/locale_complex.mkv" ] || fail "matrix fixture $FIX/locale_complex.mkv missing/empty"
+                echo "run.sh: matrix locale_complex.mkv ($(stat -c%s "$FIX/locale_complex.mkv") bytes)" ;;
+            multilang.mkv)
+                ffmpeg -hide_banner -loglevel error -y -i "$MVID" -i "$MAUD" -i "$MAUD" -i "$MAUD" -i "$MAUD" \
+                    -f srt -i "$FIX/matrix_sub.srt" -i "$FIX/matrix_sub.srt" \
+                    -i "$FIX/matrix_sub.srt" -i "$FIX/matrix_sub.srt" \
+                    -c copy -map 0:0 -map 1:0 -map 2:0 -map 3:0 -map 4:0 \
+                    -map 5:0 -map 6:0 -map 7:0 -map 8:0 \
+                    -metadata:s:a:0 language=eng -metadata:s:a:1 language=jpn \
+                    -metadata:s:a:2 language=ger -metadata:s:a:3 language=pol \
+                    -metadata:s:s:0 language=eng -metadata:s:s:1 language=jpn \
+                    -metadata:s:s:2 language=ger -metadata:s:s:3 language=pol \
+                    -disposition:s:0 default+forced -disposition:s:1 forced \
+                    -disposition:s:2 default \
+                    "$FIX/multilang.mkv" || fail "matrix fixture multilang.mkv regen failed"
+                [ -s "$FIX/multilang.mkv" ] || fail "matrix fixture $FIX/multilang.mkv missing/empty"
+                echo "run.sh: matrix multilang.mkv ($(stat -c%s "$FIX/multilang.mkv") bytes)" ;;
+            multilang2.mkv)
+                ffmpeg -hide_banner -loglevel error -y -i "$MVID" -i "$MAUD" -i "$MAUD" \
+                    -f srt -i "$FIX/matrix_sub.srt" -i "$FIX/matrix_sub.srt" \
+                    -i "$FIX/matrix_sub.srt" -i "$FIX/matrix_sub.srt" \
+                    -c copy -map 0:0 -map 1:0 -map 2:0 -map 3:0 -map 4:0 -map 5:0 -map 6:0 \
+                    -metadata:s:a:0 language=eng -metadata:s:a:1 language=jpn \
+                    -metadata:s:s:0 language=jpn -metadata:s:s:1 language=eng \
+                    -metadata:s:s:2 language=eng -metadata:s:s:3 language=eng \
+                    -disposition:s:0 default -disposition:s:1 forced \
+                    -disposition:s:3 default \
+                    "$FIX/multilang2.mkv" || fail "matrix fixture multilang2.mkv regen failed"
+                [ -s "$FIX/multilang2.mkv" ] || fail "matrix fixture $FIX/multilang2.mkv missing/empty"
+                echo "run.sh: matrix multilang2.mkv ($(stat -c%s "$FIX/multilang2.mkv") bytes)" ;;
+            multiprograms.ts)
+                # vobsub input is a 4 KB BINARY fixture (img_sub.sub) — not
+                # inlineable, so this one recipe reads mpv's samples dir when
+                # reachable and SKIP-print otherwise (still green).
+                IMGSUB="$ROOT/../mpv/test/samples/img_sub.idx"
+                if [ ! -f "$IMGSUB" ]; then
+                    echo "run.sh: SKIP multiprograms.ts (no vobsub fixture at $IMGSUB)"
+                    return 0
+                fi
+                ffmpeg -hide_banner -loglevel error -y -i "$MVID" -i "$IMGSUB" \
+                    -c:v copy -c:s dvbsub -map 0:0 -map 1:0 -map 0:0 -map 1:0 -map 1:0 \
+                    -metadata:s:s:0 language=eng -metadata:s:s:1 language=jpn \
+                    -metadata:s:s:2 language=fra \
+                    -program program_num=1:st=0:st=1:st=4 -program program_num=2:st=2:st=3:st=4 \
+                    "$FIX/multiprograms.ts" || fail "matrix fixture multiprograms.ts regen failed"
+                [ -s "$FIX/multiprograms.ts" ] || fail "matrix fixture $FIX/multiprograms.ts missing/empty"
+                echo "run.sh: matrix multiprograms.ts ($(stat -c%s "$FIX/multiprograms.ts") bytes)" ;;
+            sdh_default.mkv|sdh_mixed.mkv|sdh_all.mkv|sdh_mismatch.mkv)
+                matrix_sdh "${1%.mkv}" ;;
+            *) fail "unknown matrix sample $1" ;;
+        esac
+    }
+    if [ "${FULL_MATRIX:-0}" = "1" ]; then
+        MATRIX_LIST="eng_default.mkv eng_default_forced.mkv eng_forced_matching_audio.mkv eng_forced_matching_audio_region.mkv eng_forced_no_matching_audio.mkv eng_forced_always_audio.mkv eng_no_default.mkv locale.mkv locale_forced.mkv locale_complex.mkv multilang.mkv multilang2.mkv multiprograms.ts sdh_default.mkv sdh_mixed.mkv sdh_all.mkv sdh_mismatch.mkv"
+    else
+        MATRIX_LIST="eng_default.mkv eng_no_default.mkv locale.mkv multilang.mkv sdh_default.mkv"
+    fi
+    # shellcheck disable=SC2086
+    for m in $MATRIX_LIST; do build_one "$m"; done
+else
+    echo "run.sh: SKIP track-selection matrix (ffmpeg ${FFMPEG_VER:-missing} < 6.1)"
+fi
+
 # 4. LD_LIBRARY_PATH discovery — rediscovered every run, hardcoded nothing.
 #
 # Loader facts (verified 2026-10-10, NOT assumed):
