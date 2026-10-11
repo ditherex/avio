@@ -18,6 +18,7 @@
 #![warn(missing_docs)]
 #![cfg_attr(not(target_os = "windows"), allow(unused))]
 
+pub mod converter;
 pub mod device;
 pub mod frame;
 pub mod swapchain;

@@ -45,6 +45,12 @@ mod playback;
 
 use playback::PlaybackSession;
 
+// Windows D3D11 shared device + video probe (docs/19 §§1e/1f, Track C).
+// Gated on the `d3d11` feature AND the Windows target: the device creation
+// path calls into D3D11, which only exists on Windows.
+#[cfg(all(target_os = "windows", feature = "d3d11"))]
+use engine_gpu_d3d::{converter::probe_video_support, D3dDevice};
+
 // ── API version ─────────────────────────────────────────────────────────────
 
 /// Current API version. Bump the major number whenever a breaking ABI change
@@ -192,6 +198,14 @@ pub struct EngineCtx {
     /// is moved into the render thread (so `engine_renderer_ready` stays honest).
     #[cfg(feature = "libplacebo")]
     render_initialized: AtomicBool,
+    /// Windows D3D11 shared device (docs/19 §1e/§1f: one device for decode +
+    /// present). Stored by `engine_create(D3D11)`; kept alive here so the
+    /// device outlives every frame imported from it. Read by the playback.rs
+    /// follow-up (the `render_d3d11va` arm borrows the shared device) —
+    /// `allow(dead_code)` until that arm lands.
+    #[cfg(all(target_os = "windows", feature = "d3d11"))]
+    #[allow(dead_code)]
+    d3d11_device: Mutex<Option<D3dDevice>>,
 }
 
 impl EngineCtx {
@@ -222,6 +236,8 @@ impl EngineCtx {
             render: Mutex::new(None),
             #[cfg(feature = "libplacebo")]
             render_initialized: AtomicBool::new(false),
+            #[cfg(all(target_os = "windows", feature = "d3d11"))]
+            d3d11_device: Mutex::new(None),
         }
     }
 
@@ -1428,6 +1444,13 @@ struct PendingHook {
 
 // ── engine_create / engine_destroy ───────────────────────────────────────────
 
+/// Creation-time failure text backing `engine_last_error(NULL)`.
+///
+/// `engine_create` promises a diagnostic on NULL return but there is no ctx
+/// to hang it on, so failures store their message here. Read by the NULL arm
+/// of `engine_last_error`; overwritten by the next failed create.
+static CREATE_ERROR: Lazy<Mutex<Option<CString>>> = Lazy::new(|| Mutex::new(None));
+
 /// Create a new engine context using `backend`.
 ///
 /// `native_device` is an optional pre-created GPU device handle:
@@ -1438,16 +1461,73 @@ struct PendingHook {
 ///
 /// Pass `NULL` to let the engine create its own device.
 ///
+/// D3D11 (Windows + `d3d11` feature, docs/19 §1e): `NULL` creates a device
+/// with `VIDEO_SUPPORT|BGRA_SUPPORT` (shared by decode and present —
+/// single-device, no fences); non-`NULL` wraps the caller's `ID3D11Device *`
+/// (`AddRef`d exactly once, never over-released). A borrowed device created
+/// with `D3D11_CREATE_DEVICE_SINGLETHREADED` is rejected (two engine threads
+/// share the immediate context — silent corruption otherwise), formats the
+/// engine requires (NV12, BGRA8) are gated via `CheckFormatSupport`, and the
+/// video device/context QI probe fails closed pre-Win8. Enabling multithread
+/// protection mutates a borrowed device — disclosed here, not silent
+/// (docs/19 §1a device-mutation rule).
+///
 /// Returns a pointer to the newly created context, or NULL on failure.
 /// Call `engine_last_error(NULL)` to retrieve a diagnostic string on NULL return.
 #[no_mangle]
 pub unsafe extern "C" fn engine_create(
     backend: engine_backend_t,
-    _native_device: *mut c_void,
+    // Used only by the Windows D3D11 wiring below; silence the unused
+    // warning on every other config without renaming (the ABI name stays).
+    #[cfg_attr(
+        not(all(target_os = "windows", feature = "d3d11")),
+        allow(unused_variables)
+    )]
+    native_device: *mut c_void,
 ) -> *mut EngineCtx {
-    // TODO(Phase 0): initialise the backend and threading infrastructure.
     let ctx = Box::new(EngineCtx::new(backend));
+    // 1e wiring: route D3D11 at the real device. Every other backend, and
+    // D3D11 without the feature / off Windows, keeps the stub context.
+    #[cfg(all(target_os = "windows", feature = "d3d11"))]
+    if backend == EngineBackend::D3D11 {
+        // SAFETY: `native_device` contract is `engine_create`'s own documented
+        // contract (null or a live `ID3D11Device *`); forwarded unchanged.
+        match unsafe { d3d11_device_for_create(native_device) } {
+            Ok(dev) => *ctx.d3d11_device.lock() = Some(dev),
+            Err(msg) => {
+                *CREATE_ERROR.lock() =
+                    Some(CString::new(msg).unwrap_or_default());
+                return std::ptr::null_mut();
+            }
+        }
+    }
     Box::into_raw(ctx)
+}
+
+/// Create-or-wrap the shared D3D11 device for `engine_create`.
+///
+/// `SINGLETHREADED` rejection and `CheckFormatSupport` gates live inside
+/// `D3dDevice::create_d3d11`; the Win8+ functional probe
+/// ([`probe_video_support`]) runs here so failure lands at create, not at
+/// first present.
+///
+/// # Safety
+///
+/// `native_device`, when non-null, must be a live `ID3D11Device *`
+/// (forwarded to the wrap contract).
+#[cfg(all(target_os = "windows", feature = "d3d11"))]
+unsafe fn d3d11_device_for_create(native_device: *mut c_void) -> Result<D3dDevice, String> {
+    let native = if native_device.is_null() {
+        None
+    } else {
+        Some(native_device)
+    };
+    // SAFETY: forwarded to the caller's own `native_device` contract.
+    let dev =
+        unsafe { D3dDevice::create_d3d11(native) }.map_err(|e| format!("D3D11 device: {e}"))?;
+    probe_video_support(&dev)
+        .map_err(|e| format!("D3D11 video probe (needs Win8+ video interfaces): {e}"))?;
+    Ok(dev)
 }
 
 /// Destroy an engine context and release all GPU resources.
@@ -3425,14 +3505,22 @@ pub unsafe extern "C" fn engine_wait_event(
 
 /// Return a null-terminated UTF-8 string describing the last error on `ctx`.
 ///
-/// When `ctx` is NULL, returns a static fallback message.
+/// When `ctx` is NULL, returns the last `engine_create` failure message (or a
+/// static fallback when no create has failed yet).
 /// The returned pointer is valid until the next call on this context.
 #[no_mangle]
 pub unsafe extern "C" fn engine_last_error(ctx: *const EngineCtx) -> *const c_char {
     static FALLBACK: Lazy<CString> = Lazy::new(|| CString::new("no context").unwrap());
 
     let Some(ctx) = (unsafe { ctx.as_ref() }) else {
-        return FALLBACK.as_ptr();
+        // Creation-time failure (if any) outlives the ctx that never existed.
+        // Same aliasing caveat as the ctx path below: the pointer is valid
+        // until the next failed create overwrites it.
+        let guard = CREATE_ERROR.lock();
+        return match &*guard {
+            Some(s) => s.as_ptr(),
+            None => FALLBACK.as_ptr(),
+        };
     };
 
     let guard = ctx.last_error.lock();
