@@ -98,9 +98,16 @@ them to the same present tail if cheap, otherwise record as follow-up.
 
 - From the decoded `AVFrame`'s D3D11VA hwframes context: extract
   `ID3D11Texture2D*` + subresource index, `AddRef`, wrap in `D3dFrame`.
-  **No copy, no staging texture** — that is the native path's whole point
-  (staging + `Map` is the Tier-1 fallback pattern per
-  `hwdec_dxva2dxgi.c:205-225,324` — later branch, not this one).
+- **Copy-default, zero-copy later (verified against mpv source 2026-10-11):**
+  mpv's own D3D11VA path copies by default and offers zero-copy opt-in
+  (`video/out/d3d11/hwdec_d3d11va.c:64,70,202-268` — `copy_tex` with
+  `D3D11_BIND_SHADER_RESOURCE`, `CopySubresourceRegion1`, "no longer need the
+  original texture after copying"). Chromium's copying wrapper and Firefox do
+  the same. So Pixel 2 copies each acquired frame into an owned single-entry
+  SRV texture: pool slot frees immediately (starvation/sizing risk mostly
+  gone), the texture suits the video processor, padding stays behind. Cost =
+  one GPU-side copy. Zero-copy (AddRef-only) returns as a follow-up once
+  proof exists that it's safe — not in this branch.
 - Anything else (unsupported subresource layout, lost device) →
   `InteropError` variant, never a silent skip.
 - **Array slices (acceptance):** D3D11VA decoder surfaces are texture *arrays*;
@@ -157,6 +164,11 @@ them to the same present tail if cheap, otherwise record as follow-up.
 
 ## 2. Acceptance (all must hold on the Intel box)
 
+0. **Oracle first (one hour, before 1d):** run mpv `--hwdec=d3d11va` and
+   `ffmpeg -hwaccel d3d11va` on the Pixel-2 fixture. Frames = box and driver
+   can do it, proceed. Failure = a box limit found cheaply, not a month of
+   debugging our code. Record both transcripts as the PR's first evidence.
+
 1. `examples/d3d11_window.rs <h264-file>` opens a window showing **moving**
    video (use the `run.ps1` fixture family: `testsrc2` MPEG-4, then a 720p
    H.264 file in `%TEMP%` — never commit media).
@@ -168,11 +180,14 @@ them to the same present tail if cheap, otherwise record as follow-up.
    Windows FFmpeg build has an H.264 encoder for regen, else record the gap.
 3. Seek-while-playing presents post-seek frames (lower-bound PTS rule, same as
    `smoke.c` — no proximity asserts).
-4. No CPU round-trip on the H.264 path (AddRef-only by construction — state the
+4. No CPU round-trip on the H.264 path (GPU-side copy only — state the
    evidence: no `Map`/memcpy in the path, not a profiler claim yet).
 5. Debug layer: require a clean D3D11 debug-layer log in the transcript, or an
    explicit "layers unavailable" line (`04-decisions.md` test-against policy —
    GPU claims without it don't count).
+6. Driver blocklist: probe the fixed 2015 driver once (NV12 views, decoder
+   profiles, format support) and record what works in the PR — Firefox-style
+   probe-and-record, not assume. Re-probe only when the driver changes.
 5. `verify.ps1` still fully green (regression gate); D3D11 debug layer clean if
    the "Graphics Tools" feature is installed (optional, note the result).
 
@@ -252,3 +267,18 @@ recorded so the branch doesn't relitigate them:
 5. **Framing — AGREED.** No "better than libmpv" claims until one platform
    plays end to end; this vertical slice *is* that proof. Internal codenames
    stay in internal docs; anything shared externally gets plain language first.
+
+## 7. Reference shelf (for every D3D11 decision — cite before coding)
+
+mpv `video/out/d3d11/hwdec_d3d11va.c` (copy-to-SRV default, zero-copy opt-in,
+padding handling — verified in-tree 2026-10-11); Chromium
+`media/gpu/windows/d3d11_texture_wrapper.*` (slice handoff),
+`d3d11_copying_texture_wrapper.*` (video-processor conversion),
+`d3d11_video_decoder.cc` (keyed mutex = cross-device only); Firefox
+`dom/media/platforms/wmf/DXVA2Manager.cpp` (vendor/driver gating);
+Moonlight-qt D3D11VA renderer (FFmpeg + own device); FFmpeg
+`libavutil/hwcontext_d3d11va.h` (array texture, lock, device release).
+Verify each by opening the file — the Win7 `hwdec_d3d11egl.c` cite from
+research did not exist at that path in this checkout, so stale paths are real.
+Read for behavior; do not paste code without a license check (mpv LGPL-2.1+,
+Chromium BSD-style, Firefox MPL-2.0 — and this instruction is not legal advice).
