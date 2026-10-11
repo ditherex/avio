@@ -2,6 +2,46 @@
 
 Recorded decisions with rationale. New entries go on top. Dates are approximate (session dates).
 
+## 2026-10-11 — Direction: export-all-APIs + dual-mode; scope fence holds; license question recorded
+
+Context: a "better libmpv" review proposed a wide program (CLI player,
+scripting, IPC, Tauri plugin, bindings in eight languages, DVD/Blu-ray,
+sandboxed decoders). This entry adopts the compatible core and holds the
+existing scope fence. No new gate was needed for the adoptions (they match
+`01`/`04`); the fence cites the standing NEVERs.
+
+Adopted (all Rust-idiomatic; ports follow Rust idioms and the
+`windows-rs` patterns in `docs/20`, never C-isms):
+
+- Every internal GPU API becomes an external render target. D3D11 and
+  Vulkan exist or are in build; D3D12 and Metal follow their phases. The
+  embedder owns the device. mpv exposes only OpenGL plus software; that
+  gap is the reason this engine exists.
+- Dual mode. Mode A: embedder owns the device and target (requirements
+  query, explicit sync, color contract — `docs/22` §3). Mode B: the engine
+  owns the window from a raw window handle (`present/` owns it;
+  `d3d11_window.rs` is the first instance). Both modes stay covered.
+- Typed API plus versioned C ABI (shipped through 0.7). Explicit handles
+  and multi-instance sharing stay design goals. Fallback reasons surface
+  through `WARNING` today; a machine-readable `hw-tier` prop stays
+  deferred to 0.8.
+- The engine stays headless: no window is needed to run it (servers,
+  thumbnailing, tests). Custom-IO protocols stay read-only (S12b).
+  Per-API embedding examples land with their phases.
+
+Still out (standing NEVERs, no relitigation in code): CLI player binary,
+scripting/Lua, JSON IPC socket, config files, Tauri plugin, full binding
+suites, mpv.conf/Lua compat layer, DVD/Blu-ray structure, network
+protocols beyond S12b, out-of-process decoder sandbox (recorded as a
+post-1.0 idea only).
+
+License: recorded as an open question, not a decision. Facts: avio is
+MIT OR Apache-2.0 (workspace root). mpv is GPLv2+ by default. No GPL code
+is vendored (existing rule stands). The FFmpeg build-flag audit (GPL
+components in the linked FFmpeg, dynamic-linking posture, embedder
+guidance) runs on `agent/license-posture` and returns a proposed entry.
+No relicense happens without an explicit decision entry.
+
 ## 2026-10-10 — Gate: hooks S9 APPROVED WITH CONDITIONS (hook list + timeout + protocol)
 
 Context: S9 was the only post-1.0 slice with no decision entry at all

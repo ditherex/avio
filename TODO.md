@@ -28,6 +28,15 @@
 
 ## IN PROGRESS
 
+- Dual-mode + export-all-APIs (`agent/dual-mode`, worktree `../avio-dualmode`):
+  Mode-A export audit plus Mode-B engine-owned window prototype in
+  `present/` + `ffi/examples/` + new `docs/24-dual-mode-design.md`.
+  Reads mpv `video/out` windowing plus `docs/01/19/22`. No `ffi/src`
+  touches. Merges after review.
+- License posture (`agent/license-posture`, worktree `../avio-license`):
+  FFmpeg/libplacebo/libass license audit plus proposed `docs/04` entry
+  as `docs/24-license-posture.md` on the branch. No code changes.
+  Merges after review.
 - Windows setup: `agent/windows-setup` MERGED (build + `run.ps1` C matrix 470/472, accounting resolved via the `eof.c` pipe branch).
 - D3D11 full path code-complete on main (Tracks A+B+C+D + `playback.rs`
   present-tail follow-up; matrix green — see `docs/02` items 22–23).
