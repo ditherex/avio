@@ -17,6 +17,16 @@ default = []
 # Enables `engine-gpu-d3d/d3d11` so `engine_create(D3D11)` creates (or wraps)
 # a real shared device instead of the stub context. Off by default; Linux
 # builds never enable it.
+#
+# Deliberately NOT coupled to `engine-interop/windows-d3d11va-d3d` (which
+# implies `engine-decode/ffmpeg`, whose build script refuses
+# cross-compilation without a Windows FFmpeg sysroot): coupling would make
+# `cargo check -p engine-ffi --features d3d11 --target x86_64-pc-windows-msvc`
+# un-runnable from Linux, losing compile verification of the Windows-only
+# `render_d3d11va` arm and present tail. The Windows box enables the import
+# row explicitly: `--features d3d11,engine-interop/windows-d3d11va-d3d`
+# (Pixel-2 runbook). Without it, frames fail clean with a "not built"
+# diagnostic instead of rendering — never silent.
 d3d11 = ["engine-gpu-d3d/d3d11"]
 
 # Phase 1: Linux VA-API decode → Vulkan interop + libplacebo render.

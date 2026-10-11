@@ -46,6 +46,7 @@ pub const REQUIRED_FORMATS: &[DXGI_FORMAT] = &[
 ];
 
 #[cfg(feature = "d3d11")]
+#[derive(Clone)]
 pub struct D3dDevice {
     device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
     context: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
@@ -60,6 +61,7 @@ pub struct D3dDevice {
 }
 
 #[cfg(not(feature = "d3d11"))]
+#[derive(Clone)]
 pub struct D3dDevice {
     _priv: (),
 }

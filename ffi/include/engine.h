@@ -1243,12 +1243,75 @@ uint32_t engine_frame_width(const struct engine_frame *frame);
 uint32_t engine_frame_height(const struct engine_frame *frame);
 
 /**
+ * Return the D3D11VA array slice (texture-array index) of a frame.
+ *
+ * Non-D3D11 frames report 0. Null-safe (returns 0): new getters must not
+ * repeat the legacy `.expect` getters' abort-on-null contract (FFI
+ * soundness hardening, TODO NEXT-1).
+ */
+uint32_t engine_frame_subresource(const struct engine_frame *frame);
+
+/**
+ * Return the `DXGI_FORMAT` of a frame (read from `GetDesc` at import).
+ *
+ * Non-D3D11 frames report 0. Null-safe (returns 0), same contract as
+ * [`engine_frame_subresource`].
+ */
+uint32_t engine_frame_dxgi_format(const struct engine_frame *frame);
+
+/**
  * Release a frame back to the engine's pool.
  *
  * Must be called exactly once for each frame acquired via `engine_acquire_frame`.
  * The frame's GPU resources are freed on the render thread, not on the caller's.
  */
 void engine_release_frame(struct engine_ctx *ctx, struct engine_frame *frame);
+
+/**
+ * Attach a Win32 window to the D3D11 session (Pixel-2 present tail).
+ *
+ * Creates (or re-creates) the DXGI flip-model swapchain for `hwnd` at
+ * `width` x `height` on the shared device and drops any cached converter
+ * (geometry changed — it rebuilds lazily on first present). The swapchain
+ * lives in the context until the next attach or destroy.
+ *
+ * Returns 0 on success, negative on error: `-100` on null ctx / null hwnd,
+ * `-1` on failure with a diagnostic via `engine_last_error` (no device,
+ * no `d3d11` stack, DXGI failure). Presenting is
+ * [`engine_d3d11_present_frame`]; the window is never owned (no
+ * `MakeWindowAssociation` side effects beyond mpv's documented set).
+ *
+ * # Safety
+ *
+ * `hwnd` must be null or a live `HWND` (`*mut c_void` so the FFI surface
+ * never names a windowing type — docs/22 §3). Anything else is UB per the
+ * usual COM contract.
+ */
+int engine_d3d11_attach_window(struct engine_ctx *ctx, void *hwnd, uint32_t width, uint32_t height);
+
+/**
+ * Present an acquired D3D11 frame to the attached window (Pixel-2 tail).
+ *
+ * Blits the frame's decoder texture (array slice from the frame) to the
+ * attached swapchain backbuffer via the cached video converter, then
+ * `Present(1)` (vsync). Single shared device, no fences (mpv ordering,
+ * `video/out/d3d11/context.c:233-293`; docs/22 §2).
+ *
+ * The frame is **borrowed, not consumed**: it must still be returned via
+ * `engine_release_frame` exactly once. Safe to call at most once per
+ * acquire (a second present of the same frame re-presents the same
+ * texture — harmless, not an error).
+ *
+ * Returns 0 on success, negative on error: `-100` on null ctx / null
+ * frame, `-1` on failure with a diagnostic via `engine_last_error` (no
+ * attached window, non-D3D11 frame, converter or `Present` failure).
+ *
+ * # Safety
+ *
+ * Follows the `engine_acquire_frame` / `engine_release_frame` contract:
+ * `frame` must be live (acquired, not yet released).
+ */
+int engine_d3d11_present_frame(struct engine_ctx *ctx, const struct engine_frame *frame);
 
 /**
  * Wait for an event, blocking for at most `timeout_seconds`.

@@ -50,6 +50,10 @@ use playback::PlaybackSession;
 // path calls into D3D11, which only exists on Windows.
 #[cfg(all(target_os = "windows", feature = "d3d11"))]
 use engine_gpu_d3d::{converter::probe_video_support, D3dDevice};
+// Always-compiled D3D11 surface types (real with the feature, stubs without;
+// both exist on every config so the present externs keep one signature —
+// and one `engine.h` — everywhere).
+use engine_gpu_d3d::{converter::VideoConverter, swapchain::DxgiSwapchain};
 
 // ── API version ─────────────────────────────────────────────────────────────
 
@@ -206,6 +210,17 @@ pub struct EngineCtx {
     #[cfg(all(target_os = "windows", feature = "d3d11"))]
     #[allow(dead_code)]
     d3d11_device: Mutex<Option<D3dDevice>>,
+    /// Pixel-2 present tail (docs/19 §1f): attached DXGI swapchain + cached
+    /// video converter, both created by `engine_d3d11_attach_window` /
+    /// lazily on first present. Types exist on every config (stubs report
+    /// "not built"), so these fields — and the present externs — are
+    /// unconditional: one `engine.h` on all platforms. Read only by the
+    /// Windows + `d3d11` present path (`allow(dead_code)` until then, same
+    /// convention as `d3d11_device`).
+    #[allow(dead_code)]
+    d3d11_swapchain: Mutex<Option<DxgiSwapchain>>,
+    #[allow(dead_code)]
+    d3d11_converter: Mutex<Option<VideoConverter>>,
 }
 
 impl EngineCtx {
@@ -238,6 +253,8 @@ impl EngineCtx {
             render_initialized: AtomicBool::new(false),
             #[cfg(all(target_os = "windows", feature = "d3d11"))]
             d3d11_device: Mutex::new(None),
+            d3d11_swapchain: Mutex::new(None),
+            d3d11_converter: Mutex::new(None),
         }
     }
 
@@ -604,6 +621,13 @@ impl EngineCtx {
         let session = self.session.as_mut().expect("checked above");
         #[cfg(feature = "libplacebo")]
         session.attach_pipeline(self.render.lock().take());
+        // Move a clone of the shared D3D11 device into the render thread
+        // (the context copy stays alive for the session). Off the Windows +
+        // `d3d11` stack there is no device field — attach `None`.
+        #[cfg(all(target_os = "windows", feature = "d3d11"))]
+        session.attach_d3d11_device(self.d3d11_device.lock().clone());
+        #[cfg(not(all(target_os = "windows", feature = "d3d11")))]
+        session.attach_d3d11_device(None);
         session.spawn();
         // S8: mpv reinitializes playback on (re)start (`MPV_EVENT_PLAYBACK_RESTART`
         // on start of playback and after seeks — the seek leg is pushed by the
@@ -1038,6 +1062,12 @@ pub struct EngineFrame {
     height: u32,
     /// PTS in seconds.
     pts_seconds: f64,
+    /// D3D11VA array slice (`AVFrame.data[1]`), 0 unless the frame carries a
+    /// D3D11 payload. Read by `engine_d3d11_present_frame` (input-view
+    /// slice) and exposed via `engine_frame_subresource`.
+    subresource: u32,
+    /// `DXGI_FORMAT` read from `GetDesc` at import, 0 unless D3D11.
+    dxgi_format: u32,
     /// Recycle plumbing: sends the backing frame back to the render thread.
     recycle: RecycleHandle,
 }
@@ -1528,6 +1558,69 @@ unsafe fn d3d11_device_for_create(native_device: *mut c_void) -> Result<D3dDevic
     probe_video_support(&dev)
         .map_err(|e| format!("D3D11 video probe (needs Win8+ video interfaces): {e}"))?;
     Ok(dev)
+}
+
+impl EngineCtx {
+    /// Pixel-2 present tail (real stack only): blit the frame's decoder
+    /// texture to the attached swapchain backbuffer and `Present(1)`.
+    ///
+    /// Lock order is fixed device → swapchain → converter (this is the only
+    /// site that takes more than one, so no inversion is possible). The
+    /// converter builds lazily on first present and rebuilds whenever the
+    /// frame/swapchain geometry drifts (fail-closed, never stretched).
+    #[cfg(all(target_os = "windows", feature = "d3d11"))]
+    fn present_d3d11_frame_internal(&self, frame: &EngineFrame) -> c_int {
+        let Some(out) = frame.recycle.frame.as_ref() else {
+            self.set_error(&EngineError::InvalidState(
+                "engine_d3d11_present_frame: frame carries no backing output".into(),
+            ));
+            return -1;
+        };
+        let Some(d3d) = out.d3d_frame.as_ref() else {
+            self.set_error(&EngineError::InvalidState(
+                "engine_d3d11_present_frame: frame is not a D3D11 frame".into(),
+            ));
+            return -1;
+        };
+        let device_guard = self.d3d11_device.lock();
+        let Some(device) = device_guard.as_ref() else {
+            self.set_error(&EngineError::InvalidState(
+                "engine_d3d11_present_frame: no shared device".into(),
+            ));
+            return -1;
+        };
+        let swap_guard = self.d3d11_swapchain.lock();
+        let Some(swapchain) = swap_guard.as_ref() else {
+            self.set_error(&EngineError::InvalidState(
+                "engine_d3d11_present_frame: no window attached — call engine_d3d11_attach_window first"
+                    .into(),
+            ));
+            return -1;
+        };
+        let (sw, sh) = (swapchain.width(), swapchain.height());
+        let mut conv_guard = self.d3d11_converter.lock();
+        let stale = conv_guard
+            .as_ref()
+            .map(|c| !c.geometry_matches(d3d.width, d3d.height, sw, sh))
+            .unwrap_or(true);
+        if stale {
+            match VideoConverter::create(device, d3d.width, d3d.height, sw, sh) {
+                Ok(c) => *conv_guard = Some(c),
+                Err(e) => {
+                    self.set_error(&e.into());
+                    return -1;
+                }
+            }
+        }
+        let converter = conv_guard.as_ref().expect("converter just built");
+        match swapchain.present_frame(device, converter, d3d, 1) {
+            Ok(()) => 0,
+            Err(e) => {
+                self.set_error(&e.into());
+                -1
+            }
+        }
+    }
 }
 
 /// Destroy an engine context and release all GPU resources.
@@ -3170,6 +3263,8 @@ pub unsafe extern "C" fn engine_acquire_frame(ctx: *mut EngineCtx) -> *mut Engin
         width: out.width,
         height: out.height,
         pts_seconds: out.pts_seconds,
+        subresource: out.d3d_frame.as_ref().map(|f| f.subresource).unwrap_or(0),
+        dxgi_format: out.d3d_frame.as_ref().map(|f| f.dxgi_format).unwrap_or(0),
         recycle: RecycleHandle {
             tx,
             frame: Some(out),
@@ -3216,6 +3311,31 @@ pub unsafe extern "C" fn engine_frame_height(frame: *const EngineFrame) -> u32 {
     frame.height
 }
 
+/// Return the D3D11VA array slice (texture-array index) of a frame.
+///
+/// Non-D3D11 frames report 0. Null-safe (returns 0): new getters must not
+/// repeat the legacy `.expect` getters' abort-on-null contract (FFI
+/// soundness hardening, TODO NEXT-1).
+#[no_mangle]
+pub unsafe extern "C" fn engine_frame_subresource(frame: *const EngineFrame) -> u32 {
+    let Some(frame) = (unsafe { frame.as_ref() }) else {
+        return 0;
+    };
+    frame.subresource
+}
+
+/// Return the `DXGI_FORMAT` of a frame (read from `GetDesc` at import).
+///
+/// Non-D3D11 frames report 0. Null-safe (returns 0), same contract as
+/// [`engine_frame_subresource`].
+#[no_mangle]
+pub unsafe extern "C" fn engine_frame_dxgi_format(frame: *const EngineFrame) -> u32 {
+    let Some(frame) = (unsafe { frame.as_ref() }) else {
+        return 0;
+    };
+    frame.dxgi_format
+}
+
 /// Release a frame back to the engine's pool.
 ///
 /// Must be called exactly once for each frame acquired via `engine_acquire_frame`.
@@ -3229,6 +3349,119 @@ pub unsafe extern "C" fn engine_release_frame(ctx: *mut EngineCtx, frame: *mut E
     // SAFETY: we own the allocation from engine_acquire_frame. Dropping the box
     // sends the backing frame over the recycle channel to the render thread.
     drop(unsafe { Box::from_raw(frame) });
+}
+
+/// Attach a Win32 window to the D3D11 session (Pixel-2 present tail).
+///
+/// Creates (or re-creates) the DXGI flip-model swapchain for `hwnd` at
+/// `width` x `height` on the shared device and drops any cached converter
+/// (geometry changed — it rebuilds lazily on first present). The swapchain
+/// lives in the context until the next attach or destroy.
+///
+/// Returns 0 on success, negative on error: `-100` on null ctx / null hwnd,
+/// `-1` on failure with a diagnostic via `engine_last_error` (no device,
+/// no `d3d11` stack, DXGI failure). Presenting is
+/// [`engine_d3d11_present_frame`]; the window is never owned (no
+/// `MakeWindowAssociation` side effects beyond mpv's documented set).
+///
+/// # Safety
+///
+/// `hwnd` must be null or a live `HWND` (`*mut c_void` so the FFI surface
+/// never names a windowing type — docs/22 §3). Anything else is UB per the
+/// usual COM contract.
+#[no_mangle]
+pub unsafe extern "C" fn engine_d3d11_attach_window(
+    ctx: *mut EngineCtx,
+    hwnd: *mut c_void,
+    width: u32,
+    height: u32,
+) -> c_int {
+    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+        return -100;
+    };
+    if hwnd.is_null() {
+        ctx.set_error(&EngineError::InvalidState(
+            "engine_d3d11_attach_window: hwnd was null".into(),
+        ));
+        return -100;
+    }
+    #[cfg(all(target_os = "windows", feature = "d3d11"))]
+    {
+        let device_guard = ctx.d3d11_device.lock();
+        let Some(device) = device_guard.as_ref() else {
+            ctx.set_error(&EngineError::InvalidState(
+                "engine_d3d11_attach_window: no shared device — engine_create(D3D11) was not used"
+                    .into(),
+            ));
+            return -1;
+        };
+        match DxgiSwapchain::create_or_resize(device, hwnd, width, height) {
+            Ok(swapchain) => {
+                *ctx.d3d11_swapchain.lock() = Some(swapchain);
+                *ctx.d3d11_converter.lock() = None;
+                0
+            }
+            Err(e) => {
+                ctx.set_error(&e.into());
+                -1
+            }
+        }
+    }
+    #[cfg(not(all(target_os = "windows", feature = "d3d11")))]
+    {
+        let _ = (hwnd, width, height);
+        ctx.set_error(&EngineError::GpuError {
+            backend: "d3d".into(),
+            msg: "D3D11 swapchain requires Windows + the 'd3d11' feature".into(),
+        });
+        -1
+    }
+}
+
+/// Present an acquired D3D11 frame to the attached window (Pixel-2 tail).
+///
+/// Blits the frame's decoder texture (array slice from the frame) to the
+/// attached swapchain backbuffer via the cached video converter, then
+/// `Present(1)` (vsync). Single shared device, no fences (mpv ordering,
+/// `video/out/d3d11/context.c:233-293`; docs/22 §2).
+///
+/// The frame is **borrowed, not consumed**: it must still be returned via
+/// `engine_release_frame` exactly once. Safe to call at most once per
+/// acquire (a second present of the same frame re-presents the same
+/// texture — harmless, not an error).
+///
+/// Returns 0 on success, negative on error: `-100` on null ctx / null
+/// frame, `-1` on failure with a diagnostic via `engine_last_error` (no
+/// attached window, non-D3D11 frame, converter or `Present` failure).
+///
+/// # Safety
+///
+/// Follows the `engine_acquire_frame` / `engine_release_frame` contract:
+/// `frame` must be live (acquired, not yet released).
+#[no_mangle]
+pub unsafe extern "C" fn engine_d3d11_present_frame(
+    ctx: *mut EngineCtx,
+    frame: *const EngineFrame,
+) -> c_int {
+    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+        return -100;
+    };
+    let Some(frame) = (unsafe { frame.as_ref() }) else {
+        return -100;
+    };
+    #[cfg(all(target_os = "windows", feature = "d3d11"))]
+    {
+        return ctx.present_d3d11_frame_internal(frame);
+    }
+    #[cfg(not(all(target_os = "windows", feature = "d3d11")))]
+    {
+        let _ = frame;
+        ctx.set_error(&EngineError::GpuError {
+            backend: "d3d".into(),
+            msg: "D3D11 present requires Windows + the 'd3d11' feature".into(),
+        });
+        -1
+    }
 }
 
 // ── Event system ─────────────────────────────────────────────────────────────
@@ -8980,5 +9213,49 @@ mod tests {
         let dst = malloc_node();
         assert_eq!(unsafe { engine_event_to_node(dst, &ev) }, -6);
         destroy_c_tree(dst);
+    }
+
+    #[test]
+    fn d3d11_present_externs_reject_null() {
+        unsafe {
+            assert_eq!(
+                engine_d3d11_attach_window(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0,
+                    0
+                ),
+                -100
+            );
+            assert_eq!(
+                engine_d3d11_present_frame(std::ptr::null_mut(), std::ptr::null()),
+                -100
+            );
+            assert_eq!(engine_frame_subresource(std::ptr::null()), 0);
+            assert_eq!(engine_frame_dxgi_format(std::ptr::null()), 0);
+        }
+    }
+
+    #[test]
+    fn d3d11_present_without_device_or_window_fails_clean() {
+        let mut ctx = bare_ctx();
+        let ctxp: *mut EngineCtx = &mut ctx;
+        unsafe {
+            // Bogus-but-non-null hwnd, no device, no window: clean -1 on
+            // every config (Windows box: DXGI rejects the handle; no
+            // dereference happens anywhere on this path).
+            assert_eq!(
+                engine_d3d11_attach_window(ctxp, 0x1 as *mut c_void, 640, 480),
+                -1
+            );
+            assert_eq!(
+                engine_d3d11_present_frame(ctxp, std::ptr::null()),
+                -100
+            );
+        }
+        assert!(
+            ctx.last_error.lock().is_some(),
+            "failures must leave a diagnostic for engine_last_error"
+        );
     }
 }

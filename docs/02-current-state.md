@@ -232,8 +232,7 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     merged/contained and deleted — only `main` remains locally and on
     remote; workspace-root zips removed. Next: tracks A+B+D parallel,
     then C (converter + FFI wiring + Pixels 1–2).
-22. D3D11 tracks A+B+D merged (2026-10-11, order B→A→D, all green):
-    B (`frame.rs` D3dFrame + zero-copy import + `get_format_d3d11`/wrap
+22. D3D11 tracks A+B+D merged (2026-10-11, order B→A→D, all green):    B (`frame.rs` D3dFrame + zero-copy import + `get_format_d3d11`/wrap
     Blockers A/B + pool formula `codec + max(6,queue+held+1) − 1` + drift
     test) → A (`swapchain.rs` 1b + VIDEO_SUPPORT flag fix + BGRA verdict
     + `d3d11_window.rs` example) → D (`open_default_backend` + sync-proof
@@ -244,3 +243,20 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     `verify.ps1`); example-without-feature on windows target fails
     against stubs by design (box command always passes the feature).
     Next: Track C (converter + `ffi/src/lib.rs` 1e wiring, sequenced).
+23. D3D11 Track C merged + `playback.rs` present-tail follow-up landed on
+    main (2026-10-11, coordinator): `VideoConverter` + `engine_create(D3D11)`
+    (merged) then `render_d3d11va` arm (dual-cfg like `render_vaapi`) +
+    `D3dDevice::Clone` + `DxgiSwapchain::present_frame` (backbuffer never
+    stored) + `OutputFrame.d3d_frame`/`EngineFrame.subresource,dxgi_format`
+    (opaque-type fields, no ABI break) + 4 additive externs
+    (`engine_d3d11_attach_window`, `engine_d3d11_present_frame`,
+    `engine_frame_subresource`, `engine_frame_dxgi_format`; header regen,
+    no ABI change) + null-clean tests. Deliberate non-coupling: ffi `d3d11`
+    does NOT imply the interop import row (ffmpeg sysroot would kill the
+    Linux→Windows cross-check); box enables both features explicitly and a
+    missing row fails loud, never silent. Audio NOT wired: no audio frame
+    pump exists in playback (metadata only), so a backend object would be
+    dead — audio feed needs a designed demux-audio pump first. Matrix:
+    baseline/all-targets 0 errors, header ✓, msvc (gpu-d3d, ffi+d3d11,
+    audio) 0, headless 303/303 + audio+cpal 45/45, warning parity.
+    Next: Windows-box Pixel 0/1/2 runbook (see item 24 / Track C report).

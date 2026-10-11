@@ -155,6 +155,63 @@ impl DxgiSwapchain {
         Ok(())
     }
 
+    /// Blit one imported D3D11 frame to the backbuffer and present (Pixel-2
+    /// tail): `GetBuffer(0)` → `converter.blt(...)` → drop backbuffer →
+    /// `present(sync_interval)`.
+    ///
+    /// The backbuffer wrapper lives only inside this call, so mpv's
+    /// no-live-backbuffer-at-resize invariant (`context.c:157-160`) holds by
+    /// construction — same rule `clear` follows. The device lock is taken
+    /// inside `blt` (Track-B finding); `GetBuffer`/`Present` need none.
+    /// Geometry mismatch is `blt`'s fail-closed error (recreate the
+    /// converter), never a stretched frame.
+    #[cfg(feature = "d3d11")]
+    pub fn present_frame(
+        &self,
+        device: &super::device::D3dDevice,
+        converter: &super::converter::VideoConverter,
+        frame: &super::frame::D3dFrame,
+        sync_interval: u32,
+    ) -> Result<(), GpuD3dError> {
+        use windows::core::Interface as _;
+        use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+
+        // SAFETY: `self.swapchain` is a live flip-model swapchain; buffer 0
+        // always exists on one (`clear` precedent).
+        let backbuffer: ID3D11Texture2D =
+            unsafe { self.swapchain.GetBuffer(0) }.map_err(|e| GpuD3dError::Swapchain {
+                hresult: hr_to_u32(e.code().0),
+                msg: format!("present_frame: GetBuffer(0) failed: {e}"),
+            })?;
+        // SAFETY: `backbuffer` is live; it drops at scope end, before
+        // `present` runs below.
+        let backbuffer_ptr = backbuffer.as_raw();
+        // SAFETY: `backbuffer_ptr` is a live texture on the shared device
+        // (`blt` contract); null is a clean error inside `blt`.
+        unsafe { converter.blt(device, frame, backbuffer_ptr) }.map_err(|e| {
+            GpuD3dError::Swapchain {
+                hresult: crate::E_FAIL,
+                msg: format!("present_frame: converter blt failed: {e}"),
+            }
+        })?;
+        drop(backbuffer);
+        self.present(sync_interval)
+    }
+
+    /// Stub `present_frame` — same signature so callers compile on every
+    /// config; always "not built".
+    #[cfg(not(feature = "d3d11"))]
+    pub fn present_frame(
+        &self,
+        device: &super::device::D3dDevice,
+        converter: &super::converter::VideoConverter,
+        frame: &super::frame::D3dFrame,
+        sync_interval: u32,
+    ) -> Result<(), GpuD3dError> {
+        let _ = (self, device, converter, frame, sync_interval);
+        Err(GpuD3dError::NotBuilt)
+    }
+
     /// Clear the swapchain backbuffer to a solid color (Pixel-0 helper).
     ///
     /// `GetBuffer(0)` → `CreateRenderTargetView` → immediate-context

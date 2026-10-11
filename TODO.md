@@ -26,9 +26,13 @@
 ## IN PROGRESS
 
 - Windows setup: `agent/windows-setup` MERGED (build + `run.ps1` C matrix 470/472, accounting resolved via the `eof.c` pipe branch).
-- D3D11 tracks A+B+D: MERGED to main (B→A→D, matrix green — see `docs/02` item 22).
-  Next: Track C — converter module + `ffi/src/lib.rs` 1e wiring (sole-writer hotspot) + D's audio-wiring follow-up (`open_default_backend` at session start, `write` feed, delay into `AvSync`, `reset` on seek) + B's shared-lock requirement (render-thread context calls under the D3D11VA shared/device lock).
-  Refs: `docs/19` (Pixel-2: copy-default mpv-verified, zero-copy non-negotiable, proof = PNG artifact + transcript), `docs/21` (tracks plan), `docs/22` (oracle + API surface + build order; BGRA verdict landed, VIDEO_SUPPORT fix landed).
+- D3D11 full path code-complete on main (Tracks A+B+C+D + `playback.rs`
+  present-tail follow-up; matrix green — see `docs/02` items 22–23).
+  Next: Windows-box Pixel 0/1/2 runbook — `verify.ps1`, `d3d11_window`
+  Pixel-0 run, Pixel-1 SW-upload + Pixel-2 zero-copy runs with
+  `--features d3d11,engine-interop/windows-d3d11va-d3d`, PNG artifacts +
+  transcripts, debug-layer log. Deferred (designed, not started):
+  demux-audio pump feeding `open_default_backend` (no dead objects wired).
 - Branch hygiene 2026-10-11: all agent branches verified merged/contained and deleted — only `main` remains locally and on remote; workspace-root zips removed (copies in `attached_assets/`).
 - Tier-1 next (`docs/14` steps 3–4): VAAPI readback arm (`interop/src/linux_vaapi_vulkan.rs` + per-frame fallback in `ffi/src/playback.rs`) → probing middle slot (`ffi/src/lib.rs`). Steps 5–7 OS-gated after.
 - Claim via `.github/ISSUE_TEMPLATE/agent-task.md` before starting new work.

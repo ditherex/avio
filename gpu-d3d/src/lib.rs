@@ -28,6 +28,8 @@ mod device_tests;
 
 pub use device::D3dDevice;
 pub use frame::D3dFrame;
+pub use swapchain::DxgiSwapchain;
+pub use converter::VideoConverter;
 
 use engine_core::EngineError;
 use thiserror::Error;

@@ -55,6 +55,7 @@ use engine_core::{
     PropertyRegistry,
 };
 use engine_decode::{DecodeError, HwFrame, VideoDecoder};
+use engine_gpu_d3d::{D3dDevice, D3dFrame};
 use parking_lot::Mutex;
 
 // ── Command / message types ────────────────────────────────────────────────
@@ -105,6 +106,11 @@ pub(crate) struct OutputFrame {
     pub(crate) height: u32,
     /// Presentation timestamp in seconds.
     pub(crate) pts_seconds: f64,
+    /// Imported D3D11 frame (texture + slice + pool-slot guard), present only
+    /// on the D3D11VA path. Held here so the texture outlives the queue and
+    /// is still alive when `engine_d3d11_present_frame` runs; drops (COM
+    /// release, thread-safe) wherever the `OutputFrame` itself drops.
+    pub(crate) d3d_frame: Option<D3dFrame>,
     /// Runs exactly once, on the render thread, to free the backing texture
     /// (e.g. return the pl_tex to libplacebo's pool).
     pub(crate) recycle_drop: Option<Box<dyn FnOnce() + Send>>,
@@ -252,6 +258,11 @@ pub(crate) struct Renderer {
     /// render thread by `engine_play`; dropped there on shutdown.
     #[cfg(feature = "libplacebo")]
     pipeline: Option<Box<crate::RenderPipelineHandle>>,
+    /// Windows D3D11 shared device, moved into the render thread at spawn
+    /// (mirrors `attach_pipeline`). The `render_d3d11va` arm imports through
+    /// it; `None` off the D3D11 path. `D3dDevice` is `Clone` (COM AddRef),
+    /// so the `EngineCtx` copy stays alive independently.
+    d3d11_device: Option<D3dDevice>,
     /// Warn about the software passthrough at most once.
     warned_software: bool,
 }
@@ -261,6 +272,7 @@ impl Renderer {
         Self {
             #[cfg(feature = "libplacebo")]
             pipeline: None,
+            d3d11_device: None,
             warned_software: false,
         }
     }
@@ -272,6 +284,12 @@ impl Renderer {
         self.pipeline = pipeline;
     }
 
+    /// Attach the shared D3D11 device (cloned at spawn; the context copy
+    /// stays alive). Called once when the threads spawn.
+    pub(crate) fn attach_d3d11_device(&mut self, device: Option<D3dDevice>) {
+        self.d3d11_device = device;
+    }
+
     fn render_frame(&mut self, frame: HwFrame) -> Result<OutputFrame, EngineError> {
         // Dispatch by `matches!` (which does not borrow) so `frame` can move
         // into the per-surface renderer.
@@ -280,6 +298,15 @@ impl Renderer {
             engine_decode::HwSurfaceHandle::Software { .. }
         ) {
             return self.render_software(frame);
+        }
+        // `D3d11va` exists only on Windows (per-OS handle gating in
+        // `decode/src/hw_frame.rs`, same as `Vaapi` on Linux).
+        #[cfg(target_os = "windows")]
+        if matches!(
+            frame.handle,
+            engine_decode::HwSurfaceHandle::D3d11va { .. }
+        ) {
+            return self.render_d3d11va(frame);
         }
         #[cfg(all(
             feature = "linux-vaapi-vulkan",
@@ -341,8 +368,48 @@ impl Renderer {
             width: out.width,
             height: out.height,
             pts_seconds: frame.pts_seconds(),
+            d3d_frame: None,
             recycle_drop: Some(Box::new(move || drop(out))),
         })
+    }
+
+    /// D3D11VA → D3D11 native import (Windows + `d3d11` feature). Zero-copy:
+    /// the import `AddRef`s the decoder texture and the resulting
+    /// [`D3dFrame`] rides in the [`OutputFrame`] until release, so the pool
+    /// slot stays pinned exactly as long as the texture is reachable
+    /// (mpv `video/out/d3d11/hwdec_d3d11va.c:247-282`; docs/19 §1d).
+    #[cfg(all(target_os = "windows", feature = "d3d11"))]
+    fn render_d3d11va(&mut self, frame: HwFrame) -> Result<OutputFrame, EngineError> {
+        let device = self.d3d11_device.as_ref().ok_or_else(|| {
+            EngineError::InvalidState(
+                "D3D11VA frame but no shared device — engine_create(D3D11) was not used".into(),
+            )
+        })?;
+
+        let d3d_frame =
+            engine_interop::windows_d3d11va_d3d::import_d3d11va_to_d3d(&frame, device)
+                .map_err(EngineError::from)?;
+
+        Ok(OutputFrame {
+            native_handle: d3d_frame.resource_ptr,
+            width: d3d_frame.width,
+            height: d3d_frame.height,
+            pts_seconds: frame.pts_seconds(),
+            d3d_frame: Some(d3d_frame),
+            // No closure needed: the `d3d_frame` field drops (COM release,
+            // thread-safe) with the `OutputFrame` wherever that happens.
+            recycle_drop: None,
+        })
+    }
+
+    /// D3D11VA frames on Windows builds without the `d3d11` feature cannot
+    /// be presented yet (same dual-definition pattern as `render_vaapi`).
+    #[cfg(all(target_os = "windows", not(feature = "d3d11")))]
+    fn render_d3d11va(&mut self, frame: HwFrame) -> Result<OutputFrame, EngineError> {
+        let _ = frame;
+        Err(EngineError::InteropError(
+            "D3D11VA rendering requires Windows + the 'd3d11' feature".into(),
+        ))
     }
 
     /// VA-API frames on builds without the full render stack (interop +
@@ -386,6 +453,7 @@ impl Renderer {
             width: frame.width,
             height: frame.height,
             pts_seconds: frame.pts_seconds(),
+            d3d_frame: None,
             recycle_drop: Some(Box::new(move || {
                 drop(keep_alive);
             })),
@@ -1034,6 +1102,19 @@ impl PlaybackSession {
         }
     }
 
+    /// Attach the shared D3D11 device (cloned at spawn) so it moves into the
+    /// render thread at spawn. Mirrors `attach_pipeline`.
+    pub(crate) fn attach_d3d11_device(&mut self, device: Option<D3dDevice>) {
+        match &mut self.renderer {
+            Some(r) => r.attach_d3d11_device(device),
+            None => {
+                let mut r = Renderer::new();
+                r.attach_d3d11_device(device);
+                self.renderer = Some(r);
+            }
+        }
+    }
+
     /// Spawn the worker threads. Idempotent (safe to call on resume).
     ///
     /// Must be called after `playing` is set so the threads start working.
@@ -1144,6 +1225,7 @@ mod tests {
                 width: i as u32,
                 height: 1,
                 pts_seconds: i as f64,
+                d3d_frame: None,
                 recycle_drop: Some(Box::new(move || {
                     drops.fetch_add(1, Ordering::Relaxed);
                 })),
@@ -1164,6 +1246,37 @@ mod tests {
         let third = q.pop().unwrap();
         assert_eq!(third.pts_seconds, 4.0);
         assert!(q.pop().is_none());
+    }
+
+    /// A D3D11VA frame on a Windows build without the `d3d11` feature must
+    /// fail with a clean `EngineError` — never a panic, never a silent
+    /// success. (With the feature the same arm imports zero-copy; without a
+    /// device to import with there is only the clean error.) Windows-only:
+    /// the `D3d11va` handle variant itself is Windows-gated, so Linux has
+    /// no such frame to feed this arm.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn d3d11va_frame_errors_cleanly_off_target() {
+        let frame = HwFrame::new(
+            HwSurfaceHandle::D3d11va {
+                texture_ptr: std::ptr::null_mut(),
+                subresource: 0,
+            },
+            0,
+            40_000,
+            64,
+            48,
+            0,
+            ColorMetadata::default(),
+        );
+        let mut renderer = Renderer::new();
+        let err = renderer
+            .render_frame(frame)
+            .expect_err("D3D11VA must not render without the Windows+d3d11 stack");
+        assert!(
+            !err.to_string().is_empty(),
+            "import failure must carry a diagnostic, got empty"
+        );
     }
 
     /// Drive a full session end to end with synthetic software frames: decode
