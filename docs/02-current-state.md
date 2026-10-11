@@ -278,6 +278,12 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     path). Rule in `docs/04`: distributed builds need LGPL-only FFmpeg
     over dynamic link; dev build is non-distributable; no relicense.
     Open: LGPL source pin, CI gate, `docs/03` label, embedder notice.
+27. mpv library-vs-player map (`docs/25`, coordinator): every mpv dir
+    ruled MIRROR (contract), PORT (oracle→Rust), REF (facts), or OUT
+    (player side, never). Superpowered deltas restated (all-APIs export,
+    dual-mode, typed ABI, reported fallbacks, multi-instance, headless).
+    Side-door rule: no OUT item returns via example, helper, or
+    "temporary" port without a `docs/04` entry first.
 26. Dual-mode merged (`agent/dual-mode`): `docs/24-dual-mode-design.md`
     (mpv windowing oracle cites; Mode-A gaps: requirements query, device
     import beyond D3D11, sync contract, color contract) +

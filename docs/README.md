@@ -31,6 +31,8 @@ repo root (`AGENTS.md`), then read the docs in the order that file gives.
 | [22-d3d11-full-path-plan.md](22-d3d11-full-path-plan.md) | mpv-oracle full-path plan plus API surface plus build order | reference, Windows |
 | [23-agent-ready-system.md](23-agent-ready-system.md) | Agent-ready standard: file layout, writing rules, lint, CI | standing rules |
 | [24-dual-mode-design.md](24-dual-mode-design.md) | Dual-mode design: Mode-A export audit plus Mode-B engine-owned window | active |
+| [24-license-posture.md](24-license-posture.md) | License audit: per-dep table, linkage proof, embedder matrix | reference |
+| [25-mpv-lib-vs-player-map.md](25-mpv-lib-vs-player-map.md) | mpv tree map: library vs player stances per folder | standing rules |
 | [spec/](spec/) | Frozen review pack (control plane, data plane, testing, scope, Windows) | snapshot |
 | [archive/](archive/) | Superseded snapshots plus session history | history |
 
