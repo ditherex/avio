@@ -22,6 +22,7 @@ reference implementation is the full mpv tree at `../mpv/` (sibling clone via
 | [12-master-plan-0-6.md](12-master-plan-0-6.md) | Roadmap 0.5→1.0 + executable blueprint: ABI 0.6 (formats, strings, metadata; playlist is 0.7) | next code work |
 | [13-parallel-agents.md](13-parallel-agents.md) | Worktree + branch + merge discipline for parallel agents | standing rules |
 | [19-d3d11-first-pixels.md](19-d3d11-first-pixels.md) | Blueprint for first-ever pixels via a D3D11 backend (steps 1a-1f) | active, Windows |
+| [21-d3d11-parallel-plan.md](21-d3d11-parallel-plan.md) | Parallel completion plan: tracks A–D for full video+audio end to end | active, Windows |
 | [20-d3d11-windows-traps.md](20-d3d11-windows-traps.md) | **Read before writing any D3D11/DXGI code.** Measured API facts, PowerShell traps, testing traps | standing rules, Windows |
 | [archive/](archive/) | Superseded snapshots + session history, kept for provenance | historical |
 
