@@ -25,6 +25,7 @@
 
 use crossbeam_channel::{Select, bounded, Receiver, Sender, TryRecvError};
 use parking_lot::Mutex;
+#[cfg(unix)]
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -279,7 +280,9 @@ impl std::error::Error for MaskError {}
 /// `wake_pipe` call, `None` forever on non-Unix).
 #[derive(Default)]
 struct PipeState {
+    #[cfg(unix)]
     read: Option<RawFd>,
+    #[cfg(unix)]
     write: Option<RawFd>,
 }
 

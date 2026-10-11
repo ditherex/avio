@@ -31,7 +31,12 @@
  */
 #include "common.h"
 
+/* On Windows the pthread_create/join pair used below comes from
+ * common.h's shim (pthread_win32.h) -- MSVC/clang have no <pthread.h>.
+ * Keep this include Unix-only. */
+#ifndef _WIN32
 #include <pthread.h>
+#endif
 
 /* Find key in a MAP node; NULL when absent or not a map. */
 static engine_node_t *map_find(engine_node_t *n, const char *key)

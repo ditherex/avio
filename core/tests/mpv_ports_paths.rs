@@ -167,6 +167,16 @@ fn join_rows_match_paths_c_48_55() {
     }
 }
 
+// These two rows drive `..` through the `realpath`/canonicalize branch using
+// a host tempdir as the cwd. `path_is_absolute` above is the POSIX
+// `starts_with('/')` rule (upstream non-DOS branch), so a Windows cwd
+// (`C:\...`) reads as *relative* and gets joined onto itself — a property of
+// these test-local Unix helpers, not of the product (`core` has no path
+// normalisation code; `std::path` covers the need, per the ledger §2 row 8).
+// Upstream splits the same rows across `#if HAVE_DOS_PATHS`, and this file
+// already CUTs every DOS row above ("no Windows target"), so the
+// tempdir-dependent rows are Unix-gated for the same reason.
+#[cfg(unix)]
 #[test]
 fn normalize_rows_match_paths_c_76_92_106_112() {
     // URL passthrough (`paths.c:76`) and absolute collapse rows (`:78`,
@@ -214,6 +224,7 @@ fn normalize_rows_match_paths_c_76_92_106_112() {
     drop_scratch(&dir);
 }
 
+#[cfg(unix)]
 #[test]
 fn normalize_dotdot_uses_created_tempdirs() {
     // `..` resolves via canonicalize (the `realpath` branch,
