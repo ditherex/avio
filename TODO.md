@@ -25,8 +25,10 @@
 
 ## IN PROGRESS
 
+- Windows setup: `agent/windows-setup` MERGED (build + `run.ps1` C matrix 470/472 — per-binary accounting owed in review; see merge commit).
+  Next: claim `agent/d3d11-phase4` and execute `docs/19-d3d11-first-pixels.md` (first pixels on the Intel box, H.264 native path).
 - Tier-1 next (`docs/14` steps 3–4): VAAPI readback arm (`interop/src/linux_vaapi_vulkan.rs` + per-frame fallback in `ffi/src/playback.rs`) → probing middle slot (`ffi/src/lib.rs`). Steps 5–7 OS-gated after.
-- Claim via `.github/ISSUE_TEMPLATE/agent-task.md` before starting new work. Merged this session (smallest-first): cpuframe → upload → chapters → lang → ledger. All 5 agent branches merged; worktrees still on disk for reference.
+- Claim via `.github/ISSUE_TEMPLATE/agent-task.md` before starting new work.
 
 ## NEXT (in order)
 

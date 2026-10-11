@@ -203,7 +203,7 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     (`agent/auditfix`: citations, weak asserts, wording; json alnum-tail divergence documented+tested);
     engine defect fixed (`agent/idem`): pause-on-Paused / play-on-Playing now idempotent 0 per documented no-op contract
     (mpv `set_pause_state` evidence; `can_play/can_pause` guards unchanged so `cycle pause` still toggles).
-19. Tier-1 steps 1–2 + chapter/track lists merge wave (coordinator, smallest-first):
+19. Tier-1 steps 1–2 + chapter/track lists + lang + ledger merge wave (coordinator, smallest-first):
     `agent/cpuframe` (CpuFrame + `to_cpu_frame`, 11 tests) → `agent/upload`
     (upload entry + shared tail, mirror dropped for the canonical type, 7 §10.2
     tests) → `agent/chapters` (kinds 15–17 + `engine_get_property_node` +
@@ -211,3 +211,10 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     Env reset mid-session: full `bootstrap.sh` re-provision (toolchain + nix
     profile wiped), per-worktree configs regenerated, orphan `s10-wip` stash
     verified superseded by 64927b0 and dropped, `CLAUDE.md` symlinks restored.
+20. Windows setup merged (`agent/windows-setup`): cfg-gated Unix wake-pipe
+    types, `scripts/windows/` provisioning (FFMPEG_DIR + BtbN 7.1/8.1 matrix
+    note in `docs/03`), `run.ps1` C matrix green on the Intel box (470/472 —
+    per-binary accounting owed), `common.h` QPC/nanosleep + pthread shims.
+    Sync 1µs flake fixed on main (5 ms bands, 5/5 + full workspace) to unblock
+    `verify.ps1` green on rebase. Next: `agent/d3d11-phase4` per
+    `docs/19-d3d11-first-pixels.md` (first pixels, H.264 native path).
