@@ -49,6 +49,15 @@ Current pinned versions in the machine-bake (newest the `stable-25_05` channel s
 - **vulkan-loader 1.4.313.0-dev** (was 1.3.296.0-dev).
 - **ffmpeg-full 7.1.1-dev** (unchanged — the channel does not ship 8.x/9.x; `ffmpeg-sys-next` 8.1.0 already supports up to FFmpeg 8.1 the moment the store catches up).
 
+> Version-matrix note (2026-10-11): `ffmpeg-sys-next` 8.1.0 runs bindgen
+> against the locally installed headers at build time, so each environment
+> is self-consistent (this VM: 7.1.1 headers → v7 bindings; the Windows
+> workstation: 8.1.2 headers → v8 bindings). There is no cross-version skew
+> *within* a machine. The residual risk is Rust code calling APIs that
+> differ between 7.x and 8.x (e.g. `postproc`, gone in 8) — that surfaces
+> as a per-machine build break, never silent corruption. Keep both
+> environments building; the CI matrix owns the proof.
+
 ### libplacebo v5+ colour API (migrated from v3)
 
 `render/src/engine_placebo_shim.c` now targets the v5+ colour API. HDR brightness lives in `pl_color_space.hdr` (`struct pl_hdr_metadata`) as **absolute cd/m²** (`min_luma`/`max_luma`/`max_cll`/`max_fall`) — the v3 flat `sig_peak`/`sig_avg` fields (relative to `PL_COLOR_SDR_WHITE`) no longer exist, and the v6+ context is a `pl_log` (the old `pl_context_create(api_ver, &params)` is gone). Always check the installed version before writing colour code. See `04-decisions.md` for the implications.
