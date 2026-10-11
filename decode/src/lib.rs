@@ -44,7 +44,7 @@ pub mod packet_queue;
 
 pub use audio::{AudioDecoder, AudioFrame};
 pub use decoder::VideoDecoder;
-pub use hw_frame::{ColorMetadata, HwFrame, HwSurfaceHandle};
+pub use hw_frame::{ColorMetadata, CpuFrame, HwFrame, HwSurfaceHandle};
 
 use engine_core::EngineError;
 use thiserror::Error;

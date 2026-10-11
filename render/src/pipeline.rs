@@ -19,7 +19,7 @@
 //! orchestrator must drive the pipeline from one thread.
 
 use crate::{RenderError, RenderParams};
-use engine_decode::hw_frame::ColorMetadata;
+use engine_decode::hw_frame::{ColorMetadata, CpuFrame};
 
 #[cfg(has_libplacebo)]
 use crate::ffi;
@@ -28,34 +28,9 @@ use std::ffi::c_void;
 
 // ── Tier-1/Tier-2 CPU frame carrier + software-upload plan ───────────────────
 // Design: `docs/14-tier1-fallback-design.md` §5 (carrier) + §6 (upload path).
-
-/// Tier-1/Tier-2 CPU frame carrier: owned, self-describing CPU bytes.
-///
-/// Field-for-field mirror of the §5 spec. The canonical home of this type is
-/// `engine_decode::hw_frame::CpuFrame` (step 1, decode crate); until that
-/// lands, this identical mirror lets the upload entry point compile and lets
-/// the headless upload-path tests (§10.2) run. When step 1 lands, delete this
-/// struct and `use engine_decode::hw_frame::CpuFrame` instead — the field
-/// names and types below match the spec exactly, so call sites carry over.
-#[derive(Debug)]
-pub struct CpuFrame {
-    /// Frame width in pixels (must be non-zero and even: 4:2:0 chroma is
-    /// half-width).
-    pub width: u32,
-    /// Frame height in pixels (must be non-zero and even: 4:2:0 chroma is
-    /// half-height; odd heights are `UnsupportedFormat` per §5).
-    pub height: u32,
-    /// `AV_PIX_FMT_*` value (v1: NV12 and P010 only).
-    pub pix_fmt: i32,
-    /// Owned plane bytes: `[luma, chroma]` for NV12/P010.
-    pub planes: [Vec<u8>; 2],
-    /// Row stride in bytes per plane (may exceed `width * bytes_per_pixel`).
-    pub strides: [usize; 2],
-    /// Colour/HDR metadata — cloned through from the source `HwFrame`.
-    pub color_metadata: ColorMetadata,
-    /// Presentation timestamp in microseconds.
-    pub pts_us: i64,
-}
+//
+// The carrier is the canonical `engine_decode::hw_frame::CpuFrame` (step 1,
+// decode crate — merged); everything below borrows it.
 
 /// `AV_PIX_FMT_NV12` (`libavutil/pixfmt.h`): 8-bit 4:2:0, Y + interleaved UV.
 pub const AV_PIX_FMT_NV12: i32 = 23;
