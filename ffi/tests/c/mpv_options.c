@@ -97,8 +97,9 @@ int main(int argc, char **argv)
         double d = -1.0;
         CHECK(wait_file_loaded(ctx, &d, 15.0) == 1, "19 FILE_LOADED arrived");
     }
-    /* do_pause rejects an already-paused session (-5), so enter PLAYING
-     * first: the alias is exercised in both directions from valid states. */
+    /* pause/play are idempotent success on the current state (no-op paths
+     * return 0): the alias is exercised in both directions from valid
+     * states, and the no-op paths are pinned again in rows 35-38 below. */
     CHECK(engine_play(ctx) == 0, "20 play rc=0 (enter PLAYING)");
     CHECK(engine_state(ctx) == ENGINE_STATE_PLAYING,
           "21 state PLAYING after play (got %d)", engine_state(ctx));
@@ -130,6 +131,15 @@ int main(int argc, char **argv)
           "33 SKIP fs-screen-name: del unknown -> -6");
     CHECK(engine_get_property_format(ctx, "idle-active") == -1,
           "34 SKIP idle-active: format unknown -> -1");
+
+    /* ── idempotent no-op paths (pause-on-Paused / play-on-Playing == 0) ── */
+    CHECK(engine_pause(ctx) == 0, "35 pause() again while PAUSED rc=0");
+    CHECK(engine_state(ctx) == ENGINE_STATE_PAUSED,
+          "36 state still PAUSED (got %d)", engine_state(ctx));
+    CHECK(engine_play(ctx) == 0, "37 play() rc=0 (resume PLAYING)");
+    CHECK(engine_play(ctx) == 0, "38 play() again while PLAYING rc=0");
+    CHECK(engine_state(ctx) == ENGINE_STATE_PLAYING,
+          "39 state still PLAYING (got %d)", engine_state(ctx));
 
     return finish(ctx, "mpv_options");
 }
