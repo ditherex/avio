@@ -14,8 +14,10 @@
  * - volume (double, extra) ..... set/get/string/del-default round-trip.
  *   PORTED (mpv-adjacent numeric knob; exercises the same DOUBLE path).
  * - mute (flag) ................ set/get/string("yes"/"no")/format==FLAG.
- *   PORTED — this is the idle-active NODE-format-flag analog: the declared
- *   type row every flag property must satisfy.
+ *   PORTED as extra FLAG-format coverage: mpv pins the declared-type row by
+ *   asserting idle-active's NODE format is FLAG with value 1; idle-active
+ *   itself has no engine_* symbol (SKIP-probed below), so mute carries the
+ *   same row every flag property must satisfy.
  * - pause (flag alias) ......... set -> state flips (needs a loaded file).
  *   PORTED.
  * - screen-name / save-position-on-quit / cursor-autohide / fs-screen-name /
@@ -69,7 +71,8 @@ int main(int argc, char **argv)
           "11 volume back to default 100 (got %.3f)",
           engine_get_property(ctx, "volume"));
 
-    /* ── mute (FLAG): the idle-active format-flag analog ── */
+    /* ── mute (FLAG): extra coverage for the FLAG-format row mpv pins via
+     * idle-active (which itself is SKIP-probed below) ── */
     CHECK(engine_get_property_format(ctx, "mute") == ENGINE_FORMAT_FLAG,
           "12 mute format==FLAG (got %d)", engine_get_property_format(ctx, "mute"));
     CHECK(engine_set_property(ctx, "mute", 1.0) == 0, "13 set mute=1 rc=0");
@@ -125,6 +128,8 @@ int main(int argc, char **argv)
     }
     CHECK(engine_del_property(ctx, "fs-screen-name") == -6,
           "33 SKIP fs-screen-name: del unknown -> -6");
+    CHECK(engine_get_property_format(ctx, "idle-active") == -1,
+          "34 SKIP idle-active: format unknown -> -1");
 
     return finish(ctx, "mpv_options");
 }

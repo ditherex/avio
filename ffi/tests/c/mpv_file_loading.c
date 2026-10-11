@@ -34,7 +34,7 @@ int main(int argc, char **argv)
         if (bad == NULL)
             return 1;
         int rc = engine_load_file(bad, "/nonexistent/path/xyz-nope.mp4");
-        CHECK(rc != 0, "neg: load of missing file rejected (rc=%d)", rc);
+        CHECK(rc == -2, "neg: load of missing file rejected with -2 (DecodeError) (rc=%d)", rc);
         CHECK(engine_state(bad) == ENGINE_STATE_IDLE,
               "neg: state stays IDLE after failed load (got %d)",
               engine_state(bad));

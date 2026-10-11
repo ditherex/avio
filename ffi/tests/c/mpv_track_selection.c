@@ -83,8 +83,8 @@ int main(int argc, char **argv)
         if (vc != NULL)
             engine_free(vc);
         char *ac = NULL;
-        CHECK(engine_get_property_string(ctx, "audio-codec", &ac) != 0,
-              "05 video-only: audio-codec unavailable (no audio track)");
+        CHECK(engine_get_property_string(ctx, "audio-codec", &ac) == -5,
+              "05 video-only: audio-codec unavailable -> -5 (no audio track)");
         if (ac != NULL)
             engine_free(ac);
         CHECK(engine_play(ctx) == 0, "06 video-only: play rc=0");

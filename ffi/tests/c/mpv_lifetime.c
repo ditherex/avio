@@ -17,12 +17,19 @@
  *   have no analog (custom schemes need engine_stream_cb_add_ro providers);
  *   the run.sh-regenerated mpeg4 fixture stands in for the generated source.
  * - START_FILE-then-loaded wait -> START_FILE must precede FILE_LOADED
- *   (order asserted on every load).
- * - terminate_destroy -> engine_destroy (NULL-safe, asserted).
+ *   (order asserted on every load). DIVERGENCE: mpv waits START_FILE then
+ *   IDLE (the ended-and-idle edge); the engine parks a fresh load PAUSED
+ *   and reports FILE_LOADED, so IDLE is never the post-load state here —
+ *   the wait targets FILE_LOADED and asserts PAUSED instead.
+ * - terminate_destroy -> engine_destroy (NULL-safe, asserted as OUR
+ *   hardening, not upstream parity — see below).
  * - LSAN checks ......................... SKIPPED: no sanitizer runtime is
  *   wired into this harness build; leak-hunting stays with ASAN CI if any.
  *
- * Nesting mirrors REPEAT=2: 2 contexts x 2 loads each, all sequential.
+ * Nesting mirrors REPEAT=2: 2 contexts x 2 loads each (4 loads total).
+ * Precision note: mpv runs 8 loads across 4 contexts (REPEAT=2 dlopen x 2
+ * create x 2 load); the dlopen/create loops are folded here since we link
+ * the fresh cdylib at build time and create returns a ready context.
  *
  * Usage: mpv_lifetime <fixture.mp4>
  */
@@ -58,8 +65,9 @@ int main(int argc, char **argv)
 {
     const char *path = argc > 1 ? argv[1] : "smoke.mp4";
 
-    /* engine_destroy(NULL) must be a safe no-op (mpv would fault; we harden
-     * teardown races instead — documented in engine.h). */
+    /* engine_destroy(NULL) is a safe no-op in this implementation (NULL
+     * guard in ffi/src/lib.rs; engine.h makes no promise — mpv would
+     * fault). Pinned here as OUR divergence, not upstream parity. */
     engine_destroy(NULL);
     printf("ok   - engine_destroy(NULL) safe no-op\n");
     ++g_pass;

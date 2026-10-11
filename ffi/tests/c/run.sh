@@ -221,7 +221,7 @@ for t in smoke props eof playlist node mpv_lifetime mpv_file_loading mpv_lavfi_c
     echo "run.sh: compiled $BIN/$t"
 done
 
-# 6. Run all five. Block-buffered stdout is line-flushed so progress is
+# 6. Run all ten. Block-buffered stdout is line-flushed so progress is
 #    visible even if timeout kills a hung harness.
 run_one() {
     if command -v stdbuf >/dev/null 2>&1; then

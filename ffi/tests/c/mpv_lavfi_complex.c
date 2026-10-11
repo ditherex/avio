@@ -8,7 +8,10 @@
  * engine_* mapping: the filter-graph half has NO analog — the engine
  * exposes no filter composition API ("external-files", "video-add",
  * "lavfi-complex" are all unknown names: observe/set/command each answer
- * -6, asserted below as the in-code SKIP record). What ports is the
+ * -6, asserted below as the in-code SKIP record). Ledger
+ * `docs/17-mpv-test-ports.md` row 21 records this as NO port
+ * (lavfi-complex filter-graph compositing needs a full player loop + vo,
+ * outside the product shape); what ports is the
  * input side: mpv's lavfi driving becomes our lavfi-GENERATED fixture
  * (run.sh renders testsrc2 video + sine audio into trackAV.mp4 with the
  * same ffmpeg lavfi recipe), and the test asserts what the engine DOES
