@@ -16,6 +16,11 @@
 ## Standards (enforced in review)
 
 - New binary ⇒ extend compile+run loops in the same change.
+- Hardware-gated tests print EXECUTED/SKIPPED counts like headless ones — on
+  the VM and CI they skip, and a skip must never look green.
+- An embedder-side stress consumer (hold-N-frames + seek storm + mid-stream
+  resolution change) is the standing answer to black-screen/starvation cases;
+  the current harness can't produce them yet.
 - Fixture recipe is `run.sh` §3 (`testsrc2 … -c:v mpeg4 -g 12 -sc_threshold 0`
   — keyframe math is load-bearing for seek asserts; wrong fixtures fail rows
   that belong to the engine).

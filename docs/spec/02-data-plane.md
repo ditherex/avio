@@ -11,7 +11,9 @@ handle out of `engine_acquire_frame`.
 ## Tier ladder (the runs-anywhere guarantee — `docs/14-tier1-fallback-design.md`)
 
 - **Tier 0** HW→zero-copy: VAAPI→Vulkan real code (compile-only); NVDEC,
-  D3D11VA×2, VideoToolbox = skeletons (`E_NOTIMPL`/`NotBuilt`).
+  D3D11VA×2, VideoToolbox = skeletons (`E_NOTIMPL`/`NotBuilt`). Native handles
+  are raw decoded textures (NV12) — conversion is the OS video processor
+  (`VideoProcessorBlt` on D3D11), never a hand-rolled shader.
 - **Tier 1** HW→readback→upload: DONE steps 1–2 (`CpuFrame` carrier +
   `HwFrame::to_cpu_frame` in `decode/`; `render_software_upload` +
   `engine_pl_upload_sw_frame` + shared render tail in `render/`, headless-
@@ -24,6 +26,8 @@ handle out of `engine_acquire_frame`.
 
 - Vulkan: `sem_in`/`sem_out` plumbing in tex release/hold-for-blit — written,
   unproven. Bounded output queue + recycle channel = frames-in-flight.
+  Single-device ordering covers decode-write→embedder-read (no fences by habit).
+
 - D3D11 (`docs/19-d3d11-first-pixels.md`, in progress): device's own
   `Enter/Leave` lock (no second mutex), `SetMultithreadProtected` disclosed as
   a borrowed-device side effect, `SINGLETHREADED` devices rejected (WARP-

@@ -41,9 +41,19 @@ them to the same present tail if cheap, otherwise record as follow-up.
 ### 1a. `D3dDevice::create_d3d11` (`gpu-d3d/src/device.rs`)
 
 - `D3D11CreateDevice` (default adapter, `D3D11_CREATE_DEVICE_BGRA_SUPPORT`,
-  feature levels `{11_0}`, out device + immediate context). Wrap path: when
-  `engine_create` passes non-NULL `native_device`, `AddRef` and adopt it
-  (never release a borrowed device — document ownership).
+  feature levels `{11_0}`, out device + immediate context). Request FL 11.0
+  explicitly in code and tests — WARP can satisfy creation paths but answers
+  nothing about Intel FL 11.0 limits, NV12 views, or decoder profiles
+  (a WARP pass is never pixel evidence).
+- **OS probe (acceptance):** D3D11 video decode/processing interfaces need
+  Windows 8+. Record the OS build + WDDM version in the envelope and probe at
+  `engine_create` — fail closed with a clear error elsewhere.
+- Wrap path: when `engine_create` passes non-NULL `native_device`, `AddRef`
+  and adopt it. FFmpeg releases a supplied device on hwctx free, so the rule
+  is precisely: **never release more than we `AddRef`'d** (adopt = `AddRef`
+  first, then own exactly that reference).
+- At `engine_create`, call `CheckFormatSupport` for NV12 + the per-plane
+  formats and fail closed with a clear error — never a black screen.
 - Failure → `GpuD3dError::DeviceCreate` with the real `HRESULT` (keep the
   `E_NOTIMPL` variant for genuinely unbuilt paths only).
 - mpv study: `video/out/d3d11/context.c` device-creation idioms.
@@ -53,8 +63,9 @@ them to the same present tail if cheap, otherwise record as follow-up.
   `ID3D11Multithread::Enter/Leave` around every avio immediate-context call
   (with `SetMultithreadProtected(TRUE)` enabled at creation) — one lock, no
   lock-ordering problem, and the embedder can take the same lock for its own
-  context work. If a separate mutex is ever kept instead, its order relative
-  to the device lock is written down here first.
+  context work. Wire FFmpeg's recursive lock/unlock callbacks to the same
+  lock and test nested calls. If a separate mutex is ever kept instead, its
+  order relative to the device lock is written down here first.
 - **Device mutation is disclosed:** enabling multithread protection modifies a
   device the embedder owns (small overhead on the embedder's own calls). The
   blueprint states it here and the `engine_create` API docs repeat it — no
@@ -97,6 +108,13 @@ them to the same present tail if cheap, otherwise record as follow-up.
   already carries it). The embedder-facing handle exposes the slice index
   beside the texture pointer, and sampling needs per-plane views (NV12 → R8 +
   R8G8 SRVs) — build them at import, not in the embedder.
+- **Frame-reference ownership (acceptance):** `AddRef` pins the texture, not
+  the pool slot — the slot returns when the *frame's buffer reference* drops.
+  `D3dFrame` therefore holds the source `AVFrame` reference (extends the
+  `_drop_guard` lifetime rule from `04-decisions.md` seek entry) until
+  `engine_release_frame`. Fixed-size pool + mid-stream resolution changes get
+  an explicit plan (re-create frames context on reconfigure, fail closed while
+  old frames are still held), not hope.
 - **Pool sizing (acceptance):** holding a frame pins a decoder surface until
   release, so the frames context must be sized for decoder reference frames
   *plus* frames in flight (`extra_hw_frames`), or the decoder starves while
@@ -104,9 +122,12 @@ them to the same present tail if cheap, otherwise record as follow-up.
   constants — `decoder reference frames + output-queue depth + max
   embedder-held frames` — so it cannot silently drift when someone changes
   the queue depth. Assert the bound in a unit test.
-- **Bind flags (acceptance):** the frames context must include
-  `SHADER_RESOURCE`, or the embedder cannot sample the texture at all. Verify
-  at creation; fail closed with `InteropError`, not a black screen.
+- **Bind flags (acceptance):** set `SHADER_RESOURCE` once at device init (the
+  device-context field applies to every frames context made from it); the
+  frames context must include it, or the embedder cannot sample the texture
+  at all. Verify at creation; fail closed with `InteropError`, not a black
+  screen. Second chance, same branch: if `SHADER_RESOURCE` fails closed on
+  the 2015 driver, the named converter below needs decoder bind flags only.
 
 ### 1e. Wire `engine_create(D3D11, device)` (`ffi/src/lib.rs` — sequenced hotspot)
 
@@ -122,6 +143,17 @@ them to the same present tail if cheap, otherwise record as follow-up.
 - **Ordering note:** decode-thread writes and embedder reads stay on the one
   shared device, whose runtime orders them — no fence needed. That is one more
   reason everything stays single-device; do not add fences here out of habit.
+- **Converter (named before code, acceptance):** Tier 0 hands out a raw NV12
+  texture and hand-written shaders are banned (`04-decisions.md` bind-don't-roll),
+  so conversion is the D3D11 video processor (`VideoProcessorBlt` from the
+  decoder slice into the backbuffer — OS API, not a hand-rolled shader).
+- **Staged acceptance (one failure can't hide another):**
+  - **Pixel 0:** window clears to solid color through the swapchain (window +
+    swapchain + present proven, no decode).
+  - **Pixel 1:** Tier-2 software decode → upload → present (`testsrc2` moving
+    on screen proves pacing/PTS/present with no D3D11VA; needs the small D3D11
+    `UpdateSubresource` upload from `docs/14` §6 — in-scope for this branch).
+  - **Pixel 2:** native D3D11VA path with slice import + the converter.
 
 ## 2. Acceptance (all must hold on the Intel box)
 
@@ -130,10 +162,17 @@ them to the same present tail if cheap, otherwise record as follow-up.
    H.264 file in `%TEMP%` — never commit media).
 2. First presented frame has the file's dims; `engine_acquire_frame` width/height
    agree with the container.
+3. Fixture: 8-bit 4:2:0 **H.264** (the box HW-decodes H.264/MPEG-2/VC-1 only —
+   the MPEG-4 smoke fixture proves software decode, not this path). 1080p is
+   coded at 1088 rows + crop, so it exercises the crop getters; verify the
+   Windows FFmpeg build has an H.264 encoder for regen, else record the gap.
 3. Seek-while-playing presents post-seek frames (lower-bound PTS rule, same as
    `smoke.c` — no proximity asserts).
 4. No CPU round-trip on the H.264 path (AddRef-only by construction — state the
    evidence: no `Map`/memcpy in the path, not a profiler claim yet).
+5. Debug layer: require a clean D3D11 debug-layer log in the transcript, or an
+   explicit "layers unavailable" line (`04-decisions.md` test-against policy —
+   GPU claims without it don't count).
 5. `verify.ps1` still fully green (regression gate); D3D11 debug layer clean if
    the "Graphics Tools" feature is installed (optional, note the result).
 

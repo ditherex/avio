@@ -19,6 +19,11 @@
 
 - ABI: `ENGINE_API_VERSION` 0.7 · properties kinds 1–17 · events 0–18
   (`ffi/include/engine.h`, cbindgen-generated, `cargo xtask check-header` green).
+- Toolchains: Rust 1.99.0 (profiles keep default unwind — `catch_unwind` works;
+  never set `panic = "abort"` without revisiting the FFI contract) · VM
+  FFmpeg 7.1.1-dev · Windows FFmpeg 8.1.2 shared (per-env bindgen,
+  self-consistent) · baseline OS: Windows 10 Insider 10.0.26100 (video
+  decode/processing interfaces need Win8+ — probed at `engine_create`).
 - libmpv parity: 40/45 `client.h` functions, 16/19 events, `stream_cb.h` 1/1,
   `render.h` 0/8 diverged by design (`docs/16-libmpv-parity.md` §0).
 - Proof: 298 headless Rust asserts / 0 failed (35 suites,

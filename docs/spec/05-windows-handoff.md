@@ -3,9 +3,13 @@
 ## Machine envelope (baseline box)
 
 i5-3470 · Intel HD Graphics 2500 (dev `0152`, 2015-era driver — last available,
-treat as fixed) · 8 GB · 1680×1050 SDR (no HDR validation possible here) ·
-D3D11 FL 11.0 real · D3D12 absent · Vulkan loader present, **no ICD registered** ·
-H.264/MPEG-2/VC-1 HW decode only (HEVC/VP9/AV1 = software fallback).
+treat as fixed) · Windows 10 Insider 10.0.26100 (video decode/processing need
+Win8+ — OS build + WDDM probed at `engine_create`) · 8 GB · 1680×1050 SDR
+(no HDR validation possible here) · D3D11 FL 11.0 real (request explicitly;
+WARP answers nothing about Intel limits) · D3D12 absent · Vulkan loader
+present, **no ICD registered** · H.264/MPEG-2/VC-1 HW decode only (HEVC/VP9/AV1
+= software fallback; Pixel-2 fixture = 1080p 8-bit 4:2:0 H.264, whose 1088-row
+coding exercises the crop getters).
 
 ## Proven on it (branches merged to `main`)
 
