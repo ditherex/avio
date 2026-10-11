@@ -86,8 +86,9 @@ cargo xtask check-header  # must be green before stopping
 3. `docs/09-master-plan-status.md` — authoritative gap list
 4. `docs/04-decisions.md` — why (newest first)
 5. `docs/05-next-steps.md` — ordered work plan. `docs/11-next-feature-plan.md`
-   (0.5) and `docs/12-master-plan-0-6.md` (0.6) are DONE — read as history;
-   next is ABI 0.7 playlist (no blueprint yet — write it first).
+   (0.5), `docs/12-master-plan-0-6.md` (0.6) and `docs/15-playlist-0-7.md`
+   (0.7) are DONE — read as history; next is Tier-1 fallback per
+   `docs/14-tier1-fallback-design.md` (steps 1–2 merged, steps 3–4 next).
 6. `docs/03-environment.md` + `docs/08-audio-design.md` +
    `docs/10-subtitle-design.md` as needed
 
