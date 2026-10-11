@@ -96,7 +96,7 @@ code, compile/link-verified only · **DESIGNED** = architecture fixed, not coded
 | Item | Status |
 |---|---|
 | Zero-copy decode→GPU and GPU→UI | DESIGNED/COMPILE; runtime-unverified |
-| Tier-1 fallback (HW→readback→upload) + per-codec probing | DESIGNED — `docs/14-tier1-fallback-design.md` (per-row arms, CpuFrame, upload entry point, probing tables); no code yet |
+| Tier-1 fallback (HW→readback→upload) + per-codec probing | PARTIAL — `docs/14-tier1-fallback-design.md` steps 1–2 DONE (headless-verified `CpuFrame` + upload entry, §10.1/§10.2 green); steps 3–8 pending |
 | Principle 6 ("two platforms prove the architecture first") | respected (D3D last) — but **0** platforms runtime-proven yet |
 | Frame-pool reuse (Step 2C) | NOT STARTED — hardware-gated (needs runnable libplacebo) |
 | A/V sync (audio buffer by PTS + delay→clock correction) | DONE (headless) | `core/sync.rs` (`PtsQueue`/`AvSync`) + `audio/tests/av_sync_roundtrip.rs` |

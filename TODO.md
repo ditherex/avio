@@ -19,11 +19,15 @@
 - [x] CI workflow (`.github/workflows/ci.yml` + `cargo xtask ci-matrix`; not yet run on a runner) — one-agent-sized, landed.
 - [x] libmpv parity S9/S12a/S12b, post-1.0 gated (`agent/s9s12`): hooks (`engine_hook_add/continue` + `HOOK` 14; `node.c` 69/69) + log tap (`engine_request_log_messages` + `LOG_MESSAGE` 15; `node.c` 95/95) + custom protocols (`engine_stream_cb_add_ro` + AVIO bridge; `node.c` 117/117) — full §7 matrix green per slice; `ENGINE_API_VERSION` stays 0.7.
 - [x] libmpv parity S10, post-1.0 gated (`agent/s9s12`, gate `04-decisions.md` 2026-10-10 async): 6 externs + reply events 16–18 (`core/src/async_req.rs` + `EventBus` reservation + `AsyncReplyData`/`GetPropertyReplyData`); Rust unit per layer + `node.c` +81 (198/198); full §7 matrix green.
+- [x] Tier-1 steps 1–2 (`docs/14`): `CpuFrame` carrier + `HwFrame::to_cpu_frame()` (`decode/src/hw_frame.rs`, `decode/src/decoder.rs`; 11 tests incl. lavfi fixture) + `render_software_upload` + `engine_pl_upload_sw_frame` shim + shared render tail (`render/`; 7 §10.2 tests) — canonical `CpuFrame` shared, step-2 mirror removed; full §7 matrix green on the merged tree.
+- [x] Chapter/track lists (kinds 15–17 `chapter-list`/`track-list`/`track-count`, `PropertyFormat::Node`, `engine_get_property_node`; media-view pump, None-view render pump, no fabrication; `ENGINE_API_VERSION` stays 0.7) — `ffi/tests/c/mpv_track_selection.c` rows 18/23 re-pinned to the new contract (24/24); full C matrix 10/10 green.
 - [x] Design docs: audio (`08`), subtitles (`10`), Tier-1 fallback (`14`), ecosystem verdicts (`04-decisions.md` 2026-10) — landed, no code.
 
 ## IN PROGRESS
 
-- None — no open branches with unmerged work at the time of writing. Claim via `.github/ISSUE_TEMPLATE/agent-task.md` before starting.
+- `misc/language.c` port: `agent/lang` (`core/src/lang.rs`, 204-entry map, full mpv tables) — port-complete, integration queued (rewire `audio/tests/mpv_language.rs` subset onto `core::lang`, add `core/tests/mpv_ports_language.rs` per `docs/17` plan, update `docs/17` claim + `02`/`09`).
+- Tier-1 next (`docs/14` steps 3–4): VAAPI readback arm (`interop/src/linux_vaapi_vulkan.rs` + per-frame fallback in `ffi/src/playback.rs`) → probing middle slot (`ffi/src/lib.rs`). Steps 5–7 OS-gated after.
+- Claim via `.github/ISSUE_TEMPLATE/agent-task.md` before starting new work. Merged this session (smallest-first): cpuframe → upload → chapters. `agent/lang` rebases onto current main when claimed.
 
 ## NEXT (in order)
 

@@ -32,6 +32,7 @@ and `cargo test --workspace --no-default-features`.
 | Property write + unified getter + commands (`engine_set_property`, `engine_get_property`, `engine_command`; volume/speed/mute) | DONE (ABI 0.5, headless-verified) | `core/src/params.rs`, `ffi/src/lib.rs` (`do_play`/`do_pause`/`do_seek` internals, no extern re-entry) |
 | Typed property values + string properties (`engine_get_property_string` / `format` / `set_property_string` / `free`; `filename`/`path`/`media-title`/`format`/`video-codec`/`audio-codec`) | DONE (ABI 0.6, headless-verified) | `core/src/property.rs` (`PropertyValue`/`PropertyFormat`/`MediaInfo`), `ffi/src/lib.rs` (`engine_format_t`, `libc::malloc` strings, `MediaInfo` filled by `engine_load_file`) |
 | Playlist queue + EOF auto-advance (`engine_playlist_append/next/prev/clear/get`; `playlist-pos`/`playlist-count`; `playlist-next/prev/clear`, `loadfile` commands; advance inside `engine_wait_event`) | DONE (ABI 0.7, headless-verified) | `core/src/playlist.rs` (`PlaylistQueue`), `core/src/property.rs` (kinds 13–14, DOUBLE), `ffi/src/lib.rs` (`load_path` refactor, five externs, four command arms, stale-EOF guard), `ffi/tests/c/playlist.c` 33/33 |
+| Chapter/track lists (`chapter-list`/`track-list` NODE via `engine_get_property_node` + `track-count` DOUBLE/counts on the double channel; converters from decode `ChapterEntry`/`TrackEntry`; render-thread pump skips list observers, no fabrication) | DONE (additive, headless-verified; `ENGINE_API_VERSION` stays 0.7 — minor bump at the 0.8 cut) | `core/src/property.rs` (kinds 15–17, `PropertyFormat::Node`), `core/src/node.rs` (name map), `ffi/src/lib.rs` (`property_node`, extern, media-view pump), `ffi/src/playback.rs` (None-view pump), `ffi/tests/c/mpv_track_selection.c` rows 18/23 re-pinned (24/24) |
 | libmpv parity S1–S4, 0.8-candidate (`engine_client_name/id`, `engine_event_name`; `engine_del_property`; `engine_command_argv`; `engine_get_time_us/ns`) | DONE (additive, headless-verified; `ENGINE_API_VERSION` stays 0.7 — minor bump at the 0.8 cut) | `core/src/event.rs` (`event_name` table), `core/src/clock.rs` (`monotonic_us/ns` epoch), `ffi/src/lib.rs` (8 externs, no new threads), `ffi/tests/c/smoke.c` + `props.c` extensions |
 | libmpv parity S6–S8, 0.8-candidate (NODE FFI + wakeup/mask + lifecycle/OSD) | DONE (additive, headless-verified; `ENGINE_API_VERSION` stays 0.7 — minor bump at the 0.8 cut) | S6: `ENGINE_NODE_*` repr(C) mirror (mpv discriminant values) + `engine_free_node_contents` + `engine_event_to_node` (all 14 events, lossless via additive `file_loaded`/`message` union members) + `engine_command_node` (ARRAY⇒argv, MAP `_name`-only per `:948` caveat) / `engine_command_ret` (empty-MAP result); inbound copy-then-use + depth-64 gate; Q7 uniform rule, no exception. S7: wake side channel (not an event) + push-time mask (default all-ON) + callback (mpv restrictions verbatim) + Unix pipe (Q6: pipe, not eventfd); 4 externs; `eof.c` extension. S8: `START_FILE`/`PLAYBACK_RESTART`/`VIDEO_RECONFIG`/`AUDIO_RECONFIG`(defined, backend-gated no-op)/`SEEK_START` (`ENGINE_EVENT_*` 9–13) + `engine_get_property_osd_string` (Q2: `H:MM:SS`, `%.0f` volume, trimmed `%.4f` speed); Q5 left as EOF-means-EOF; `playlist.c` extension (order + 64→80 reconfig + OSD + seek chain). `node.c` NEW 38/38, `playlist.c` 45/45 |
 | libmpv parity S9, post-1.0 gated (hooks: `engine_hook_add/continue` + `HOOK` 14) | DONE (additive, headless-verified; `ENGINE_API_VERSION` stays 0.7) | v1 `on_load`/`on_preloaded`/`on_loaded` on the caller thread, 5 s auto-continue + `WARNING` (mpv blocks indefinitely — documented), priority/registration order, property-drain-first, exactly-once continue; `HOOK` S7-gated + node-covered; `node.c` +31 |
@@ -59,8 +60,8 @@ and `cargo test --workspace --no-default-features`.
 | Write-side property API, command dispatch | DONE (ABI 0.5) |
 | Typed property values, string properties | DONE (ABI 0.6) |
 | macOS/Metal + Windows/D3D | Skeletons (Phases 3–4) |
-| Tier-1 fallback (HW→readback→upload arm per interop row) | DESIGNED (`docs/14-tier1-fallback-design.md`); no code yet |
-| Tier-2 path (SW decode→upload) | PARTIAL (`HwFrame::Software` + `render_software` exist, never executed) |
+| Tier-1 fallback (HW→readback→upload arm per interop row) | PARTIAL (steps 1–2 DONE, headless-verified: `CpuFrame` carrier + `HwFrame::to_cpu_frame` in `decode/src/hw_frame.rs`/`decoder.rs`; `render_software_upload` + `engine_pl_upload_sw_frame` shim + shared render tail in `render/`; full spec `docs/14-tier1-fallback-design.md`; probing + readback arms pending) |
+| Tier-2 path (SW decode→upload) | PARTIAL (`HwFrame::Software` + `to_cpu_frame` + `render_software_upload` exist, headless-tested; lavapipe/full-loop runtime-unverified) |
 
 ## Known debt
 
@@ -202,3 +203,11 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     (`agent/auditfix`: citations, weak asserts, wording; json alnum-tail divergence documented+tested);
     engine defect fixed (`agent/idem`): pause-on-Paused / play-on-Playing now idempotent 0 per documented no-op contract
     (mpv `set_pause_state` evidence; `can_play/can_pause` guards unchanged so `cycle pause` still toggles).
+19. Tier-1 steps 1–2 + chapter/track lists merge wave (coordinator, smallest-first):
+    `agent/cpuframe` (CpuFrame + `to_cpu_frame`, 11 tests) → `agent/upload`
+    (upload entry + shared tail, mirror dropped for the canonical type, 7 §10.2
+    tests) → `agent/chapters` (kinds 15–17 + `engine_get_property_node` +
+    header regen + `mpv_track_selection` rows 18/23 re-pinned, C matrix 10/10).
+    Env reset mid-session: full `bootstrap.sh` re-provision (toolchain + nix
+    profile wiped), per-worktree configs regenerated, orphan `s10-wip` stash
+    verified superseded by 64927b0 and dropped, `CLAUDE.md` symlinks restored.
