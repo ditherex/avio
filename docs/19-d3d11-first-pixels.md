@@ -49,14 +49,21 @@ them to the same present tail if cheap, otherwise record as follow-up.
 - mpv study: `video/out/d3d11/context.c` device-creation idioms.
 - **Multithreading (acceptance):** the decode thread touches the same device
   through FFmpeg's D3D11VA path, so the render-thread mutex alone does not
-  protect the immediate context. Enable
-  `ID3D11Multithread::SetMultithreadProtected(TRUE)` at creation. A borrowed
-  device created with `D3D11_CREATE_DEVICE_SINGLETHREADED` is **rejected** at
-  `engine_create` (fail closed — single-threaded + two threads is silent
-  corruption). Debug builds additionally assert the render-thread/device
-  discipline (thread-id or lock-held check) so violations surface in
-  development, since "embedder must not issue context work concurrently" is
-  otherwise untestable from outside.
+  protect the immediate context. Use the device's **own lock**:
+  `ID3D11Multithread::Enter/Leave` around every avio immediate-context call
+  (with `SetMultithreadProtected(TRUE)` enabled at creation) — one lock, no
+  lock-ordering problem, and the embedder can take the same lock for its own
+  context work. If a separate mutex is ever kept instead, its order relative
+  to the device lock is written down here first.
+- **Device mutation is disclosed:** enabling multithread protection modifies a
+  device the embedder owns (small overhead on the embedder's own calls). The
+  blueprint states it here and the `engine_create` API docs repeat it — no
+  silent side effects on borrowed devices.
+- A borrowed device created with `D3D11_CREATE_DEVICE_SINGLETHREADED` is
+  **rejected** at `engine_create` (fail closed — single-threaded + two threads
+  is silent corruption). **Headless-testable:** create a WARP/software device
+  with that flag on any Windows machine (including CI) and assert clean
+  failure — one passing test before any pixels exist.
 
 ### 1b. `DxgiSwapchain::create_or_resize` (`gpu-d3d/src/swapchain.rs`)
 
@@ -93,7 +100,10 @@ them to the same present tail if cheap, otherwise record as follow-up.
 - **Pool sizing (acceptance):** holding a frame pins a decoder surface until
   release, so the frames context must be sized for decoder reference frames
   *plus* frames in flight (`extra_hw_frames`), or the decoder starves while
-  the embedder holds frames. Size it explicitly; assert the bound in a unit test.
+  the embedder holds frames. Size it as an explicit formula tied to named
+  constants — `decoder reference frames + output-queue depth + max
+  embedder-held frames` — so it cannot silently drift when someone changes
+  the queue depth. Assert the bound in a unit test.
 - **Bind flags (acceptance):** the frames context must include
   `SHADER_RESOURCE`, or the embedder cannot sample the texture at all. Verify
   at creation; fail closed with `InteropError`, not a black screen.
@@ -109,6 +119,9 @@ them to the same present tail if cheap, otherwise record as follow-up.
 - Decode thread → `D3dFrame` → output queue → `engine_acquire_frame` hands the
   native handle → example presents via the 1b swapchain → `engine_release_frame`.
   Reuse the existing pacing/output-queue machinery untouched.
+- **Ordering note:** decode-thread writes and embedder reads stay on the one
+  shared device, whose runtime orders them — no fence needed. That is one more
+  reason everything stays single-device; do not add fences here out of habit.
 
 ## 2. Acceptance (all must hold on the Intel box)
 
