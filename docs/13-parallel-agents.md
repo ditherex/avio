@@ -101,6 +101,25 @@ editing `engine_get_property` and `engine_set_property` simultaneously.
   always, no exceptions.** Per-crate runs are the signal under parallel
   load; full-workspace runs are the proof (the `coalesces_rapid_seeks`
   load-flake is fixed via rendezvous, but the principle stands).
+- **Mid-session box reset recovery (seen 2026-10-11): the toolchain +
+  `~/.nix-profile` can vanish mid-session, not just between sessions.
+  Recovery order: `bootstrap.sh` (full re-provision) → re-run
+  `./scripts/setup-cargo-config.sh` in EVERY worktree (old configs miss the
+  restored profile paths) → `source /tmp/avio-env.sh` → triage the stash
+  (`merge-base --is-ancestor` on its base + content grep vs landed commits;
+  drop only when proven superseded) → `git restore` deleted-symlink drive-bys
+  (`CLAUDE.md`) in every worktree → resync `TODO.md`/`02`/`09`. Diagnose code
+  only after the baseline is green again.
+- **Behaviour-changing slices must grep every harness for old-behaviour pins
+  (seen 2026-10-11):** the chapters slice made `track-list` real and two
+  `mpv_track_selection.c` SKIP rows pinning "unknown → -6/-1" failed on the
+  rebased branch. Fix in the same branch: re-pin to the new contract +
+  update the file's header mapping comment. The C matrix (`run.sh`) is what
+  catches these — run it on every ffi-touching branch before merging.
+- **Cross-branch type handoffs resolve at rebase time (seen 2026-10-11):**
+  the upload branch carried a `CpuFrame` mirror until cpuframe landed; after
+  rebasing, the mirror was deleted for the canonical import in a *separate*
+  commit before merging, so the integration diff stays reviewable.
 - **Read-only audit agents before merging large waves (proven 2026-10-11):
   they caught a real engine defect (pause/play idempotence vs documented
   no-op) plus transcription/citation drift that green suites blessed.

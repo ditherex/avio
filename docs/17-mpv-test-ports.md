@@ -294,7 +294,9 @@ driver+matrix loops (~1100 of 1209 lines — no filter graph); options'
 vo/frontend rows (7 names); paths' DOS rows; timer's sleep-duration asserts;
 format's non-overlapping precision matrix (parked as `mpv-diverges`).
 
-## §6 — Suggested sibling sequencing (historical — wave 1 followed this order)
+## §6 — Suggested sibling sequencing
+
+> Historical: wave 1 followed this order; the outcome is recorded in §7.
 
 1. core agents first (rows 1,2,5,6,7,8 — no cross-crate deps; row 2's new
    module needs no FFI hotspot touch).
