@@ -183,6 +183,13 @@ foreach ($h in $harnesses) {
 }
 
 # --- summary ----------------------------------------------------------------
+# ASSERT ACCOUNTING: 470 on Windows, 472 on Unix. The 2-assert delta is
+# eof.c's deliberate platform branch at :197-222 -- `#ifdef __unix__` runs 3
+# CHECKs against a real pipe(2) via poll(), the `#else` runs 1 asserting the
+# documented -1 return. A Windows box cannot have that pipe, so it loses 2.
+# This is NOT a pinned skip and NOT a regression: it is the harness pinning
+# the non-Unix contract. If a number here ever moves, diff the per-binary
+# lines above rather than the total.
 Write-Host ''
 $totalPass = ($script:Results | ForEach-Object { $_[2] } | Measure-Object -Sum).Sum
 $totalFail = ($script:Results | ForEach-Object { $_[3] } | Measure-Object -Sum).Sum

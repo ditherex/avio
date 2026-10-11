@@ -22,11 +22,22 @@ pub mod device;
 pub mod frame;
 pub mod swapchain;
 
+#[cfg(all(test, target_os = "windows", feature = "d3d11"))]
+mod device_tests;
+
 pub use device::D3dDevice;
 pub use frame::D3dFrame;
 
 use engine_core::EngineError;
 use thiserror::Error;
+
+/// `E_NOTIMPL` (0x80004001). Kept as a named constant so a real failure is
+/// never confused with "this path was never built".
+pub(crate) const E_NOTIMPL: u32 = 0x8000_4001;
+/// `E_FAIL` (0x80004005).
+pub(crate) const E_FAIL: u32 = 0x8000_4005;
+/// `E_INVALIDARG` (0x80070057).
+pub(crate) const E_INVALIDARG: u32 = 0x8007_0057;
 
 /// D3D-specific error type.
 #[derive(Debug, Error)]
@@ -47,6 +58,26 @@ pub enum GpuD3dError {
     /// NT shared handle creation / open failed.
     #[error("shared handle error: {0}")]
     SharedHandle(String),
+
+    /// A format avio requires is not usable on this device.
+    #[cfg(feature = "d3d11")]
+    #[error("D3D11 device does not support {format:?} for {capability}")]
+    UnsupportedFormat {
+        /// The `DXGI_FORMAT` avio requires.
+        format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+        /// Which capability was missing, for the error text.
+        capability: String,
+    },
+
+    /// The device was created below the feature level avio requires.
+    #[cfg(feature = "d3d11")]
+    #[error("D3D11 feature level {got} is below the required {need}")]
+    UnsupportedFeatureLevel {
+        /// What the device actually reported.
+        got: String,
+        /// What avio requires.
+        need: String,
+    },
 }
 
 impl From<GpuD3dError> for EngineError {

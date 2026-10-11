@@ -19,6 +19,9 @@ tracing       = { workspace = true }
 parking_lot   = { workspace = true }
 raw-window-handle = { workspace = true }
 windows       = { workspace = true, optional = true, features = [
+    # Direct3D holds D3D_FEATURE_LEVEL / D3D_DRIVER_TYPE; D3D11CreateDevice
+    # is cfg-gated on it, so it is required alongside Direct3D11.
+    "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Direct3D12",
     "Win32_Graphics_Dxgi",

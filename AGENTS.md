@@ -91,6 +91,12 @@ cargo xtask check-header  # must be green before stopping
    `docs/14-tier1-fallback-design.md` (steps 1–2 merged, steps 3–4 next).
 6. `docs/03-environment.md` + `docs/08-audio-design.md` +
    `docs/10-subtitle-design.md` as needed
+7. **`docs/20-d3d11-windows-traps.md` — mandatory before writing any
+   Windows/D3D11/DXGI code.** Measured API facts that contradict the obvious
+   reading of the headers, plus the PowerShell and testing traps on this box.
+   Five D3D assumptions in this repo were wrong until measured on real
+   hardware. If a fact you need is not in that doc, measure it with a
+   throwaway probe rather than inferring it.
 
 ## Session discipline (every session, no exceptions)
 

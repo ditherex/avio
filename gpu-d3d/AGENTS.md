@@ -20,3 +20,15 @@ cargo check -p engine-gpu-d3d   # stub on Linux (allow(unused) off-Windows); rea
 
 - Validate on Linux — no D3D runtime here; compile-level only.
 - Hand-write DXGI/D3D bindings — `windows-rs` owns them.
+- **Write D3D11/DXGI code from memory or from headers.** Read
+  [`docs/20-d3d11-windows-traps.md`](../docs/20-d3d11-windows-traps.md)
+  first. It records five D3D "facts" that were wrong until measured on real
+  hardware, each with the symptom it caused. In short:
+  `SetMultithreadProtected` returns the *previous* state (not a success flag);
+  `QueryInterface(ID3D11DeviceContext)` returns `E_NOINTERFACE` — use
+  `GetImmediateContext`; `Interface::from_raw` is owned and does **not**
+  AddRef (use `from_raw_borrowed` + `clone`); a `SINGLETHREADED` device
+  does not implement `ID3D11Multithread` at all; and there is no
+  `D3D11_FORMAT_SUPPORT_SHADER_RESOURCE` (it is `..._SHADER_SAMPLE`).
+  If you need a fact that is not in that doc, **measure it with a throwaway
+  probe** and record the observation — do not infer it.
