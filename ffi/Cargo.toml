@@ -13,6 +13,12 @@ crate-type = ["cdylib", "staticlib"]
 [features]
 default = []
 
+# Phase 4 (Windows): D3D11 device ownership + video-processor converter.
+# Enables `engine-gpu-d3d/d3d11` so `engine_create(D3D11)` creates (or wraps)
+# a real shared device instead of the stub context. Off by default; Linux
+# builds never enable it.
+d3d11 = ["engine-gpu-d3d/d3d11"]
+
 # Phase 1: Linux VA-API decode → Vulkan interop + libplacebo render.
 # Activate with: cargo check/run --features linux-vaapi-vulkan,libplacebo
 linux-vaapi-vulkan = [

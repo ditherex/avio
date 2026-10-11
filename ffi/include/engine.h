@@ -763,10 +763,21 @@ extern const uint32_t ENGINE_API_VERSION;
  *
  * Pass `NULL` to let the engine create its own device.
  *
+ * D3D11 (Windows + `d3d11` feature, docs/19 §1e): `NULL` creates a device
+ * with `VIDEO_SUPPORT|BGRA_SUPPORT` (shared by decode and present —
+ * single-device, no fences); non-`NULL` wraps the caller's `ID3D11Device *`
+ * (`AddRef`d exactly once, never over-released). A borrowed device created
+ * with `D3D11_CREATE_DEVICE_SINGLETHREADED` is rejected (two engine threads
+ * share the immediate context — silent corruption otherwise), formats the
+ * engine requires (NV12, BGRA8) are gated via `CheckFormatSupport`, and the
+ * video device/context QI probe fails closed pre-Win8. Enabling multithread
+ * protection mutates a borrowed device — disclosed here, not silent
+ * (docs/19 §1a device-mutation rule).
+ *
  * Returns a pointer to the newly created context, or NULL on failure.
  * Call `engine_last_error(NULL)` to retrieve a diagnostic string on NULL return.
  */
-struct engine_ctx *engine_create(engine_backend_t backend, void *_native_device);
+struct engine_ctx *engine_create(engine_backend_t backend, void *native_device);
 
 /**
  * Destroy an engine context and release all GPU resources.
@@ -1272,7 +1283,8 @@ int engine_wait_event(struct engine_ctx *ctx, struct engine_event_t *out, double
 /**
  * Return a null-terminated UTF-8 string describing the last error on `ctx`.
  *
- * When `ctx` is NULL, returns a static fallback message.
+ * When `ctx` is NULL, returns the last `engine_create` failure message (or a
+ * static fallback when no create has failed yet).
  * The returned pointer is valid until the next call on this context.
  */
 const char *engine_last_error(const struct engine_ctx *ctx);
