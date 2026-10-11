@@ -373,9 +373,13 @@ impl RateConverter {
 
 /// The device-independent half of the backend: format conversion, channel
 /// mixing, rate conversion, the interleaved device-rate queue, and
-/// produced/consumed accounting for delay math. Has no cpal types, so every
-/// path is unit-testable without audio hardware.
-pub(crate) struct OutputPipeline {
+/// produced/consumed accounting for delay math.
+///
+/// Public (not just `pub(crate)`) so the A/V-sync proof harness
+/// (`tests/cpal_sync.rs`) and the Windows-box validation can drive the exact
+/// queue + delay math the live backend uses, headlessly. Has no cpal stream
+/// types — every path is unit-testable without audio hardware.
+pub struct OutputPipeline {
     device_rate: u32,
     device_channels: usize,
     converter: Option<RateConverter>,
@@ -386,7 +390,9 @@ pub(crate) struct OutputPipeline {
 }
 
 impl OutputPipeline {
-    pub(crate) fn new(device_rate: u32, device_channels: usize) -> Self {
+    /// Create a pipeline for a device running at `device_rate` Hz with
+    /// `device_channels` channels.
+    pub fn new(device_rate: u32, device_channels: usize) -> Self {
         Self {
             device_rate,
             device_channels,
@@ -399,7 +405,7 @@ impl OutputPipeline {
     }
 
     /// Convert one decoded frame and append device-rate interleaved f32.
-    pub(crate) fn push_frame(&mut self, frame: &AudioFrame) -> Result<(), AudioError> {
+    pub fn push_frame(&mut self, frame: &AudioFrame) -> Result<(), AudioError> {
         if frame.sample_rate == 0 {
             return Err(AudioError::Write("frame has 0 Hz sample rate".to_owned()));
         }
@@ -448,7 +454,7 @@ impl OutputPipeline {
     /// sample type); underruns emit equilibrium silence and are counted.
     /// Every delivered frame — sounded or silent — advances `consumed_frames`,
     /// because played time (even silence) is what the A/V clock must track.
-    pub(crate) fn fill<T>(&mut self, out: &mut [T])
+    pub fn fill<T>(&mut self, out: &mut [T])
     where
         T: cpal::Sample + cpal::FromSample<f32>,
     {
@@ -469,13 +475,29 @@ impl OutputPipeline {
     }
 
     /// Device-rate frames currently queued (produced but unconsumed).
-    pub(crate) fn queued_frames(&self) -> u64 {
+    pub fn queued_frames(&self) -> u64 {
         (self.queue.len() / self.device_channels.max(1)) as u64
+    }
+
+    /// Total device-rate frames produced since `new`/`clear` (sync accounting).
+    pub fn produced_frames(&self) -> u64 {
+        self.produced_frames
+    }
+
+    /// Total device-rate frames delivered to the device since `new`/`clear`
+    /// (sounded + silent — played time is what the A/V clock tracks).
+    pub fn consumed_frames(&self) -> u64 {
+        self.consumed_frames
+    }
+
+    /// Frames delivered as equilibrium silence (underrun accounting).
+    pub fn silent_frames(&self) -> u64 {
+        self.silent_frames
     }
 
     /// Source-rate frames waiting in the resampler FIFO, estimated in device
     /// frames (for `queued_samples` reporting).
-    pub(crate) fn pending_device_frames(&self) -> u64 {
+    pub fn pending_device_frames(&self) -> u64 {
         let pending_src = self
             .converter
             .as_ref()
@@ -496,7 +518,7 @@ impl OutputPipeline {
     /// (`device_side_frames`, from `StreamTrait::buffer_size`), over the
     /// device rate. The resampler's internal filter delay is NOT counted
     /// (see module docs).
-    pub(crate) fn delay_seconds(&self, device_side_frames: u64) -> f64 {
+    pub fn delay_seconds(&self, device_side_frames: u64) -> f64 {
         if self.device_rate == 0 {
             0.0
         } else {
@@ -506,7 +528,7 @@ impl OutputPipeline {
 
     /// Back to the post-`init` state: drop queued audio and counters, reset
     /// (not free) the resampler so no stale overlap leaks across a seek.
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.queue.clear();
         self.produced_frames = 0;
         self.consumed_frames = 0;

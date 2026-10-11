@@ -36,7 +36,7 @@
 #[cfg(feature = "cpal-output")]
 mod cpal_backend;
 #[cfg(feature = "cpal-output")]
-pub use cpal_backend::{probe_output_devices, CpalBackend};
+pub use cpal_backend::{probe_output_devices, CpalBackend, OutputPipeline};
 
 use engine_core::EngineError;
 use engine_decode::AudioFrame;
@@ -281,6 +281,35 @@ pub trait AudioBackend: Send {
 
     /// Enumerate output devices (mpv `list_devs` / `ao_hotplug_event` source).
     fn list_devs(&self) -> Vec<AudioDeviceInfo>;
+}
+
+// ── Default backend selection (Track D) ────────────────────────────────────
+
+/// Open the default output backend for this build.
+///
+/// * With `cpal-output`: the interim audible [`CpalBackend`] when an output
+///   device enumerates, else the headless [`NullBackend`] (same graceful-skip
+///   rule as the `cpal_probe` test — CI/headless never fails).
+/// * Without it: always the [`NullBackend`]; default builds never need system
+///   audio headers.
+///
+/// This is the selection point the FFI playback layer calls instead of naming
+/// a backend directly, so the Track C integrator wires one function, not a
+/// backend matrix. (Backend *selection* lives here; FFI *wiring* is a
+/// follow-up for the integrator — see the track report.)
+pub fn open_default_backend() -> Box<dyn AudioBackend> {
+    #[cfg(feature = "cpal-output")]
+    {
+        if probe_output_devices().is_empty() {
+            Box::new(NullBackend::new())
+        } else {
+            Box::new(CpalBackend::new())
+        }
+    }
+    #[cfg(not(feature = "cpal-output"))]
+    {
+        Box::new(NullBackend::new())
+    }
 }
 
 // ── NullBackend ──────────────────────────────────────────────────────────────
@@ -558,5 +587,30 @@ mod tests {
         assert_eq!(devs.len(), 1);
         assert!(devs[0].is_default);
         assert_eq!(devs[0].id, "null");
+    }
+
+    #[test]
+    fn default_backend_selects_without_failing() {
+        // Headless-safe: asserts the selection contract, never audible proof.
+        let mut b = open_default_backend();
+        #[cfg(not(feature = "cpal-output"))]
+        {
+            assert_eq!(b.name(), "null");
+        }
+        #[cfg(feature = "cpal-output")]
+        {
+            // With devices enumerated we prefer the audible path, otherwise
+            // the headless fallback — either way init on a null backend works
+            // and a cpal init failure must be honest, never a panic.
+            assert!(matches!(b.name(), "null" | "cpal"));
+            if b.name() == "null" {
+                let fmt = AudioFormat {
+                    sample_rate: 48_000,
+                    channels: 2,
+                    format: SampleFormat::S16,
+                };
+                assert_eq!(b.init(fmt).unwrap(), fmt);
+            }
+        }
     }
 }
