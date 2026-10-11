@@ -44,6 +44,10 @@ libc = { workspace = true }
 [dev-dependencies]
 # Used by the phase1_import example for log output.
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Pixel-0 test-window harness only (docs/19 §1b, docs/22 §3): the library
+# itself takes raw window handles (`*mut c_void` HWND); winit never enters
+# [dependencies].
+winit = "0.30"
 
 [build-dependencies]
 # cbindgen is run by xtask, not build.rs, to keep the build clean.
