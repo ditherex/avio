@@ -23,9 +23,11 @@
 use crate::{
     demux::Demuxer,
     hw_accel::HwDeviceCtx,
-    hw_frame::{CpuFrame, HwFrame, HwSurfaceHandle},
+    hw_frame::{HwFrame, HwSurfaceHandle},
     DecodeError, HwAccelKind,
 };
+#[cfg(feature = "ffmpeg")]
+use crate::hw_frame::CpuFrame;
 use engine_core::protocols::ByteSource;
 #[cfg(feature = "ffmpeg")]
 use crate::hw_frame::color_metadata_from_av_frame;
