@@ -27,6 +27,55 @@
 
 #include "engine.h"
 
+/* --- Windows portability shim ---------------------------------------------
+ * The harnesses are written against POSIX C11. MSVC / clang-on-Windows
+ * provide NEITHER clock_gettime()+CLOCK_MONOTONIC NOR nanosleep() under
+ * strict `-std=c11` (they are POSIX, not ISO C11), so both are mapped onto
+ * the Win32 equivalents: QueryPerformanceCounter (monotonic) and Sleep().
+ *
+ * Both are static inline functions rather than macros: they type-check their
+ * arguments and cannot double-evaluate them.
+ *
+ * This is the first brick of the Windows harness runner -- see
+ * scripts/windows/README.md.
+ */
+#if defined(_WIN32)
+#include <windows.h>
+#ifndef CLOCK_MONOTONIC
+#define CLOCK_MONOTONIC 1
+#endif
+static inline int clock_gettime(int clk_id, struct timespec *ts) {
+    LARGE_INTEGER freq, ctr;
+    (void)clk_id;
+    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart == 0)
+        return -1;
+    if (!QueryPerformanceCounter(&ctr))
+        return -1;
+    long long ns = (long long)ctr.QuadPart * 1000000000LL / freq.QuadPart;
+    ts->tv_sec = (time_t)(ns / 1000000000LL);
+    ts->tv_nsec = (long)(ns % 1000000000LL);
+    return 0;
+}
+static inline int nanosleep(const struct timespec *req, struct timespec *rem) {
+    (void)rem;
+    if (req->tv_sec < 0 || req->tv_nsec < 0 || req->tv_nsec >= 1000000000L)
+        return -1;
+    Sleep((DWORD)(req->tv_sec * 1000 + req->tv_nsec / 1000000));
+    return 0;
+}
+
+/* node.c drives the hook test by parking a loader thread, so it needs
+ * pthread_create/join. Only those two are shimmed (the sole pthread users in
+ * the suite); a partial pthread.h is a hazard if more harnesses grow one, so
+ * keep this list short and obvious.
+ *
+ * common.h is included BEFORE node.c's own `#include <pthread.h>` (node.c:32
+ * then :34), so this provides a real header of that name rather than
+ * including one -- which is also why -I ffi/tests/c must precede the system
+ * include path. HANDLE is a void*, so it fits in pthread_t. */
+#include "pthread_win32.h"
+#endif
+
 /* Pass/fail counters shared by every harness main(). */
 static int g_pass = 0;
 static int g_fail = 0;
