@@ -98,7 +98,8 @@ cargo xtask check-header  # must be green before stopping
    hardware. If a fact you need is not in that doc, measure it with a
    throwaway probe rather than inferring it. First-pixels plan:
    `docs/19-d3d11-first-pixels.md`; parallel execution plan (tracks A–D):
-   `docs/21-d3d11-parallel-plan.md`.
+   `docs/21-d3d11-parallel-plan.md`; mpv-oracle full-path plan (decode →
+   present, API surface, build order): `docs/22-d3d11-full-path-plan.md`.
 
 ## Session discipline (every session, no exceptions)
 

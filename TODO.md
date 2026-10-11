@@ -28,6 +28,7 @@
 - Windows setup: `agent/windows-setup` MERGED (build + `run.ps1` C matrix 470/472, accounting resolved via the `eof.c` pipe branch).
 - D3D11 phase4: `agent/d3d11-phase4` MERGED (1a+1a′: real `D3D11CreateDevice` + lock/format/FL11.0 gates + `device_tests.rs`; traps doc `docs/20` now mandatory pre-read).
   Next: tracks A–D per `docs/21-d3d11-parallel-plan.md` (A swapchain+Pixel 0, B frames+import, C converter+FFI wiring+Pixels 1–2, D interim cpal audio); Pixel-2 refinements landed (`docs/19`: copy-default mpv-verified, zero-copy non-negotiable, proof = PNG artifact + transcript).
+  Full-path oracle plan `docs/22-d3d11-full-path-plan.md` (mpv decode/render/present sequences + windows-0.62 API surface + build order 1–8; records the VideoProcessorBlt divergence + shared-device VIDEO_SUPPORT fix + BGRA-vs-RGBA open question).
 - Branch hygiene 2026-10-11: all agent branches verified merged/contained and deleted — only `main` remains locally and on remote; workspace-root zips removed (copies in `attached_assets/`).
 - Tier-1 next (`docs/14` steps 3–4): VAAPI readback arm (`interop/src/linux_vaapi_vulkan.rs` + per-frame fallback in `ffi/src/playback.rs`) → probing middle slot (`ffi/src/lib.rs`). Steps 5–7 OS-gated after.
 - Claim via `.github/ISSUE_TEMPLATE/agent-task.md` before starting new work.
