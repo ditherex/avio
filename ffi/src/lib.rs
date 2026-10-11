@@ -477,6 +477,15 @@ impl EngineCtx {
     /// Requires `&mut self` (spawns session threads / moves the pipeline).
     fn do_play(&mut self) -> c_int {
         let state = *self.state.lock();
+        // Idempotent success: already Playing is a no-op returning 0. mpv's
+        // `set_pause_state` (`playloop.c:164`) accepts any pause value
+        // unconditionally — setting `pause=no` when already unpaused succeeds
+        // without side effects — and re-running the body here would wrongly
+        // re-spawn workers and push a spurious `PlaybackRestart`. Kept out of
+        // `can_play` so `cycle pause` still toggles (Playing → pause).
+        if state == PlaybackState::Playing {
+            return 0;
+        }
         if !state.can_play() {
             let err = EngineError::InvalidState(format!("cannot play in state {state}"));
             self.set_error(&err);
@@ -529,6 +538,14 @@ impl EngineCtx {
     /// Body of `engine_pause`. `&self` is enough (locks internally).
     fn do_pause(&self) -> c_int {
         let state = *self.state.lock();
+        // Idempotent success: the `engine_pause` contract ("A no-op if
+        // already paused") and mpv parity (`set_pause_state`,
+        // `playloop.c:164`, which never errors on a same-value write) both
+        // require 0 with no state/event churn. Kept out of `can_pause` so
+        // `cycle pause` still toggles (Paused → play).
+        if state == PlaybackState::Paused {
+            return 0;
+        }
         if !state.can_pause() {
             let err = EngineError::InvalidState(format!("cannot pause in state {state}"));
             self.set_error(&err);
@@ -5610,6 +5627,52 @@ mod tests {
         assert_eq!(*ctx.state.lock(), PlaybackState::Paused);
         assert_eq!(ctx.command("set pause 0"), 0);
         assert_eq!(*ctx.state.lock(), PlaybackState::Playing);
+        shutdown(ctx, tx);
+    }
+
+    #[test]
+    fn pause_and_play_are_idempotent_success() {
+        // `engine_pause` contract ("A no-op if already paused") + mpv parity
+        // (`set_pause_state`, `playloop.c:164`, never errors on same-value):
+        // repeating the current transport state returns 0 with no state
+        // change and no bus churn.
+        let (mut ctx, tx) = loaded_ctx();
+        // loaded_ctx starts Paused: pause-again is the documented no-op.
+        assert_eq!(*ctx.state.lock(), PlaybackState::Paused);
+        assert!(prop_event(&ctx).is_none());
+        assert_eq!(ctx.do_pause(), 0);
+        assert_eq!(*ctx.state.lock(), PlaybackState::Paused);
+        assert!(prop_event(&ctx).is_none());
+        // The `pause` alias inherits the no-op.
+        assert_eq!(ctx.set_property("pause", 1.0), 0);
+        assert_eq!(*ctx.state.lock(), PlaybackState::Paused);
+        assert!(prop_event(&ctx).is_none());
+
+        // First play transitions and pushes PlaybackRestart (existing pin).
+        assert_eq!(ctx.do_play(), 0);
+        assert_eq!(*ctx.state.lock(), PlaybackState::Playing);
+        assert!(matches!(
+            prop_event(&ctx),
+            Some(engine_core::EngineEvent::PlaybackRestart)
+        ));
+        // Second play is a no-op success: no state change, no repeat event
+        // (re-running the body would re-spawn workers + re-push Restart).
+        assert_eq!(ctx.do_play(), 0);
+        assert_eq!(*ctx.state.lock(), PlaybackState::Playing);
+        assert!(prop_event(&ctx).is_none());
+        // The alias inherits the no-op too.
+        assert_eq!(ctx.set_property("pause", 0.0), 0);
+        assert_eq!(*ctx.state.lock(), PlaybackState::Playing);
+        assert!(prop_event(&ctx).is_none());
+
+        // Genuinely invalid states still reject (-5, state untouched).
+        let mut bare = bare_ctx();
+        assert_eq!(bare.do_pause(), -5);
+        assert_eq!(bare.do_play(), -5);
+        assert_eq!(*bare.state.lock(), PlaybackState::Idle);
+        *ctx.state.lock() = PlaybackState::Ended;
+        assert_eq!(ctx.do_pause(), -5);
+        assert_eq!(*ctx.state.lock(), PlaybackState::Ended);
         shutdown(ctx, tx);
     }
 

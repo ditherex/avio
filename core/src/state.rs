@@ -143,4 +143,14 @@ mod tests {
         assert!(!PlaybackState::Ended.can_pause());
         assert!(PlaybackState::Ended.can_seek());
     }
+
+    #[test]
+    fn same_state_excluded_from_guards_idempotence_lives_in_ffi() {
+        // `can_pause`/`can_play` answer "can transition", so `cycle pause`
+        // keeps toggling (Paused → play, Playing → pause). The pause/play
+        // no-op success is handled by the `do_*` bodies in `engine-ffi`,
+        // not by widening these predicates.
+        assert!(!PlaybackState::Paused.can_pause());
+        assert!(!PlaybackState::Playing.can_play());
+    }
 }
