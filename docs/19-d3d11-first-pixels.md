@@ -184,6 +184,10 @@ them to the same present tail if cheap, otherwise record as follow-up.
 5. Debug layer: require a clean D3D11 debug-layer log in the transcript, or an
    explicit "layers unavailable" line (`04-decisions.md` test-against policy —
    GPU claims without it don't count).
+6. Visual proof is a file, not a sighting: every Pixel stage saves its output
+   (cleared color, presented frame) to a PNG artifact committed nowhere but
+   attached to the PR — remote/SSH sessions run outside the visible desktop,
+   so "I saw it" is not evidence. Transcript + PNG or it didn't happen.
 6. Driver blocklist: probe the fixed 2015 driver once (NV12 views, decoder
    profiles, format support) and record what works in the PR — Firefox-style
    probe-and-record, not assume. Re-probe only when the driver changes.
