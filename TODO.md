@@ -4,6 +4,9 @@
 
 ## DONE-checked (proof in parentheses)
 
+- [x] Agent-ready system (`docs/23-agent-ready-system.md`): root `AGENTS.md`
+  Strict rewrite (lint 0) + `CLAUDE.md` import file + re-indexed
+  `docs/README.md` + vendored `ste-lint.py` + CI `docs-lint` job — landed.
 - [x] ABI 0.3–0.4: property poll + observe (`engine_observe_property`; `ffi/tests/c/run.sh` props 32/32 PASS; `core/src/property.rs`, `ffi/src/lib.rs`) — sequenced hotspot, landed.
 - [x] ABI 0.5: write-side props + command dispatch (`engine_set_property`/`get_property`/`command`; `core/src/params.rs`; ephemeral `prop_set_test` PASS + 15 `engine-ffi` unit tests) — sequenced hotspot, landed.
 - [x] ABI 0.6: typed values + string props + metadata plumbing (`engine_format_t`, `engine_free`, `MediaInfo`; `decode/src/demux.rs` tags/format/codec names; `prop_str_test` PASS + 6 `engine-ffi` + 5 `engine-core` tests) — sequenced hotspot, landed.

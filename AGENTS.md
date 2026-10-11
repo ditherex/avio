@@ -1,69 +1,76 @@
 # AGENTS.md — Avio media engine
 
-Canonical agent instructions. Tool-agnostic (OpenCode, Claude Code, Codex,
-Cursor, Copilot, Jules, Gemini CLI). Keep this file short; details live in
-`docs/` and `scripts/` via progressive disclosure.
+Shared instructions for every coding agent. `CLAUDE.md` imports this file.
+Details live in `docs/` and `scripts/`. This file stays short. It changes
+only after an agent makes a real mistake. Delete a line when it stops
+earning its place.
 
 ## What this repo is
 
-From-scratch media engine in Rust, **stable C ABI (`ffi/include/engine.h`) is
-the product** (see the Philosophy section of `README.md`, `docs/01-master-plan.md`). Rust is an
-implementation detail. Product shape = libmpv-only library; player frontends
-are out of scope (the "Product shape = libmpv-style library" entry in `docs/04-decisions.md`).
+This repo holds a from-scratch media engine in Rust. The product is the
+stable C ABI (`ffi/include/engine.h`). Rust is an implementation detail.
+The product shape is a libmpv-style library. Player frontends are out of
+scope. Rationale: `README.md` (Philosophy), `docs/01-master-plan.md`,
+`docs/04-decisions.md` (product-shape entry).
 
-## First thing on a fresh box / after env reset
+## First run on a fresh box
 
-0. Clone (private repo — token first; skip if already checked out):
+1. Clone the repo. Skip this step when a checkout exists.
+2. Authenticate with a token before cloning. Never commit the token. Never
+   print the token.
+3. Run `./scripts/bootstrap.sh`.
 
 ```sh
 git config --global credential.https://git.bangersys.xyz.helper store
 printf 'protocol=https\nhost=git.bangersys.xyz\nusername=bangersys\npassword=%s\n\n' \
-  "$GITEA_TOKEN" | git credential approve   # token from your forge account; never commit/print it
+  "$GITEA_TOKEN" | git credential approve
 git clone https://git.bangersys.xyz/bangersys/avio.git && cd avio
-```
-
-1. Provision:
-
-```sh
 ./scripts/bootstrap.sh
 ```
 
-This installs the Rust toolchain (rustup stable), native libs (nix),
-writes the machine-specific `.cargo/config.toml` (gitignored), clones the
-mpv reference to `../mpv`, and runs the baseline check. ~5–15 min first run
-(longer with cold compile cache), idempotent — safe to re-run.
+`bootstrap.sh` installs the Rust toolchain, the native libs, and the mpv
+reference. It writes the machine-specific `.cargo/config.toml`. It runs the
+baseline check. The first run takes 5–15 minutes. Re-running is safe.
 Details: `scripts/README.md`.
 
-Every new shell needs the env: `source /tmp/avio-env.sh`
-(regenerate with `./scripts/setup-cargo-config.sh` if it is missing).
+4. Source the env file in every new shell. Regenerate the file when it is
+   missing.
 
-Supported environment: Replit/NixOS Linux x86_64 with nix + network.
-Elsewhere (macOS/Windows/local Linux) `bootstrap.sh` fails at `nix-env` —
-install the native libs by hand (`docs/03-environment.md` versions; Windows
-plan: `docs/archive/11-windows-workstation.md`), then run
-`setup-cargo-config.sh`, `setup-mpv.sh`, `verify.sh` individually.
+```sh
+source /tmp/avio-env.sh
+./scripts/setup-cargo-config.sh  # regenerates the env file
+```
 
-If `bootstrap.sh` just ran green, **do not reinstall anything**
-(see "Current status" in `docs/03-environment.md`).
+5. Use the supported environment: Replit/NixOS Linux x86_64 with nix and
+   network. On other systems `bootstrap.sh` fails at `nix-env`. Install the
+   native libs by hand there (`docs/03-environment.md` lists versions).
+   The Windows plan lives in `docs/archive/11-windows-workstation.md`. Then run
+   `setup-cargo-config.sh`, `setup-mpv.sh`, and `verify.sh` one by one.
+6. Stop after a green `bootstrap.sh`. Do not reinstall anything. See
+   "Current status" in `docs/03-environment.md`.
 
-## Environment facts (do not re-derive)
+## Environment facts
 
-- Replit/NixOS container. The Rust `pkg-config` crate forwards only plain
-  `PKG_CONFIG_PATH` (not `PKG_CONFIG_PATH_FOR_TARGET`, which is display-only);
-  the fix lives in generated `.cargo/config.toml` `[env]` with `force = true`
-  (both vars). `~/.bashrc` is read-only.
-- `rustc` fails with `cannot allocate memory in static TLS block` when
-  `LD_AUDIT`/`REPLIT_LD_AUDIT` is set — scripts unset both; every new shell
-  must too.
-- Headless VM: no GPU, no display, no lavapipe ICD. Validate at
-  **compile/link + headless-test level only**. Never attempt on-screen
-  presentation or VAAPI decode here (the "Hardware reality" section of `docs/03-environment.md`).
-- mpv reference source is at `../mpv/` (sibling of this repo, cloned by
-  `scripts/setup-mpv.sh`). Headers say what is *legal*; mpv usage says what
-  is *correct*. Never re-derive color/interop logic from headers alone.
-- `xtask` expects CWD = workspace root.
+Do not re-derive these facts. They cost past sessions real debugging time.
 
-## Canonical commands (run from repo root)
+- The Rust `pkg-config` crate forwards only plain `PKG_CONFIG_PATH`. It
+  ignores `PKG_CONFIG_PATH_FOR_TARGET`. The generated `.cargo/config.toml`
+  sets both vars with `force = true`. `~/.bashrc` accepts no writes.
+- `rustc` fails with `cannot allocate memory in static TLS block` when the
+  box exports `LD_AUDIT` or `REPLIT_LD_AUDIT`. Scripts unset both vars. Every
+  new shell must unset both vars too.
+- This VM has no GPU, no display, and no lavapipe ICD. Check at
+  compile/link and headless-test level only. Never attempt on-screen
+  presentation or VAAPI decode here. See "Hardware reality" in
+  `docs/03-environment.md`.
+- The mpv reference source lives at `../mpv/`. Headers state what is
+  legal. mpv usage states what is correct. Never re-derive color or
+  interop logic from headers alone.
+- `xtask` expects the workspace root as the working directory.
+
+## Commands
+
+Run these commands from the repo root.
 
 ```sh
 cargo check --workspace --features linux-vaapi-vulkan,libplacebo  # baseline: zero errors, warnings only
@@ -75,73 +82,89 @@ cargo xtask gen-header    # regenerate engine.h after FFI changes
 cargo xtask check-header  # must be green before stopping
 ```
 
-`engine.h` is cbindgen-**generated** from `ffi/`; never hand-edit
-(`docs/archive/06-cbindgen-reconciliation.md`).
+`engine.h` is cbindgen-generated from `ffi/`. Never hand-edit it. See
+`docs/archive/06-cbindgen-reconciliation.md`.
 
-## Reading order (before writing code)
+## Reading order
 
-0. `docs/00-context.md` — one-page project brief (start here)
-1. `docs/01-master-plan.md` — product + roadmap
-2. `docs/02-current-state.md` — what is real vs not real right now
-3. `docs/09-master-plan-status.md` — authoritative gap list
-4. `docs/04-decisions.md` — why (newest first)
+Read these docs before writing code.
+
+0. `docs/00-context.md` — one-page project brief. Start here.
+1. `docs/01-master-plan.md` — product and roadmap.
+2. `docs/02-current-state.md` — what is real and what is not real now.
+3. `docs/09-master-plan-status.md` — authoritative gap list.
+4. `docs/04-decisions.md` — reasons. Newest entries first.
 5. `docs/05-next-steps.md` — ordered work plan. `docs/11-next-feature-plan.md`
-   (0.5), `docs/12-master-plan-0-6.md` (0.6) and `docs/15-playlist-0-7.md`
-   (0.7) are DONE — read as history; next is Tier-1 fallback per
+   (0.5), `docs/12-master-plan-0-6.md` (0.6), and `docs/15-playlist-0-7.md`
+   (0.7) all landed. Read them as history. Next is Tier-1 fallback per
    `docs/14-tier1-fallback-design.md` (steps 1–2 merged, steps 3–4 next).
-6. `docs/03-environment.md` + `docs/08-audio-design.md` +
-   `docs/10-subtitle-design.md` as needed
-7. **`docs/20-d3d11-windows-traps.md` — mandatory before writing any
-   Windows/D3D11/DXGI code.** Measured API facts that contradict the obvious
-   reading of the headers, plus the PowerShell and testing traps on this box.
-   Five D3D assumptions in this repo were wrong until measured on real
-   hardware. If a fact you need is not in that doc, measure it with a
-   throwaway probe rather than inferring it. First-pixels plan:
-   `docs/19-d3d11-first-pixels.md`; parallel execution plan (tracks A–D):
-   `docs/21-d3d11-parallel-plan.md`; mpv-oracle full-path plan (decode →
-   present, API surface, build order): `docs/22-d3d11-full-path-plan.md`.
+6. `docs/03-environment.md`, `docs/08-audio-design.md`, and
+   `docs/10-subtitle-design.md` as needed.
+7. `docs/20-d3d11-windows-traps.md` is mandatory before writing any
+   Windows/D3D11/DXGI code. It holds measured API facts that contradict
+   the obvious reading of the headers. It holds PowerShell and testing
+   traps for this box. Five D3D assumptions in this repo were wrong until
+   measured on real hardware. Measure a missing fact with a throwaway
+   probe. Never infer it. Related plans: `docs/19-d3d11-first-pixels.md`,
+   `docs/21-d3d11-parallel-plan.md`, `docs/22-d3d11-full-path-plan.md`.
 
-## Session discipline (every session, no exceptions)
+## Session discipline
 
-1. Start: run the baseline `cargo check` above. If not zero-errors, diagnose
-   env drift before writing code.
-2. End: same `cargo check` zero errors **and** update `docs/02-current-state.md`
-   + `docs/09-master-plan-status.md`. Half-written uncompiled files with no
-   note are the most expensive thing to inherit.
-3. Keep changes focused; one threading model (`ffi/src/playback.rs`); error
-   convention = return codes + `engine_last_error` (the "§8 open decisions
-   ratified" entry in `docs/04-decisions.md`).
+Every session follows these rules. They have no exceptions.
 
-## Parallel agents (many agents, one repo)
+1. Start with the baseline `cargo check` above. It must report zero
+   errors. Diagnose env drift before writing code when it does not.
+2. End with the same `cargo check` at zero errors. Update
+   `docs/02-current-state.md` and `docs/09-master-plan-status.md`.
+   Half-written uncompiled files with no note are the most expensive
+   thing to inherit.
+3. Keep changes focused. Use one threading model
+   (`ffi/src/playback.rs`). Report errors with return codes plus
+   `engine_last_error`. See the "§8 open decisions ratified" entry in
+   `docs/04-decisions.md`.
 
-- Each crate dir has its own `AGENTS.md` delta — read the nearest one before editing anything inside it.
-- **One agent = one branch = one git worktree.** Never share a checkout:
-  `git worktree add ../avio-<topic> -b agent/<topic>`. Merge sequentially,
-  smallest first. See `docs/13-parallel-agents.md`.
-- Scope tasks to non-overlapping files (see ownership table there). Hotspots
-  requiring sequencing: `ffi/src/lib.rs`, `ffi/include/engine.h`,
-  `ffi/src/playback.rs`, `core/src/property.rs`, `core/src/params.rs`.
-- Claim work via a GitHub issue (`.github/ISSUE_TEMPLATE/agent-task.md`);
-  open a PR with the verification table filled
-  (`.github/PULL_REQUEST_TEMPLATE.md`).
-  No direct pushes to `main`.
-- Never commit secrets, `*.mp4/*.mkv/*.webm` fixtures, `target/`, or the
-  machine-specific `.cargo/config.toml` (all gitignored).
-- Precedence when files disagree: your task prompt > the nearest crate
-  `AGENTS.md` on conventions > this root file — except safety/secrets, where
-  this root always wins and no lower file may loosen it.
+## Parallel agents
 
-## Do NOT do in this VM
+One agent uses one branch and one git worktree. Never share a checkout.
 
-- On-screen presentation / VAAPI hardware decode (impossible here).
-- Re-install or re-verify native libs after a green baseline.
-- Re-derive color struct logic from libplacebo headers alone — diff `../mpv/` first.
-- Hand-write GPU algorithms (tone mapping, allocators, bindings, codecs) —
-  bind the existing crates (see reuse table in `01-master-plan.md` §9); hand
-  work is sequences/orchestration/ABI only (`04-decisions.md` bind-don't-roll entry).
-- Claim GPU paths proven without validation layers on + profiler evidence
-  (test-against policy, same entry).
+1. Read the nearest crate `AGENTS.md` before editing inside that crate.
+2. Create the worktree with `git worktree add ../avio-<topic> -b
+   agent/<topic>`. Merge sequentially, smallest first. See
+   `docs/13-parallel-agents.md`.
+3. Scope tasks to non-overlapping files. See the ownership table there.
+   Sequence these hotspots: `ffi/src/lib.rs`, `ffi/include/engine.h`,
+   `ffi/src/playback.rs`, `core/src/property.rs`, `core/src/params.rs`.
+4. Claim work with a GitHub issue
+   (`.github/ISSUE_TEMPLATE/agent-task.md`). Open a PR and complete the
+   table in `.github/PULL_REQUEST_TEMPLATE.md`. Never push directly
+   to `main`.
+5. Never commit secrets, `*.mp4/*.mkv/*.webm` fixtures, `target/`, or the
+   machine-specific `.cargo/config.toml`. Git ignores all four.
+6. Resolve conflicts between files with this precedence: the task prompt
+   wins, then the nearest crate `AGENTS.md`, then this root file. Safety
+   and secrets always win. No lower file may loosen them.
+
+## Ask before acting
+
+Ask the user before widening scope: new dependencies, new API surface,
+new platforms, or changes to settled verdicts in `docs/04-decisions.md`.
+Reopen a settled verdict there with new evidence. Never relitigate one in
+code.
+
+## Never do these things in this VM
+
+- Attempt on-screen presentation or VAAPI hardware decode. Both are
+  impossible here.
+- Do not touch the native libs after a green baseline.
+- Re-derive color struct logic from libplacebo headers alone. Diff
+  `../mpv/` first.
+- Hand-write GPU algorithms (tone mapping, allocators, bindings,
+  codecs). Bind the existing crates (reuse table in `01-master-plan.md`
+  §9). Hand work covers sequences, orchestration, and ABI only
+  (`04-decisions.md` bind-don't-roll entry).
+- Claim GPU paths proven without validation layers on and profiler
+  evidence (test-against policy, same entry).
 - Commit `.cargo/config.toml`, test media, or `/tmp/` harnesses.
-- Adopt wgpu / GStreamer / libmpv-wrappers / direct codec crates as engine deps,
-  or relitigate settled ecosystem calls — binding verdicts live in
-  `docs/04-decisions.md` (2026-10 entry); reopen there with new evidence.
+- Adopt wgpu, GStreamer, libmpv-wrappers, or direct codec crates as
+  engine deps. Relitigate settled ecosystem calls only in `docs/04-decisions.md`
+  with new evidence.

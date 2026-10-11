@@ -260,3 +260,13 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     baseline/all-targets 0 errors, header ✓, msvc (gpu-d3d, ffi+d3d11,
     audio) 0, headless 303/303 + audio+cpal 45/45, warning parity.
     Next: Windows-box Pixel 0/1/2 runbook (see item 24 / Track C report).
+24. Agent-ready system refresh (2026-10-11, coordinator, docs/infra only):
+    root `AGENTS.md` rewritten Strict (170 lines, lint 0 violations);
+    `CLAUDE.md` symlink replaced with `@AGENTS.md` import (Windows-safe);
+    `docs/README.md` re-indexed (all docs + spec/ + writing conventions);
+    new `docs/23-agent-ready-system.md` (layout, template, writing rules,
+    lint, CI-over-file, maintenance); `scripts/ste-lint.py` vendored (MIT,
+    selftest OK); CI `docs-lint` job gates the rewritten set at baseline
+    0; crate deltas adopt on edit (43 hard violations logged, no flag
+    day). `verify.sh` confirmed as the session-gate script (no duplicate
+    written).

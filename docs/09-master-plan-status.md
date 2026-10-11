@@ -101,6 +101,7 @@ code, compile/link-verified only · **DESIGNED** = architecture fixed, not coded
 | Frame-pool reuse (Step 2C) | NOT STARTED — hardware-gated (needs runnable libplacebo) |
 | A/V sync (audio buffer by PTS + delay→clock correction) | DONE (headless) | `core/sync.rs` (`PtsQueue`/`AvSync`) + `audio/tests/av_sync_roundtrip.rs` |
 | CI pipeline | **DONE** | `.github/workflows/ci.yml` consumes `cargo xtask ci-matrix` + `check-header` (see note in `05-next-steps.md`) |
+| Agent-ready system (layout, writing rules, lint) | DONE | `docs/23-agent-ready-system.md`; root `AGENTS.md` Strict + lint-clean; `docs-lint` CI job gates the rewritten set; crate deltas adopt on edit |
 | Dead code: `core/thread_model.rs` (`ThreadSet`/`ShutdownToken`) | REMOVED (2026-08) — `playback.rs` spawns threads directly; one threading model only |
 
 ---
