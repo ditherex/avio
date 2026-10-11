@@ -33,10 +33,11 @@
   `present/` + `ffi/examples/` + new `docs/24-dual-mode-design.md`.
   Reads mpv `video/out` windowing plus `docs/01/19/22`. No `ffi/src`
   touches. Merges after review.
-- License posture (`agent/license-posture`, worktree `../avio-license`):
-  FFmpeg/libplacebo/libass license audit plus proposed `docs/04` entry
-  as `docs/24-license-posture.md` on the branch. No code changes.
-  Merges after review.
+- License posture (`agent/license-posture`) MERGED: dev FFmpeg is
+  GPLv3-effective (buildconf verified), dynamic link verified three ways,
+  rule recorded in `docs/04` (LGPL-only FFmpeg for distributed builds, no
+  relicense). Open checks: pin LGPL source, CI buildconf gate, `docs/03`
+  dev-build label, embedder notice.
 - Windows setup: `agent/windows-setup` MERGED (build + `run.ps1` C matrix 470/472, accounting resolved via the `eof.c` pipe branch).
 - D3D11 full path code-complete on main (Tracks A+B+C+D + `playback.rs`
   present-tail follow-up; matrix green — see `docs/02` items 22–23).

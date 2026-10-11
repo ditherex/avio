@@ -270,3 +270,11 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     0; crate deltas adopt on edit (43 hard violations logged, no flag
     day). `verify.sh` confirmed as the session-gate script (no duplicate
     written).
+25. License audit merged (`agent/license-posture`, docs-only): nix
+    ffmpeg-full 7.1.1 is GPLv3-effective (`--enable-gpl --enable-version3
+    --enable-libsmbclient --enable-libx264 --enable-libx265`, buildconf
+    re-verified at merge); dynamic linkage proven three ways (build
+    script lines, zero `.a` archives, DT_NEEDED + `ldd` to the GPL store
+    path). Rule in `docs/04`: distributed builds need LGPL-only FFmpeg
+    over dynamic link; dev build is non-distributable; no relicense.
+    Open: LGPL source pin, CI gate, `docs/03` label, embedder notice.

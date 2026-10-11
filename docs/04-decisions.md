@@ -2,6 +2,24 @@
 
 Recorded decisions with rationale. New entries go on top. Dates are approximate (session dates).
 
+## 2026-10-11 — License posture: audit findings, no relicense
+
+Finding: dev builds link GPLv3-effective FFmpeg dynamically. The nix
+ffmpeg-full 7.1.1 build carries `--enable-gpl` plus `--enable-version3`
+plus `--enable-libsmbclient`. FFmpeg `LICENSE.md` makes that combination
+GPLv3. `ldd` proves libx264 and libx265 ride along. No GPL code is
+vendored. No distribution happens from dev builds.
+
+Rule: distributed builds require LGPL-only FFmpeg (no `--enable-gpl`,
+no `--enable-nonfree`) over dynamic link. The nix dev build is
+GPL-tainted and non-distributable. A CI gate must check the linked
+buildconf. See `docs/24-license-posture.md` for the per-dep table and
+embedder matrix.
+
+Open: pin the LGPL FFmpeg source, add the CI gate, label the dev build
+in `docs/03`, write the embedder notice. No relicense happens without an
+explicit decision entry.
+
 ## 2026-10-11 — Direction: export-all-APIs + dual-mode; scope fence holds; license question recorded
 
 Context: a "better libmpv" review proposed a wide program (CLI player,
