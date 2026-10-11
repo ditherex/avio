@@ -21,6 +21,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -121,6 +122,39 @@ EnginePlTex *engine_pl_create_output_tex(
 
 /** Destroy an EnginePlTex. Wrapped images have their VkImage left intact. */
 void engine_pl_tex_destroy(EnginePlVk *vk, EnginePlTex **tex);
+
+/* Software upload (Tier-1/Tier-2) ------------------------------------------------ */
+
+/**
+ * Create a host-writable planar pl_tex of (width,height,vk_format) and upload
+ * CPU planes into it (Tier-1/Tier-2 software-upload entry point).
+ *
+ * Modelled on mpv's OSD upload (video/out/vo_gpu_next.c:330-358:
+ * host-writable tex + pl_tex_upload with {ptr, row_pitch}).
+ *
+ * The texture is created fresh on every call (no reuse slot); the caller
+ * owns the returned wrapper and destroys it with engine_pl_tex_destroy()
+ * after rendering (same discipline as the Tier-0 wrap path).
+ *
+ * @param vk_format  VkFormat value; only the two Tier-1 2-plane YUV formats:
+ *                   VK_FORMAT_G8_B8R8_2PLANE_420_UNORM (NV12) and
+ *                   VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 (P010).
+ * @param planes     CPU plane pointers: planes[0]=Y, planes[1]=interleaved UV.
+ *                   Copied during the call; may be released on return.
+ * @param strides    row pitch in bytes per plane (may exceed width * bpp).
+ *
+ * Returns NULL on any failure (null args, unsupported format, no planar GPU
+ * format, tex creation or plane upload failure). Failures are printed to
+ * stderr by the embedded pl_context log callback.
+ */
+EnginePlTex *engine_pl_upload_sw_frame(
+    EnginePlVk  *vk,
+    int          width,
+    int          height,
+    uint32_t     vk_format,
+    const void  *planes[2],
+    const size_t strides[2]
+);
 
 /* Frame synchronisation ---------------------------------------------------- */
 

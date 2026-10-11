@@ -321,6 +321,124 @@ void engine_pl_tex_destroy(EnginePlVk *vk, EnginePlTex **tex_ptr)
 }
 
 /* --------------------------------------------------------------------------
+ * Tier-1/Tier-2 software upload
+ *
+ * CPU bytes (NV12/P010, explicit per-plane row pitches) -> planar pl_tex.
+ *
+ * Modelled on mpv's OSD upload (video/out/vo_gpu_next.c:330-358: a
+ * host-writable tex plus pl_tex_upload with pl_tex_transfer_params
+ * {ptr, row_pitch}). mpv's multi-plane video-frame path
+ * (upload_planes_sw, vo_gpu_next.c:926+, via pl_upload_plane) yields one tex
+ * per plane; here the design converges on a single planar pl_tex instead so
+ * the downstream render_image path is identical to the Tier-0 DMA-BUF wrap
+ * (one multi-plane tex sampled as Y=comp0, Cb=comp1, Cr=comp2). The bridge
+ * is pl_tex.planes[]: a texture created with a planar pl_fmt exposes its
+ * sub-plane textures, and each sub-plane is uploaded with the same
+ * {ptr, row_pitch} transfer shape mpv uses.
+ * -------------------------------------------------------------------------- */
+
+/* DRM fourcc values naming the two Tier-1 layouts (see drm_fourcc.h;
+ * hardcoded so the shim does not need libdrm headers — same values as
+ * interop/src/linux_vaapi_vulkan.rs). */
+#define ENGINE_FOURCC_NV12 0x3231564eU /* 'N','V','1','2' little-endian */
+#define ENGINE_FOURCC_P010 0x30313050U /* 'P','0','1','0' little-endian */
+
+EnginePlTex *engine_pl_upload_sw_frame(
+    EnginePlVk  *vk,
+    int          width,
+    int          height,
+    uint32_t     vk_format,
+    const void  *planes[2],
+    const size_t strides[2])
+{
+    if (!vk || !vk->vk || width <= 0 || height <= 0)
+        return NULL;
+    if (!planes || !strides || !planes[0] || !planes[1])
+        return NULL;
+    if (strides[0] == 0 || strides[1] == 0)
+        return NULL;
+
+    /* Map the caller's VkFormat to the DRM fourcc naming the same 2-plane
+     * YUV layout, then resolve the GPU's planar pl_fmt for it. Only the two
+     * Tier-1 formats exist here; anything else is rejected so the caller
+     * falls back instead of uploading garbage. */
+    uint32_t fourcc = 0;
+    switch ((VkFormat)vk_format) {
+    case VK_FORMAT_G8_B8R8_2PLANE_420_UNORM:
+        fourcc = ENGINE_FOURCC_NV12;
+        break;
+    case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16:
+        fourcc = ENGINE_FOURCC_P010;
+        break;
+    default:
+        fprintf(stderr,
+                "[placebo:ERROR] engine_pl_upload_sw_frame: "
+                "unsupported VkFormat 0x%x (only NV12/P010 2-plane YUV)\n",
+                vk_format);
+        return NULL;
+    }
+
+    pl_gpu gpu = vk->vk->gpu;
+    pl_fmt fmt = pl_find_fourcc(gpu, fourcc);
+    if (!fmt || fmt->num_planes != 2) {
+        fprintf(stderr,
+                "[placebo:ERROR] engine_pl_upload_sw_frame: "
+                "no 2-plane GPU format for fourcc 0x%08x\n",
+                fourcc);
+        return NULL;
+    }
+
+    /* Fresh texture per frame (cf. the per-frame wrap in the Tier-0 path):
+     * pl_tex_recreate would need a persistent pl_tex slot, which this API
+     * deliberately does not keep — the caller destroys the returned wrapper
+     * after rendering, exactly like the wrapped input image. */
+    struct pl_tex_params params = {
+        .w             = width,
+        .h             = height,
+        .format        = fmt,
+        .sampleable    = true,
+        .host_writable = true,
+    };
+
+    pl_tex tex = pl_tex_create(gpu, &params);
+    if (!tex || !tex->planes[0] || !tex->planes[1]) {
+        fprintf(stderr,
+                "[placebo:ERROR] pl_tex_create for %dx%d upload failed\n",
+                width, height);
+        if (tex)
+            pl_tex_destroy(gpu, &tex);
+        return NULL;
+    }
+
+    /* Upload each CPU plane into its sub-plane texture. Without a callback
+     * the ptr data is memcpy'd during the call, so the caller's buffers may
+     * be released as soon as this function returns. rc defaults to the full
+     * sub-plane (already half width+height for the UV plane); row_pitch is
+     * explicit because VAAPI/D3D11/CVPixelBuffer pitches over-allocate. */
+    for (int p = 0; p < 2; p++) {
+        struct pl_tex_transfer_params upload = {
+            .tex       = tex->planes[p],
+            .row_pitch = strides[p],
+            .ptr       = (void *)planes[p],
+        };
+        if (!pl_tex_upload(gpu, &upload)) {
+            fprintf(stderr,
+                    "[placebo:ERROR] pl_tex_upload of plane %d failed\n", p);
+            pl_tex_destroy(gpu, &tex);
+            return NULL;
+        }
+    }
+
+    EnginePlTex *out = calloc(1, sizeof(EnginePlTex));
+    if (!out) {
+        pl_tex_destroy(gpu, &tex);
+        return NULL;
+    }
+    out->tex = tex;
+    return out;
+}
+
+/* --------------------------------------------------------------------------
  * Frame synchronisation
  * -------------------------------------------------------------------------- */
 
