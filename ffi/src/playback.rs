@@ -756,11 +756,22 @@ impl RenderThread {
         }
         let state = *self.shared.state.lock();
         let params = self.shared.params.lock().clone();
+        // No playlist queue and no media view on the render thread: the
+        // queue is control-plane-only state and media snapshots refill only
+        // at the FFI layer, so playlist/list observers are left untouched
+        // (no emit, no `last` update) rather than fabricating values.
         let changes = self
             .shared
             .properties
             .lock()
-            .pump(&self.clock, &state, self.shared.duration_us, &params, None);
+            .pump(
+                &self.clock,
+                &state,
+                self.shared.duration_us,
+                &params,
+                None,
+                None,
+            );
         for change in changes {
             self.shared.event_bus.push(EngineEvent::PropertyChanged {
                 id: change.id,
