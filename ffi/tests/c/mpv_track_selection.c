@@ -9,12 +9,14 @@
  * current-tracks/{audio,sub,video}/{lang,id,program-id} +
  * current-edition/edition-list/track-list/count.
  *
- * engine_* mapping: NONE of the selection surface exists in our ABI —
- * PropertyKind::from_name knows no track-list, current-tracks/*, alang,
- * slang, sid, vid, edition*, subs-*, or flatten-editions (every probe
- * below must resolve to the not-found sentinel; that IS the port of those
- * rows — a documented SKIP, not silent acceptance). The fixtures (forced/
- * default sub flags, multi-program TS) cannot be lavfi-generated either.
+ * engine_* mapping: most of the selection surface does not exist in our
+ * ABI — PropertyKind::from_name knows no current-tracks/*, alang, slang,
+ * sid, vid, edition*, subs-*, or flatten-editions (every probe below must
+ * resolve to the not-found sentinel; that IS the port of those rows — a
+ * documented SKIP, not silent acceptance). track-list/track-count ARE known
+ * (kinds 16-17, NODE/DOUBLE): rows 18/23 assert the real behaviour. The
+ * fixtures (forced/default sub flags, multi-program TS) cannot be
+ * lavfi-generated either.
  *
  * What ports is the TrackEntry selection SEMANTICS our engine does own
  * (decode/src/demux.rs TrackEntry -> FILE_LOADED video/audio stream counts
@@ -130,9 +132,12 @@ int main(int argc, char **argv)
         }
     }
 
-    /* ── SKIP record: the mpv selection surface has no analog ── */
-    CHECK(engine_observe_property(ctx, 901u, "track-list") == -6,
-          "18 SKIP track-list: observe unknown -> -6");
+    /* ── SKIP record: the mpv selection surface has no analog ──
+     * (track-list/track-count promoted to real NODE properties by the
+     * chapter/track-list slice — kinds 15-17 — so rows 18/23 assert the
+     * new behaviour, not unknown-property rejection) */
+    CHECK(engine_observe_property(ctx, 901u, "track-list") == 0,
+          "18 track-list: observe known NODE property -> 0");
     CHECK(engine_get_property(ctx, "current-tracks/sub/selected") == -1.0,
           "19 SKIP current-tracks: get unavailable sentinel -1");
     CHECK(engine_set_property(ctx, "alang", 0.0) == -6,
@@ -141,8 +146,8 @@ int main(int argc, char **argv)
           "21 SKIP slang: set unknown -> -6");
     CHECK(engine_set_property(ctx, "subs-fallback", 0.0) == -6,
           "22 SKIP subs-fallback: set unknown -> -6");
-    CHECK(engine_get_property_format(ctx, "track-list") == -1,
-          "23 SKIP track-list: format unknown -> -1");
+    CHECK(engine_get_property_format(ctx, "track-list") == ENGINE_FORMAT_NODE,
+          "23 track-list: format NODE (%d)", ENGINE_FORMAT_NODE);
 
     return finish(ctx, "mpv_track_selection");
 }
