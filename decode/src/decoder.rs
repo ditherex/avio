@@ -41,6 +41,81 @@ use std::sync::Arc;
 // On Linux/macOS, EAGAIN = 11, so AVERROR(EAGAIN) = -11.
 const AVERROR_EAGAIN: i32 = -11;
 
+// ── D3D11VA pool sizing + refine gate (Blocker A, docs/22 §4 step 4) ─────────
+//
+// Pure functions over plain integers (no FFmpeg types) so the headless suite
+// pins them without a GPU or the `ffmpeg` feature. Compiled when testing or
+// when FFmpeg is linked; other stub builds skip them to stay warning-clean.
+//
+// * Pool formula: `codec_refs + queue + max_held`, floored at mpv's
+//   `HWDEC_EXTRA_FRAMES` (6); input 0 (dynamic pool) passes through.
+//   (docs/19 §1d acceptance; mpv `video/decode/vd_lavc.c:953-1004`.)
+// * Refine gate: `sw_format != YUV420P` needs `BIND_SHADER_RESOURCE`
+//   (mpv `video/d3d.c:144-156`; yuv420p means `420_OPAQUE`, no shader support).
+
+/// mpv `video/decode/vd_lavc.c:73`: default extra surfaces beyond the one
+/// libavcodec already includes in `initial_pool_size`.
+#[cfg(any(test, feature = "ffmpeg"))]
+pub(crate) const D3D11_MIN_EXTRA_FRAMES: u32 = 6;
+
+/// avio output-queue depth: `ffi/src/playback.rs` builds the frame channel
+/// as `bounded(8)`. A named constant — not an inlined literal — so changing
+/// the queue forces this formula to be re-examined (docs/19 §1d).
+#[cfg(any(test, feature = "ffmpeg"))]
+pub(crate) const D3D11_OUTPUT_QUEUE_DEPTH: u32 = 8;
+
+/// Frames the embedder may hold past acquire: `engine_acquire_frame` hands
+/// the newest ready frame one at a time (docs/19 §6.3); 2 is headroom for one
+/// presented plus one in handoff. Mirrors mpv's `vo_get_num_frame_refs`
+/// default of 2 (`video/decode/vd_lavc.c:971`).
+#[cfg(any(test, feature = "ffmpeg"))]
+pub(crate) const D3D11_MAX_EMBEDDER_HELD: u32 = 2;
+
+/// Numeric `AV_PIX_FMT_YUV420P` (0 — the first real format in `pixfmt.h`).
+/// Drift-pinned against the real binding by `yuv420p_const_matches_ffmpeg`.
+#[cfg(any(test, feature = "ffmpeg"))]
+pub(crate) const AV_PIX_FMT_YUV420P_I32: i32 = 0;
+
+/// Extra surfaces beyond libavcodec's included one, floored at mpv's default.
+///
+/// mpv `hwdec_get_extra_frames` (`vd_lavc.c:955-973`): `extra =
+/// HWDEC_EXTRA_FRAMES`, raised to `vo_refs + HWDEC_EXTRA_INFLIGHT_FRAMES(3)`
+/// for native (non-copying) backends. avio's analog: the output queue plus
+/// embedder-held frames, plus the 1 already included — hence `+ 1`.
+#[cfg(any(test, feature = "ffmpeg"))]
+pub(crate) fn d3d11_extra_frames(output_queue_depth: u32, max_embedder_held: u32) -> u32 {
+    core::cmp::max(
+        D3D11_MIN_EXTRA_FRAMES,
+        output_queue_depth + max_embedder_held + 1,
+    )
+}
+
+/// Final `initial_pool_size` for a D3D11VA frames context.
+///
+/// `codec_initial` is what `avcodec_get_hw_frames_parameters` computed
+/// (includes 1 in-use surface). mpv (`vd_lavc.c:997-999`): `if
+/// (initial_pool_size) initial_pool_size += extra - 1` — 0 means the hwaccel
+/// supports dynamic allocation and must be left alone.
+#[cfg(any(test, feature = "ffmpeg"))]
+pub(crate) fn d3d11_pool_size(
+    codec_initial: u32,
+    output_queue_depth: u32,
+    max_embedder_held: u32,
+) -> u32 {
+    if codec_initial == 0 {
+        return 0;
+    }
+    codec_initial + d3d11_extra_frames(output_queue_depth, max_embedder_held) - 1
+}
+
+/// Refine gate (mpv `video/d3d.c:144-156`): `true` unless the frames
+/// context's `sw_format` is planar YUV420P, which maps to
+/// `DXGI_FORMAT_420_OPAQUE` with no shader support.
+#[cfg(any(test, feature = "ffmpeg"))]
+pub(crate) fn d3d11_needs_shader_resource(sw_format: i32) -> bool {
+    sw_format != AV_PIX_FMT_YUV420P_I32
+}
+
 // ── GetFormatCtx ─────────────────────────────────────────────────────────────
 
 /// Context passed through `AVCodecContext::opaque` to the `get_format`
@@ -54,6 +129,12 @@ struct GetFormatCtx {
     /// Non-owning pointer into the `HwDeviceCtx`'s `AVBufferRef *`.
     /// Valid for the entire lifetime of `VideoDecoder` (which owns `HwDeviceCtx`).
     hw_device_ctx: *mut ffmpeg_sys_next::AVBufferRef,
+    /// Set by the `get_format` callback when HW was requested but could not
+    /// be set up (mpv `hwdec_failed`, `vd_lavc.c:1075-1086`): the HW pixfmt
+    /// was not offered, or frames-context setup failed. Read via
+    /// [`VideoDecoder::hwdec_failed`]. Reset at each `get_format` entry, so
+    /// it reflects the latest negotiation — never a stale failure.
+    hwdec_failed: AtomicBool,
 }
 
 // SAFETY: The pointer is only ever read (not written) from the callback, which
@@ -177,6 +258,162 @@ unsafe extern "C" fn get_format_vaapi(
     unsafe { avcodec_default_get_format(avctx, pix_fmts) }
 }
 
+/// Called by FFmpeg when a D3D11VA decoder needs its output format.
+///
+/// Modelled on mpv `vd_lavc.c:get_format_hwdec` + `init_generic_hwaccel`
+/// (`:953-1088`) restricted to `AV_PIX_FMT_D3D11`:
+///   1. Linear scan of `pix_fmts` for `AV_PIX_FMT_D3D11` (`:1075-1082`).
+///   2. `avcodec_get_hw_frames_parameters` → pool formula
+///      ([`d3d11_pool_size`]: codec + queue + held, floored at 6; 0 means
+///      dynamic, left alone) → refine `BindFlags |= SHADER_RESOURCE` unless
+///      `sw_format == YUV420P` (mpv `video/d3d.c:144-156`) →
+///      `av_hwframe_ctx_init`.
+///   3. Success → return `AV_PIX_FMT_D3D11`. Any failure → record
+///      `hwdec_failed` and fall back to `avcodec_default_get_format`
+///      (software). The fallback is LOUD (warn log + flag readable via
+///      [`VideoDecoder::hwdec_failed`]), never silent — the flag feeds the
+///      Tier-1 prober (docs/14 steps 3–4).
+#[cfg(feature = "ffmpeg")]
+unsafe extern "C" fn get_format_d3d11(
+    avctx: *mut ffmpeg_sys_next::AVCodecContext,
+    pix_fmts: *const ffmpeg_sys_next::AVPixelFormat,
+) -> ffmpeg_sys_next::AVPixelFormat {
+    use ffmpeg_sys_next::*;
+
+    // Resolve the failure flag first so every exit path can record.
+    // mpv resets `hwdec_failed` at each `get_format` entry (`:1071-1072`).
+    let failed_flag: *const AtomicBool = if !avctx.is_null() {
+        let opaque = unsafe { (*avctx).opaque };
+        if opaque.is_null() {
+            std::ptr::null()
+        } else {
+            &unsafe { &*(opaque as *const GetFormatCtx) }.hwdec_failed
+        }
+    } else {
+        std::ptr::null()
+    };
+    let set_failed = |v: bool| {
+        if !failed_flag.is_null() {
+            unsafe { &*failed_flag }.store(v, std::sync::atomic::Ordering::SeqCst);
+        }
+    };
+    set_failed(false);
+
+    // Linear scan for the offered D3D11 format (mpv `:1075-1082`).
+    let mut offered = false;
+    let mut p = pix_fmts;
+    while unsafe { *p } != AVPixelFormat::AV_PIX_FMT_NONE {
+        if unsafe { *p } == AVPixelFormat::AV_PIX_FMT_D3D11 {
+            offered = true;
+            // SAFETY: `avctx` is the live codec context FFmpeg called us with.
+            match unsafe { setup_d3d11_frames(avctx) } {
+                Ok(()) => return AVPixelFormat::AV_PIX_FMT_D3D11,
+                Err(msg) => {
+                    tracing::warn!(
+                        msg,
+                        "D3D11VA frames-context setup failed; falling back to software"
+                    );
+                    break;
+                }
+            }
+        }
+        p = unsafe { p.add(1) };
+    }
+
+    // `select == NONE` in mpv (`:1085-1086`): record `hwdec_failed`. Loud, not
+    // silent: warn + flag, so a missing D3D11 offer (wrong driver, missing
+    // device) can never masquerade as working hardware decode.
+    set_failed(true);
+    if offered {
+        tracing::warn!("D3D11 offered but unusable; software fallback (hwdec_failed)");
+    } else {
+        tracing::warn!("AV_PIX_FMT_D3D11 not offered by decoder; software fallback (hwdec_failed)");
+    }
+    unsafe { avcodec_default_get_format(avctx, pix_fmts) }
+}
+
+/// Set up `avctx->hw_frames_ctx` for D3D11VA decode (mpv `init_generic_hwaccel`,
+/// `vd_lavc.c:975-1050`, D3D11VA path).
+///
+/// On success the frames context is initialised, owned by `avctx`, and the
+/// pool is sized for decoder reference frames plus frames in flight; returns
+/// `Err` (with `frames_ctx` already released) on any failure.
+#[cfg(feature = "ffmpeg")]
+unsafe fn setup_d3d11_frames(avctx: *mut ffmpeg_sys_next::AVCodecContext) -> Result<(), &'static str> {
+    use crate::hw_accel::{AvD3D11VAFramesContext, D3D11_BIND_SHADER_RESOURCE_U32};
+    use ffmpeg_sys_next::*;
+
+    // SAFETY: called only from `get_format_d3d11` with FFmpeg's live `avctx`.
+    let avctx_r = unsafe { &mut *avctx };
+    if avctx_r.opaque.is_null() {
+        return Err("GetFormatCtx missing (opaque is null)");
+    }
+    let gfc = unsafe { &*(avctx_r.opaque as *const GetFormatCtx) };
+    if gfc.hw_device_ctx.is_null() {
+        return Err("hw device context is null");
+    }
+
+    let mut frames_ctx: *mut AVBufferRef = std::ptr::null_mut();
+    let ret = unsafe {
+        avcodec_get_hw_frames_parameters(
+            avctx,
+            gfc.hw_device_ctx,
+            AVPixelFormat::AV_PIX_FMT_D3D11,
+            &mut frames_ctx,
+        )
+    };
+    if ret < 0 || frames_ctx.is_null() {
+        return Err("avcodec_get_hw_frames_parameters(D3D11) failed");
+    }
+
+    // SAFETY: `frames_ctx` is a freshly allocated frames context owned by us
+    // until it is handed to `avctx` (or released on error) below.
+    unsafe {
+        let fctx = &mut *((*frames_ctx).data as *mut AVHWFramesContext);
+
+        // Pool formula (Blocker A): holding a frame pins a decoder surface
+        // until release, so size for decoder refs + output queue + held
+        // frames, or the decoder starves while the embedder holds frames.
+        if fctx.initial_pool_size > 0 {
+            let pool = d3d11_pool_size(
+                fctx.initial_pool_size as u32,
+                D3D11_OUTPUT_QUEUE_DEPTH,
+                D3D11_MAX_EMBEDDER_HELD,
+            );
+            fctx.initial_pool_size = pool as i32;
+        }
+
+        // Refine (mpv `video/d3d.c:144-156`): yuv420p means
+        // `DXGI_FORMAT_420_OPAQUE`, which has no shader support — every other
+        // `sw_format` needs `BIND_SHADER_RESOURCE` or import fails closed.
+        if fctx.format == AVPixelFormat::AV_PIX_FMT_D3D11
+            && d3d11_needs_shader_resource(fctx.sw_format as i32)
+        {
+            if fctx.hwctx.is_null() {
+                av_buffer_unref(&mut frames_ctx);
+                return Err("frames hwctx is null before BindFlags refine");
+            }
+            let d3d = &mut *(fctx.hwctx as *mut AvD3D11VAFramesContext);
+            d3d.bind_flags |= D3D11_BIND_SHADER_RESOURCE_U32;
+            tracing::debug!(bind_flags = d3d.bind_flags, "refined D3D11VA BindFlags");
+        }
+
+        let init_ret = av_hwframe_ctx_init(frames_ctx);
+        if init_ret < 0 {
+            av_buffer_unref(&mut frames_ctx);
+            return Err("av_hwframe_ctx_init(D3D11) failed");
+        }
+
+        // Transfer ownership to avctx (`hw_frames_ctx` starts null).
+        avctx_r.hw_frames_ctx = frames_ctx;
+        tracing::debug!(
+            pool_size = fctx.initial_pool_size,
+            "D3D11VA hw_frames_ctx initialised"
+        );
+        Ok(())
+    }
+}
+
 // ── VideoDecoder ─────────────────────────────────────────────────────────────
 
 /// Video decoder: demuxer + hw device context + AVCodecContext.
@@ -251,6 +488,39 @@ impl VideoDecoder {
         }
     }
 
+    /// Open a video file like [`VideoDecoder::open`], but decode on a
+    /// caller-supplied GPU device (Blocker B wiring).
+    ///
+    /// `native_device` is forwarded to [`HwDeviceCtx::create`] — see its
+    /// safety contract. With `HwAccelKind::D3d11va` + `Some(device)` the
+    /// decoder wraps the engine's shared `ID3D11Device`; with `None` this is
+    /// exactly [`VideoDecoder::open`].
+    pub fn open_with_native_device(
+        path: &str,
+        hw_kind: HwAccelKind,
+        device_path: Option<&str>,
+        native_device: Option<*mut std::ffi::c_void>,
+        interrupt: Arc<AtomicBool>,
+    ) -> Result<Self, DecodeError> {
+        #[cfg(not(feature = "ffmpeg"))]
+        {
+            let _ = (path, hw_kind, device_path, native_device, interrupt);
+            return Err(DecodeError::NotBuilt);
+        }
+
+        #[cfg(feature = "ffmpeg")]
+        {
+            let demuxer = Demuxer::open(path, hw_kind, interrupt)?;
+            return Self::from_demuxer_with_native_device(
+                demuxer,
+                path,
+                hw_kind,
+                device_path,
+                native_device,
+            );
+        }
+    }
+
     /// Open a custom-protocol stream through a registered handler source
     /// (S12b demux entry point — see [`Demuxer::open_custom`]).
     ///
@@ -277,14 +547,71 @@ impl VideoDecoder {
         }
     }
 
+    /// Open a custom-protocol stream like [`VideoDecoder::open_custom`], but
+    /// decode on a caller-supplied GPU device (see
+    /// [`VideoDecoder::open_with_native_device`]).
+    pub fn open_custom_with_native_device(
+        display_name: &str,
+        source: Box<dyn ByteSource>,
+        hw_kind: HwAccelKind,
+        device_path: Option<&str>,
+        native_device: Option<*mut std::ffi::c_void>,
+        interrupt: Arc<AtomicBool>,
+    ) -> Result<Self, DecodeError> {
+        #[cfg(not(feature = "ffmpeg"))]
+        {
+            let _ = (
+                display_name,
+                source,
+                hw_kind,
+                device_path,
+                native_device,
+                interrupt,
+            );
+            return Err(DecodeError::NotBuilt);
+        }
+
+        #[cfg(feature = "ffmpeg")]
+        {
+            let demuxer = Demuxer::open_custom(display_name, source, interrupt)?;
+            return Self::from_demuxer_with_native_device(
+                demuxer,
+                display_name,
+                hw_kind,
+                device_path,
+                native_device,
+            );
+        }
+    }
+
     /// Steps 2–4 of [`VideoDecoder::open`], shared with [`VideoDecoder::open_custom`]:
     /// codec setup for the first video stream of an already-opened demuxer.
+    ///
+    /// Uses FFmpeg's own device for HW kinds (no shared device to wrap).
     #[cfg(feature = "ffmpeg")]
     fn from_demuxer(
         demuxer: Demuxer,
         path: &str,
         hw_kind: HwAccelKind,
         device_path: Option<&str>,
+    ) -> Result<Self, DecodeError> {
+        Self::from_demuxer_with_native_device(demuxer, path, hw_kind, device_path, None)
+    }
+
+    /// [`VideoDecoder::from_demuxer`] with a caller-supplied GPU device.
+    ///
+    /// `native_device` — e.g. a borrowed `ID3D11Device *` the caller has
+    /// `AddRef`'d for FFmpeg (see [`HwDeviceCtx::create`]). `Some` with
+    /// `HwAccelKind::D3d11va` takes the wrap path (Blocker B) so decode runs
+    /// on the engine's shared device; `None` (or any other kind) lets FFmpeg
+    /// create its own device as before.
+    #[cfg(feature = "ffmpeg")]
+    fn from_demuxer_with_native_device(
+        demuxer: Demuxer,
+        path: &str,
+        hw_kind: HwAccelKind,
+        device_path: Option<&str>,
+        native_device: Option<*mut std::ffi::c_void>,
     ) -> Result<Self, DecodeError> {
         {
             use ffmpeg_sys_next::*;
@@ -306,7 +633,9 @@ impl VideoDecoder {
                 })?;
 
             // ── 2. Create the hardware device context ─────────────────────────
-            let hw_device = HwDeviceCtx::create(hw_kind, device_path, None)?;
+            // `native_device` selects the D3D11VA wrap path (Blocker B);
+            // otherwise FFmpeg creates its own device as before.
+            let hw_device = HwDeviceCtx::create(hw_kind, device_path, native_device)?;
 
             // ── 3. Open the codec ─────────────────────────────────────────────
             let codec =
@@ -349,13 +678,21 @@ impl VideoDecoder {
             // Pin the GetFormatCtx on the heap so its address is stable.
             let get_format_ctx = Box::new(GetFormatCtx {
                 hw_device_ctx: hw_device.as_ptr(),
+                hwdec_failed: AtomicBool::new(false),
             });
 
             // Store a raw pointer to it in avctx->opaque for the callback.
+            // Blocker A: D3D11VA decoders negotiate via `get_format_d3d11`
+            // (no silent software fallthrough — failures set `hwdec_failed`);
+            // every other kind keeps the VAAPI arm, which falls back to the
+            // software default when VAAPI is not offered (existing behaviour).
             unsafe {
                 (*codec_ctx).opaque =
                     &*get_format_ctx as *const GetFormatCtx as *mut std::ffi::c_void;
-                (*codec_ctx).get_format = Some(get_format_vaapi);
+                (*codec_ctx).get_format = Some(match hw_kind {
+                    HwAccelKind::D3d11va => get_format_d3d11,
+                    _ => get_format_vaapi,
+                });
             }
 
             // Use multiple threads for software decode; hw decode handles
@@ -485,6 +822,26 @@ impl VideoDecoder {
         self.demuxer.streams()
     }
 
+    /// Whether the last `get_format` negotiation failed to set up hardware
+    /// decode (mpv `hwdec_failed` semantics).
+    ///
+    /// `true` means HW was requested but the decoder fell back to software —
+    /// the HW pixfmt was not offered or frames-context setup failed — and the
+    /// frames coming out are *not* hardware surfaces. Without the `ffmpeg`
+    /// feature this is always `false`.
+    pub fn hwdec_failed(&self) -> bool {
+        #[cfg(feature = "ffmpeg")]
+        {
+            self._get_format_ctx
+                .hwdec_failed
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+        #[cfg(not(feature = "ffmpeg"))]
+        {
+            false
+        }
+    }
+
     /// Seek to `target_us` microseconds from the start of the file.
     ///
     /// Snaps to the nearest preceding keyframe (via the demuxer), flushes the
@@ -600,6 +957,38 @@ impl VideoDecoder {
             return Ok(HwSurfaceHandle::Vaapi {
                 surface_id,
                 drm_device_fd: self._hw_device.drm_fd(),
+            });
+        }
+
+        // Windows D3D11VA: data[0] is the `ID3D11Texture2D *`, data[1] the
+        // array index as `intptr_t` (Blocker A extraction arm).
+        //
+        // FFmpeg 7.1 `libavutil/pixfmt.h:326-336`: "data[0] contains a
+        // ID3D11Texture2D pointer, and data[1] contains the texture array
+        // index of the frame as intptr_t". Same contract mpv's native mapper
+        // reads (`video/out/d3d11/hwdec_d3d11va.c:247-252`); the array texture
+        // is required (`hwcontext_d3d11va.h:26-28`). Dims/format come from
+        // `GetDesc` at import, never from the `AVFrame` w/h.
+        //
+        // A null texture or an out-of-range index fails closed
+        // (`SurfaceExtract`) — never a silent skip, and never a fallthrough
+        // to the software arm below (that would copy HW bytes as CPU planes).
+        #[cfg(target_os = "windows")]
+        if fmt == AVPixelFormat::AV_PIX_FMT_D3D11 as i32 {
+            let texture_ptr = frame.data[0] as *mut std::ffi::c_void;
+            if texture_ptr.is_null() {
+                return Err(DecodeError::SurfaceExtract(
+                    "D3D11 frame with null texture pointer (data[0])".into(),
+                ));
+            }
+            let subresource = u32::try_from(frame.data[1] as usize).map_err(|_| {
+                DecodeError::SurfaceExtract(
+                    "D3D11 subresource index (data[1]) out of u32 range".into(),
+                )
+            })?;
+            return Ok(HwSurfaceHandle::D3d11va {
+                texture_ptr,
+                subresource,
             });
         }
 
@@ -935,5 +1324,62 @@ mod cpu_frame_materialise_tests {
         // testsrc output is real picture content, never all-black.
         let luma_sum: u64 = cpu.planes[0].iter().map(|&b| b as u64).sum();
         assert!(luma_sum > 0, "luma plane is unexpectedly all zero");
+    }
+}
+
+// ── D3D11VA pool + gate tests (Blocker A acceptance) ─────────────────────────
+//
+// Headless: pure functions only — no FFmpeg, no GPU, no Windows. These run in
+// the stub suite (`cargo test --workspace --no-default-features`) via the
+// `any(test, ...)` gate on the helpers above.
+
+#[cfg(test)]
+mod d3d11_pool_tests {
+    use super::*;
+    use crate::hw_frame::CpuFrame;
+
+    #[test]
+    fn pool_formula_is_codec_plus_queue_plus_held() {
+        // Non-floor case: extra = queue + held + 1 = 4 + 2 + 1 = 7 (≥ 6).
+        // Final = codec + extra - 1 = 10 + 7 - 1 = 16 = codec + queue + held.
+        assert_eq!(d3d11_pool_size(10, 4, 2), 16);
+        // Floor case: queue + held + 1 = 3 < 6 → floored to mpv's default 6.
+        assert_eq!(d3d11_pool_size(10, 1, 1), 15);
+        // Engine defaults, tied to named constants: 10 + 8 + 2 = 20.
+        assert_eq!(
+            d3d11_pool_size(10, D3D11_OUTPUT_QUEUE_DEPTH, D3D11_MAX_EMBEDDER_HELD),
+            10 + D3D11_OUTPUT_QUEUE_DEPTH + D3D11_MAX_EMBEDDER_HELD
+        );
+        // Dynamic pool (codec reports 0) passes through untouched — mpv
+        // `vd_lavc.c:997` guards the `+=` identically.
+        assert_eq!(d3d11_pool_size(0, 4, 2), 0);
+        // The floor is mpv's HWDEC_EXTRA_FRAMES (`vd_lavc.c:73`), not ours.
+        assert_eq!(D3D11_MIN_EXTRA_FRAMES, 6);
+        // Pin the named inputs non-degenerate so emptying one can never stay
+        // green (docs/20 §3.3: pin the positive side).
+        assert!(D3D11_OUTPUT_QUEUE_DEPTH > 0);
+        assert!(D3D11_MAX_EMBEDDER_HELD > 0);
+        assert_eq!(d3d11_extra_frames(0, 0), D3D11_MIN_EXTRA_FRAMES);
+    }
+
+    #[test]
+    fn gate_matrix_shader_resource_refine() {
+        // mpv `video/d3d.c:144-156` — only planar YUV420P (which maps to
+        // `420_OPAQUE`) skips the SHADER_RESOURCE refine; every real decode
+        // format needs it.
+        assert!(!d3d11_needs_shader_resource(AV_PIX_FMT_YUV420P_I32));
+        assert!(d3d11_needs_shader_resource(CpuFrame::PIX_FMT_NV12));
+        assert!(d3d11_needs_shader_resource(CpuFrame::PIX_FMT_P010));
+    }
+
+    /// The `YUV420P == 0` literal must match the FFmpeg headers (drift guard
+    /// for the stub-build literal, same pattern as `CpuFrame::PIX_FMT_*`).
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    fn yuv420p_const_matches_ffmpeg() {
+        assert_eq!(
+            AV_PIX_FMT_YUV420P_I32,
+            ffmpeg_sys_next::AVPixelFormat::AV_PIX_FMT_YUV420P as i32
+        );
     }
 }
