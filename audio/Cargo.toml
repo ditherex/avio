@@ -37,3 +37,11 @@ name = "cpal_probe"
 # Requires the interim audible backend; skipped entirely without the feature.
 # The test itself skips gracefully when no audio device exists (headless VM).
 required-features = ["cpal-output"]
+
+[[test]]
+name = "cpal_sync"
+# A/V-sync proof scaffolding for the interim audible path (Track D): the math
+# half drives OutputPipeline headlessly (no device needed); the live half
+# skips gracefully when no device enumerates. Skipped entirely without the
+# feature. Needs no ffmpeg CLI or media file (synthetic frames).
+required-features = ["cpal-output"]
