@@ -17,6 +17,9 @@
 
 #![allow(non_camel_case_types)]
 
+#[cfg(has_libplacebo)]
+use std::ffi::c_void;
+
 /// Opaque pl_context wrapper.
 #[repr(C)]
 pub struct EnginePlCtx {
@@ -98,6 +101,32 @@ unsafe extern "C" {
         vk:     *mut EnginePlVk,
         width:  i32,
         height: i32,
+    ) -> *mut EnginePlTex;
+
+    /// Create a host-writable planar pl_tex and upload CPU planes into it.
+    ///
+    /// Tier-1/Tier-2 software-upload entry point
+    /// (`docs/14-tier1-fallback-design.md` §6). Mirrors
+    /// `include/engine_placebo.h`; any divergence between the two is a bug.
+    ///
+    /// * `vk_format` — `VkFormat` value; only the two Tier-1 2-plane YUV
+    ///   formats (`VK_FORMAT_G8_B8R8_2PLANE_420_UNORM` for NV12,
+    ///   `VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16` for P010).
+    /// * `planes` — pointer to 2 plane base pointers (`[Y, interleaved UV]`);
+    ///   the shim copies the bytes during the call, so the caller's buffers
+    ///   only need to outlive the call.
+    /// * `strides` — pointer to 2 row pitches in bytes (may exceed
+    ///   `width * bytes_per_pixel`).
+    ///
+    /// Returns NULL on failure. The caller destroys the wrapper with
+    /// [`engine_pl_tex_destroy`](self::engine_pl_tex_destroy) after rendering.
+    pub fn engine_pl_upload_sw_frame(
+        vk:        *mut EnginePlVk,
+        width:     i32,
+        height:    i32,
+        vk_format: u32,
+        planes:    *const *const c_void,
+        strides:   *const usize,
     ) -> *mut EnginePlTex;
 
     /// Destroy a pl_tex wrapper.
