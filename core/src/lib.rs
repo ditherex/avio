@@ -24,6 +24,7 @@ pub mod async_req;
 pub mod clock;
 pub mod error;
 pub mod event;
+pub mod lang;
 pub mod log;
 pub mod node;
 pub mod params;
@@ -39,6 +40,10 @@ pub use async_req::{unavailable_placeholder, AsyncOp, AsyncRequest, AsyncRequest
 pub use clock::{monotonic_ns, monotonic_us, MediaClock};
 pub use error::EngineError;
 pub use event::{EngineEvent, EventBus, MaskError, event_name};
+pub use lang::{
+    GuessFlags, LangGuess, canonicalize_tag, guess_from_filename, match_lang, match_lang_best,
+    normalize_tag,
+};
 pub use log::{DrainedLogs, LogEntry, LogLevel, LogMessage, LogRegistry, LogRequestError};
 pub use node::{
     chapters_to_node, event_node_id, event_node_name, event_to_node, media_info_to_node,

@@ -70,7 +70,7 @@ portable logic with no consumer yet — port the stated subset / park as spec.
 | # | mpv test (LOC) | mpv source under test | Verdict | Target location | Mapped-to Avio API | Fixture | Size | Claim |
 |---|---|---|---|---|---|---|---|---|
 | 1 | `json.c` (95) | `misc/json.c`, `misc/node.c` (mpv-node JSON parse/write) | **YES** | `core/tests/mpv_ports_json.rs` | `core/src/node.rs` (JSON-equivalent round-trip of our node type) | none (inline strings) | S | CLAIMED-core |
-| 2 | `language.c` (129) | `misc/language.c` (`mp_match_lang`, `mp_guess_lang_from_filename`) | **YES** (deferred consumer) | new `core` lang module + `core/tests/mpv_ports_language.rs` | future track-selection (`alang`/`slang`, filename lang-guess per `docs/10-subtitle-design.md`) | none (inline table) | M | CLAIMED-core |
+| 2 | `language.c` (129) | `misc/language.c` (`mp_match_lang`, `mp_guess_lang_from_filename`) | **YES** (deferred consumer) | new `core` lang module + `core/tests/mpv_ports_language.rs` | future track-selection (`alang`/`slang`, filename lang-guess per `docs/10-subtitle-design.md`) | none (inline table) | M | LANDED-core |
 | 3 | `chmap.c` (212) | `audio/chmap.c`, `chmap_avchannel.c`, `chmap_sel.c` (+ libavutil layouts) | **YES** (needs new type) | new `audio` chmap module + new audio test file | `AudioFormat` negotiation (`audio/src/lib.rs`); `AVChannelLayout` round-trip behind `ffmpeg` feature | none (layout strings) | M | CLAIMED-audio |
 | 4 | `libmpv_test_file_loading.c` (65) | libmpv client: `loadfile` → `FILE_LOADED` → `END_FILE` | **YES** (already covered) | no new file — note equivalence in `ffi/tests/c/README.md` | `engine_load_file` + `engine_wait_event` (existing `smoke.c`) | lavfi regen (existing recipe) | S | CLAIMED-ffi |
 | 5 | `linked_list.c` (160) | `misc/linked_list.h` (intrusive `LL_*` macros) | **PARTIAL** | `core/tests/mpv_ports_collections.rs` **iff** an intrusive-list analog exists; else drop | Rust `VecDeque`/slab used by `PlaylistQueue`/`EventBus` — port as ordering-behavior tests of the real container, NOT a macro transliteration | none | S | CLAIMED-core |
@@ -319,10 +319,10 @@ Wave 1 executed per §6. Landed vs ledger:
 | 3 chmap, 9 swresample | LANDED as `audio/tests/mpv_{chmap,swresample}.rs` (+ pre-existing `mpv_language.rs` subset); chmap as behaviour model over channel counts, AVChannelLayout loops cut per header |
 | 4 file_loading, 10 options, 11 lifetime, 21 lavfi_complex, 12 track_selection | LANDED as `ffi/tests/c/mpv_*.c` (98 static CHECK sites; all `run.sh` binaries green). Row 21 landed as input-side port (documented override of its NO verdict); row 12 with real `track-list` rows 18/23 since kinds 16–17 |
 | 17 img_format, 18 repack | LANDED as `decode/tests/mpv_{img_format,repack}.rs` (ffmpeg-gated tables; execution override of their NO verdicts, audit-blessed) |
-| 2 language | MODULE LANDED-unmerged (`agent/lang`: `core/src/lang.rs`, full tables, inline tests). File-form `core/tests/mpv_ports_language.rs` still missing — see `TODO.md` NEXT 2a |
+| 2 language | LANDED as `core/src/lang.rs` (module, full tables, inline tests) + `core/tests/mpv_ports_language.rs` (28 match + 53 guess file-form rows via the public `engine_core::lang` API); `audio/tests/mpv_language.rs` local subset duplicate deleted, rewired to the canonical import |
 | 13 sdh_filter, 14 codepoint_width | PARKED specs, no files (unchanged) |
 | 15 avio_crypto, 16 gl_video, 19 scale_sws, 20 scale_zimg, 22 encode | NOT ported, standing (§5) |
 
-Leftovers (all headless, none hotspot-touching): row-2 file-form test,
-row-4 README equivalence note, row-12a `run.sh` §3b fixture-matrix recipe.
+Leftovers (all headless, none hotspot-touching): row-4 README equivalence note,
+row-12a `run.sh` §3b fixture-matrix recipe.
 Tracked in `TODO.md` NEXT 2.
