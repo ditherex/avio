@@ -516,7 +516,7 @@ pub fn tracks_to_node(tracks: &[TrackInfo]) -> EngineNode {
 /// canonical spelling), `"duration"`, `"state"` (engine-only poller name),
 /// `"volume"`, `"speed"`, `"mute"`, `"filename"`, `"path"`, `"media-title"`,
 /// `"format"`, `"video-codec"`, `"audio-codec"`, `"playlist-pos"`,
-/// `"playlist-count"`.
+/// `"playlist-count"`, `"chapter-list"`, `"track-list"`, `"track-count"`.
 pub fn property_node_name(kind: PropertyKind) -> &'static str {
     match kind {
         PropertyKind::Position => "time-pos",
@@ -533,6 +533,9 @@ pub fn property_node_name(kind: PropertyKind) -> &'static str {
         PropertyKind::AudioCodec => "audio-codec",
         PropertyKind::PlaylistPos => "playlist-pos",
         PropertyKind::PlaylistCount => "playlist-count",
+        PropertyKind::ChapterList => "chapter-list",
+        PropertyKind::TrackList => "track-list",
+        PropertyKind::TrackCount => "track-count",
     }
 }
 
@@ -1200,6 +1203,9 @@ mod tests {
             PropertyKind::AudioCodec,
             PropertyKind::PlaylistPos,
             PropertyKind::PlaylistCount,
+            PropertyKind::ChapterList,
+            PropertyKind::TrackList,
+            PropertyKind::TrackCount,
         ];
         for kind in kinds {
             let name = property_node_name(kind);
@@ -1215,6 +1221,8 @@ mod tests {
             tags: vec![("title".into(), "Smoke Title".into())],
             video_codec: Some("h264".into()),
             audio_codec: None,
+            chapters: Vec::new(),
+            tracks: Vec::new(),
         };
         let node = media_info_to_node(&media);
         assert_eq!(
