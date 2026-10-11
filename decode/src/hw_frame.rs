@@ -226,17 +226,18 @@ pub struct CpuFrame {
 }
 
 impl CpuFrame {
-    /// Numeric value of `AV_PIX_FMT_NV12`.
+    /// Numeric value of `AV_PIX_FMT_NV12` for the linked FFmpeg
+    /// (libavutil 59.x; verified by compiling against the real header).
     ///
     /// Kept as a literal so this type (and its validation) works in stub
     /// builds without the `ffmpeg` feature. A ffmpeg-gated unit test asserts
     /// it matches `ffmpeg-sys-next::AVPixelFormat::AV_PIX_FMT_NV12`.
-    pub const PIX_FMT_NV12: i32 = 24;
+    pub const PIX_FMT_NV12: i32 = 23;
     /// Numeric value of `AV_PIX_FMT_P010LE` (== `AV_PIX_FMT_P010` on
     /// little-endian targets, which is every target this engine supports).
     ///
     /// Same literal-vs-binding rationale as [`PIX_FMT_NV12`][Self::PIX_FMT_NV12].
-    pub const PIX_FMT_P010: i32 = 163;
+    pub const PIX_FMT_P010: i32 = 158;
 
     /// v1 format gate: NV12 and P010 only (§5 "Source format gate").
     pub fn is_supported_pix_fmt(pix_fmt: i32) -> bool {
@@ -653,8 +654,8 @@ mod cpu_frame_tests {
     #[test]
     fn rejects_unknown_pix_fmt() {
         // YUV420P (planar, 3 planes) does not fit the 2-plane carrier;
-        // NV21 (swapped chroma order) is not a v1 format either.
-        for pix_fmt in [1, 25, -1, 0] {
+        // NV21 (swapped chroma order) and ARGB are not v1 formats either.
+        for pix_fmt in [0, 24, 25, -1] {
             let planes = [Vec::new(), Vec::new()];
             let err = CpuFrame::new(
                 8,
@@ -693,12 +694,10 @@ mod cpu_frame_tests {
     fn pix_fmt_consts_match_ffmpeg() {
         use ffmpeg_sys_next::AVPixelFormat;
         assert_eq!(CpuFrame::PIX_FMT_NV12, AVPixelFormat::AV_PIX_FMT_NV12 as i32);
-        // P010 is endian-aliased; little-endian is every engine target.
+        // LE is every target this engine supports; the `AV_PIX_FMT_P010`
+        // endian-alias macro itself is not bound by ffmpeg-sys-next
+        // (function-like macros don't survive bindgen), so assert the LE
+        // spelling the engine actually compares against.
         assert_eq!(CpuFrame::PIX_FMT_P010, AVPixelFormat::AV_PIX_FMT_P010LE as i32);
-        assert_eq!(
-            AVPixelFormat::AV_PIX_FMT_P010 as i32,
-            AVPixelFormat::AV_PIX_FMT_P010LE as i32,
-            "engine assumes little-endian P010"
-        );
     }
 }

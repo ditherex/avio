@@ -23,7 +23,7 @@
 use crate::{
     demux::Demuxer,
     hw_accel::HwDeviceCtx,
-    hw_frame::{HwFrame, HwSurfaceHandle},
+    hw_frame::{CpuFrame, HwFrame, HwSurfaceHandle},
     DecodeError, HwAccelKind,
 };
 use engine_core::protocols::ByteSource;
@@ -616,6 +616,72 @@ impl VideoDecoder {
     }
 }
 
+// ── Tier-2 materialise: HwFrame::Software → CpuFrame ──────────────────────────
+//
+// (Tier-1 design, §5 + §11 step 1.) The `Software` handle above carries only
+// dimensions + format; the `AVFrame` bytes stay behind the decode crate wall,
+// kept alive by `_drop_guard`. This method materialises an owned `CpuFrame`
+// from the live `AVFrame` (data + linesize + format) while the drop guard is
+// still attached, so the copy is always lifetime-safe: the guard (an
+// `AvFrameGuard` holding a cloned `AVFrame`) lives in the same `HwFrame` and
+// cannot drop before `&self` ends.
+//
+// Lazily copying here (rather than eagerly in `extract_frame`) avoids a
+// per-frame memcpy for software frames that are never uploaded. HW-surface
+// handles are rejected: their bytes come from the per-row Tier-1 readback
+// arms (sibling steps), never from this path.
+
+#[cfg(feature = "ffmpeg")]
+impl HwFrame {
+    /// Materialise an owned [`CpuFrame`] from a software-decoded frame.
+    ///
+    /// Copies the NV12/P010 planes (with their native strides) out of the
+    /// live `AVFrame` behind `_drop_guard`; colour metadata and PTS are
+    /// cloned through unchanged. Returns `DecodeError::SurfaceExtract` for
+    /// HW-surface handles and for software formats outside NV12/P010.
+    pub fn to_cpu_frame(&self) -> Result<CpuFrame, DecodeError> {
+        use crate::hw_frame::copy_cpu_planes;
+
+        let (width, height, _pix_fmt) = match &self.handle {
+            HwSurfaceHandle::Software {
+                width,
+                height,
+                pix_fmt,
+            } => (*width, *height, *pix_fmt),
+            _ => {
+                return Err(DecodeError::SurfaceExtract(
+                    "to_cpu_frame supports HwSurfaceHandle::Software only \
+                     (HW surfaces use the per-row Tier-1 readback arms)"
+                        .into(),
+                ));
+            }
+        };
+
+        let guard = self._drop_guard.as_ref().ok_or_else(|| {
+            DecodeError::SurfaceExtract("HwFrame has no live AVFrame drop guard".into())
+        })?;
+        let av_guard = guard.downcast_ref::<AvFrameGuard>().ok_or_else(|| {
+            DecodeError::SurfaceExtract("HwFrame drop guard is not a live AVFrame".into())
+        })?;
+        // SAFETY: `AvFrameGuard::frame` is a valid `av_frame_clone` output
+        // owned by the guard, which outlives this call (`&self` borrow).
+        let av_frame = unsafe { &*av_guard.frame };
+        debug_assert_eq!(av_frame.width as u32, width);
+        debug_assert_eq!(av_frame.height as u32, height);
+
+        let (planes, strides) = copy_cpu_planes(av_frame)?;
+        CpuFrame::new(
+            width,
+            height,
+            av_frame.format,
+            planes,
+            strides,
+            self.color_metadata.clone(),
+            self.pts_us,
+        )
+    }
+}
+
 // ── AVCodecID transmute helper ───────────────────────────────────────────────
 
 // We store codec_id as u32 in StreamInfo; transmuting back to AVCodecID is
@@ -639,5 +705,233 @@ impl VideoDecoder {
     #[allow(dead_code)]
     fn _time_base(&self) -> ffmpeg_sys_next::AVRational {
         self.time_base
+    }
+}
+
+// ── Tier-2 materialise tests (§10.3 + synthetic-AVFrame copy tests) ───────────
+
+/// All tests in this module need the `ffmpeg` feature (live `AVFrame`s).
+#[cfg(all(test, feature = "ffmpeg"))]
+mod cpu_frame_materialise_tests {
+    use super::*;
+    use crate::hw_frame::ColorMetadata;
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicBool;
+
+    /// Allocate a writable software `AVFrame` of `pix_fmt`/`w`/`h` and fill
+    /// both planes with position-dependent bytes.
+    ///
+    /// Returns an owned frame pointer; the caller must wrap it in an
+    /// `AvFrameGuard` (which frees it).
+    unsafe fn synthetic_av_frame(
+        pix_fmt: ffmpeg_sys_next::AVPixelFormat,
+        w: i32,
+        h: i32,
+        bpp: usize,
+    ) -> *mut ffmpeg_sys_next::AVFrame {
+        use ffmpeg_sys_next::*;
+        // SAFETY: fresh `av_frame_alloc` output; all pointer ops below stay
+        // within the `av_frame_get_buffer` allocation (`linesize * rows`).
+        unsafe {
+            let f = av_frame_alloc();
+            assert!(!f.is_null(), "av_frame_alloc failed (OOM)");
+            (*f).format = pix_fmt as i32;
+            (*f).width = w;
+            (*f).height = h;
+            assert_eq!(av_frame_get_buffer(f, 0), 0, "av_frame_get_buffer failed");
+            // av_frame_get_buffer guarantees writable data pointers.
+            assert_eq!(av_frame_make_writable(f), 0);
+            let row_bytes = w as usize * bpp;
+            for plane in 0..2 {
+                let rows = if plane == 0 { h } else { h / 2 } as usize;
+                let stride = (*f).linesize[plane] as usize;
+                assert!(stride >= row_bytes, "unexpected linesize {stride}");
+                for y in 0..rows {
+                    let dst = (*f).data[plane].add(y * stride);
+                    for x in 0..row_bytes {
+                        // Readable pattern: (linear index * 7 + 1) % 256.
+                        *dst.add(x) = (((y * stride + x) * 7 + 1) % 256) as u8;
+                    }
+                }
+            }
+            f
+        }
+    }
+
+    /// Wrap a raw frame pointer the way `extract_frame` does and materialise.
+    fn materialise_from_raw(
+        frame: *mut ffmpeg_sys_next::AVFrame,
+        pix_fmt: i32,
+        w: u32,
+        h: u32,
+    ) -> Result<CpuFrame, DecodeError> {
+        let hw = HwFrame::new(
+            HwSurfaceHandle::Software {
+                width: w,
+                height: h,
+                pix_fmt,
+            },
+            1000,
+            0,
+            w,
+            h,
+            0,
+            ColorMetadata::default(),
+        )
+        .with_drop_guard(Arc::new(AvFrameGuard { frame }));
+        hw.to_cpu_frame()
+    }
+
+    #[test]
+    fn materialise_nv12_from_synthetic_avframe() {
+        use ffmpeg_sys_next::AVPixelFormat;
+        let w = 64u32;
+        let h = 48u32;
+        // SAFETY: `frame` is immediately moved into an `AvFrameGuard`.
+        let frame =
+            unsafe { synthetic_av_frame(AVPixelFormat::AV_PIX_FMT_NV12, w as i32, h as i32, 1) };
+        let cpu =
+            materialise_from_raw(frame, CpuFrame::PIX_FMT_NV12, w, h).expect("NV12 materialise");
+        assert_eq!((cpu.width, cpu.height), (w, h));
+        assert_eq!(cpu.pix_fmt, CpuFrame::PIX_FMT_NV12);
+        assert_eq!(cpu.pts_us, 1000);
+        assert!(cpu.strides[0] >= w as usize);
+        assert_eq!(cpu.planes[0].len(), cpu.strides[0] * h as usize);
+        assert_eq!(cpu.planes[1].len(), cpu.strides[1] * h as usize / 2);
+        // Spot-check copied content against the fill pattern (stride-aware).
+        for (y, plane_rows) in [(0u32, h), (h - 1, h), (0, h / 2)] {
+            let plane = if plane_rows == h { 0 } else { 1 };
+            let row = cpu.row(plane, y).expect("row in range");
+            assert_eq!(row.len(), w as usize);
+            let stride = cpu.strides[plane];
+            for (x, b) in row.iter().enumerate() {
+                assert_eq!(*b, (((y as usize * stride + x) * 7 + 1) % 256) as u8);
+            }
+        }
+    }
+
+    #[test]
+    fn materialise_p010_from_synthetic_avframe() {
+        use ffmpeg_sys_next::AVPixelFormat;
+        let w = 64u32;
+        let h = 48u32;
+        // SAFETY: `frame` is immediately moved into an `AvFrameGuard`.
+        let frame = unsafe {
+            synthetic_av_frame(AVPixelFormat::AV_PIX_FMT_P010LE, w as i32, h as i32, 2)
+        };
+        let cpu =
+            materialise_from_raw(frame, CpuFrame::PIX_FMT_P010, w, h).expect("P010 materialise");
+        assert_eq!((cpu.width, cpu.height), (w, h));
+        assert_eq!(cpu.pix_fmt, CpuFrame::PIX_FMT_P010);
+        let row = cpu.row(0, 0).expect("luma row 0");
+        assert_eq!(row.len(), w as usize * 2);
+        let stride = cpu.strides[0];
+        for (x, b) in row.iter().enumerate() {
+            assert_eq!(*b, ((x * 7 + 1) % 256) as u8, "stride={stride}");
+        }
+    }
+
+    /// `to_cpu_frame` rejects non-software handles (HW bytes belong to the
+    /// Tier-1 readback arms, never this path).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rejects_hw_handle() {
+        let hw = HwFrame::new(
+            HwSurfaceHandle::Vaapi {
+                surface_id: 0,
+                drm_device_fd: -1,
+            },
+            0,
+            0,
+            64,
+            48,
+            0,
+            ColorMetadata::default(),
+        );
+        let err = hw.to_cpu_frame().expect_err("Vaapi handle must be rejected");
+        assert!(err.to_string().contains("Software"), "unexpected error: {err}");
+    }
+
+    /// Directory for generated fixtures: workspace `target/` (gitignored,
+    /// never committed), namespaced by pid for parallel-test safety.
+    fn fixture_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target")
+            .join(format!("cpuframe_fixtures_{}", std::process::id()))
+    }
+
+    /// §10.3: decode a lavfi-generated NV12 fixture through the real software
+    /// decoder and materialise a `CpuFrame` from the live `AVFrame`.
+    #[test]
+    fn extract_from_lavfi_nv12_fixture() {
+        use std::process::Command;
+
+        let dir = fixture_dir();
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            eprintln!("SKIP: cannot create fixture dir {}: {e}", dir.display());
+            return;
+        }
+        let clip = dir.join("nv12.mkv");
+        let gen = Command::new("ffmpeg")
+            .args(["-hide_banner", "-y", "-loglevel", "error"])
+            .args(["-f", "lavfi", "-i", "testsrc=size=64x48:rate=10:duration=1"])
+            .args(["-pix_fmt", "nv12", "-c:v", "rawvideo"])
+            .arg(&clip)
+            .status();
+        let status = match gen {
+            Err(e) => {
+                eprintln!("SKIP: ffmpeg CLI not available: {e}");
+                return;
+            }
+            Ok(s) => s,
+        };
+        assert!(status.success(), "ffmpeg NV12 fixture encode failed");
+        // rawvideo-in-Matroska must demux back as NV12 (verified by hand;
+        // P010 does NOT round-trip through containers — covered synthetically).
+        let interrupt = Arc::new(AtomicBool::new(false));
+        let mut dec = match VideoDecoder::open(
+            clip.to_str().unwrap(),
+            HwAccelKind::Software,
+            None,
+            interrupt,
+        ) {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = std::fs::remove_file(&clip);
+                panic!("software decoder open failed: {e}");
+            }
+        };
+        let mut cpu: Option<CpuFrame> = None;
+        while cpu.is_none() {
+            match dec.decode_one_frame() {
+                Ok(Some(frame)) => {
+                    assert_eq!((frame.width, frame.height), (64, 48));
+                    match &frame.handle {
+                        HwSurfaceHandle::Software { pix_fmt, .. } => {
+                            assert_eq!(*pix_fmt, CpuFrame::PIX_FMT_NV12);
+                        }
+                        _ => panic!("expected Software handle, got {:?}", frame.handle),
+                    }
+                    cpu = Some(frame.to_cpu_frame().expect("materialise live frame"));
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&clip);
+                    panic!("decode failed: {e}");
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&clip);
+        let _ = std::fs::remove_dir(&dir);
+        let cpu = cpu.expect("fixture produced no frames");
+        assert_eq!((cpu.width, cpu.height), (64, 48));
+        assert_eq!(cpu.pix_fmt, CpuFrame::PIX_FMT_NV12);
+        assert!(cpu.strides[0] >= 64);
+        assert_eq!(cpu.planes[0].len(), cpu.strides[0] * 48);
+        assert_eq!(cpu.planes[1].len(), cpu.strides[1] * 24);
+        assert_eq!(cpu.row(0, 0).map(|r| r.len()), Some(64));
+        // testsrc output is real picture content, never all-black.
+        let luma_sum: u64 = cpu.planes[0].iter().map(|&b| b as u64).sum();
+        assert!(luma_sum > 0, "luma plane is unexpectedly all zero");
     }
 }
