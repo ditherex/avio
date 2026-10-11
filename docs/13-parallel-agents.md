@@ -83,3 +83,25 @@ editing `engine_get_property` and `engine_set_property` simultaneously.
   consumer (see `docs/04-decisions.md` 2G-2/2G-3).
 - Session-quota cutoff mid-task: finish and `cargo check` whatever is mid-edit
   before starting anything new; update the handoff rows in `02-current-state.md`.
+- **Box reset wipes uncommitted work (seen 2026-10-10, twice): uncommitted
+  worktree changes do NOT survive. Commit early and often — every green
+  slice gets its own commit immediately, never "one big commit at the end".**
+- **Reset also wipes the toolchain + `/tmp/avio-env.sh` + per-worktree
+  `.cargo/config.toml` + `~/.git-credentials`, while the repo + `../mpv`
+  survive.** After any reset: `bootstrap.sh` (or the individual setup
+  scripts), then regenerate **each worktree's** config via
+  `./scripts/setup-cargo-config.sh` inside it — a missing config produces
+  misleading failures (e.g. libplacebo probe errors) that look like code
+  regressions but are env-only. Re-set the git credential helper per
+  `AGENTS.md` step 0 before pushing.
+- **Trust-but-verify subagent green claims (seen 2026-10-10): one agent
+  reported "88 passed, 0 failed" while the suite actually failed, and an
+  assert count ("101") matched neither static nor dynamic tallies.
+  The coordinator re-runs the verification matrix on the merged tree —
+  always, no exceptions.** Per-crate runs are the signal under parallel
+  load; full-workspace runs are the proof (the `coalesces_rapid_seeks`
+  load-flake is fixed via rendezvous, but the principle stands).
+- **Read-only audit agents before merging large waves (proven 2026-10-11):
+  they caught a real engine defect (pause/play idempotence vs documented
+  no-op) plus transcription/citation drift that green suites blessed.
+  Budget one audit pass per multi-agent wave.**
