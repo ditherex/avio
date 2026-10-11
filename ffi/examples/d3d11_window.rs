@@ -1,6 +1,6 @@
 //! d3d11_window — Pixel-0 harness: window + swapchain + solid-color present.
 //!
-//! Step 1b of `docs/19-d3d11-first-pixels.md`; build order step 2 of
+//! Step 1b of `docs/22-d3d11-full-path-plan.md`; build order step 2 of
 //! `docs/22` §4 (Track A). Proves the window, the `DxgiSwapchain`, and the
 //! present tail with no decode involved: each frame clears the backbuffer to
 //! a slowly cycling solid color and presents with vsync.

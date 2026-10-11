@@ -13,7 +13,7 @@ Hotspots (ffi/src/lib.rs, ffi/src/playback.rs, engine.h, core/src/property.rs, c
 
 ## Plan reference
 
-<!-- e.g. docs/11-next-feature-plan.md Step 7, or docs/09-master-plan-status.md row -->
+<!-- e.g. docs/11-abi-blueprints.md Step 7, or docs/09-master-plan-status.md row -->
 
 ## Verification (commands that must go green)
 

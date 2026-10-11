@@ -10,6 +10,10 @@
 - [x] mpv library-vs-player map (`docs/25-mpv-lib-vs-player-map.md`):
   every mpv dir ruled MIRROR/PORT/REF/OUT; player side stays out with a
   no-side-door rule — landed.
+- [x] Docs consolidation: ABI blueprints 11+12+15 → `docs/11-abi-blueprints.md`,
+  test ledger 17 → `docs/16`, D3D11 plans 19+21 → `docs/22` history,
+  license audit → `docs/26`, spec pack → `archive/spec-2026-10-11`,
+  `docs/05` rewritten as pointer — 32 active docs down to 21, refs retargeted.
 - [x] ABI 0.3–0.4: property poll + observe (`engine_observe_property`; `ffi/tests/c/run.sh` props 32/32 PASS; `core/src/property.rs`, `ffi/src/lib.rs`) — sequenced hotspot, landed.
 - [x] ABI 0.5: write-side props + command dispatch (`engine_set_property`/`get_property`/`command`; `core/src/params.rs`; ephemeral `prop_set_test` PASS + 15 `engine-ffi` unit tests) — sequenced hotspot, landed.
 - [x] ABI 0.6: typed values + string props + metadata plumbing (`engine_format_t`, `engine_free`, `MediaInfo`; `decode/src/demux.rs` tags/format/codec names; `prop_str_test` PASS + 6 `engine-ffi` + 5 `engine-core` tests) — sequenced hotspot, landed.
@@ -18,7 +22,7 @@
 - [x] Audio decode + A/V sync core (`decode/src/audio.rs`, `core/src/sync.rs`, `audio/` trait + `NullBackend`; `cargo test -p engine-decode --features ffmpeg --test format_coverage`, `av_sync_roundtrip`) — landed.
 - [x] Interim audible `CpalBackend` (`cpal-output`, default off; 21+1 tests green headless) — one-agent-sized, landed.
 - [x] Committed C harnesses (`ffi/tests/c/run.sh`: smoke + props + eof ALL GREEN) — one-agent-sized, landed.
-- [x] ABI 0.7 blueprint (playlist + EOF auto-advance) — plan doc `docs/15-playlist-0-7.md` landed (mpv refs verified in-branch: `command.c:4722–4728`, `loadfile.c:2281–2294`).
+- [x] ABI 0.7 blueprint (playlist + EOF auto-advance) — plan doc `docs/11-abi-blueprints.md` landed (mpv refs verified in-branch: `command.c:4722–4728`, `loadfile.c:2281–2294`).
 - [x] ABI 0.7 implementation (`agent/0-7-impl`): `PlaylistQueue` + kinds 13–14 + 5 externs + 4 commands + wait_event advance; `ENGINE_API_VERSION` 0.7; `ffi/tests/c/playlist.c` 33/33 + full §7 matrix green — sequenced hotspots, landed.
 - [x] libmpv parity S1–S4 (`agent/s1s4`, `docs/16-libmpv-parity.md` §2): introspection names + `del_property` + `command_argv` + wall clock (`core/src/event.rs` table, `core/src/clock.rs` epoch, 8 `engine-ffi` externs; Rust unit per slice + `smoke.c`/`props.c` extensions; full §7 matrix green) — sequenced hotspots, landed; S5+ open.
 - [x] libmpv parity S6–S8 (`agent/s6s8`, `docs/16-libmpv-parity.md` §2): NODE FFI + wakeup/mask + lifecycle/OSD (14 `engine-ffi` externs; Rust unit per slice + NEW `node.c` 38/38 + `eof.c`/`playlist.c` extensions 38/38 + 45/45; full §7 matrix green; §4 Q2/Q5/Q6/Q7 resolved with evidence) — sequenced hotspots, landed; S9+ post-1.0 gated.
@@ -60,7 +64,7 @@
 4. **Tier-1 rows, `docs/14` steps 5–7 (OS-gated, parallel)** — D3D staging (`interop/src/windows_d3d11va_d3d.rs`), VT lock (`interop/src/macos_videotoolbox_metal.rs`), NVDEC copy (`interop/src/linux_nvdec_vulkan.rs`). One row per agent, each with its `gpu-*` backend owner.
 5. **Lavapipe runtime validation (`docs/05-next-steps.md` Step 3)** — needs a machine with a software-Vulkan ICD; unblocks frame-pool 2C. One-agent-sized, hardware-gated.
 6. **Platform backends (Phases 3–4)** — Metal present (`gpu-metal/`), D3D present (`gpu-d3d/`), then Phase 2 compositor wiring on real hardware. One backend per agent.
-7. **1.0 freeze** — criteria in `docs/12-master-plan-0-6.md` Part 1 (stable shape ×2 releases, ≥2 platforms, no headless-testable gaps, frozen errors, compositor consumer builds). Coordinator-owned.
+7. **1.0 freeze** — criteria in `docs/11-abi-blueprints.md` Part 1 (stable shape ×2 releases, ≥2 platforms, no headless-testable gaps, frozen errors, compositor consumer builds). Coordinator-owned.
 
 ## NEVER (per `docs/04-decisions.md` — reopen there with new evidence, not in code)
 

@@ -9,7 +9,7 @@
  * exposes no filter composition API ("external-files", "video-add",
  * "lavfi-complex" are all unknown names: observe/set/command each answer
  * -6, asserted below as the in-code SKIP record). Ledger
- * `docs/17-mpv-test-ports.md` row 21 records this as NO port
+ * `docs/16-libmpv-parity.md` row 21 records this as NO port
  * (lavfi-complex filter-graph compositing needs a full player loop + vo,
  * outside the product shape); what ports is the
  * input side: mpv's lavfi driving becomes our lavfi-GENERATED fixture

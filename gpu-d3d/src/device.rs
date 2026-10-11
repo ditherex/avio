@@ -1,6 +1,6 @@
 //! D3D11 / D3D12 device wrapper.
 //!
-//! Step 1a of `docs/19-d3d11-first-pixels.md`.
+//! Step 1a of `docs/22-d3d11-full-path-plan.md`.
 
 use crate::GpuD3dError;
 #[cfg(feature = "d3d11")]

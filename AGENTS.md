@@ -94,9 +94,8 @@ Read these docs before writing code.
 2. `docs/02-current-state.md` — what is real and what is not real now.
 3. `docs/09-master-plan-status.md` — authoritative gap list.
 4. `docs/04-decisions.md` — reasons. Newest entries first.
-5. `docs/05-next-steps.md` — ordered work plan. `docs/11-next-feature-plan.md`
-   (0.5), `docs/12-master-plan-0-6.md` (0.6), and `docs/15-playlist-0-7.md`
-   (0.7) all landed. Read them as history. Next is Tier-1 fallback per
+5. `docs/05-next-steps.md` — ordered work plan. `docs/11-abi-blueprints.md`
+   (0.5–0.7, all landed) reads as history. Next is Tier-1 fallback per
    `docs/14-tier1-fallback-design.md` (steps 1–2 merged, steps 3–4 next).
 6. `docs/03-environment.md`, `docs/08-audio-design.md`, and
    `docs/10-subtitle-design.md` as needed.
@@ -105,8 +104,8 @@ Read these docs before writing code.
    the obvious reading of the headers. It holds PowerShell and testing
    traps for this box. Five D3D assumptions in this repo were wrong until
    measured on real hardware. Measure a missing fact with a throwaway
-   probe. Never infer it. Related plans: `docs/19-d3d11-first-pixels.md`,
-   `docs/21-d3d11-parallel-plan.md`, `docs/22-d3d11-full-path-plan.md`.
+   probe. Never infer it. The full-path plan (with the landed first-pixels
+   and tracks history) is `docs/22-d3d11-full-path-plan.md`.
 
 ## Session discipline
 

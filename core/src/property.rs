@@ -162,7 +162,7 @@ pub enum PropertyValue {
 }
 
 /// Metadata about the loaded file backing the string properties
-/// (`docs/12-master-plan-0-6.md` §2.5).
+/// (`docs/11-abi-blueprints.md` §2.5).
 ///
 /// Filled by `engine_load_file` from the decode layer (streams carry
 /// `codec_name`; a metadata-only `Demuxer` open reads `format_name`/`tags`)

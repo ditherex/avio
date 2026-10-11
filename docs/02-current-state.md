@@ -193,7 +193,7 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     members, 64 B intact); queue-full ⇒ `-100` (mpv `-1` collides with
     backend-unavailable — documented); `node.c` +81 (198/198), full §7
     matrix green.
-17. mpv test-harness ports, wave 1 (`agent/portlogic` + `agent/portmedia` + `agent/portinteg`, ledger `docs/17-mpv-test-ports.md`):
+17. mpv test-harness ports, wave 1 (`agent/portlogic` + `agent/portmedia` + `agent/portinteg`, ledger `docs/16-libmpv-parity.md`):
     pure-logic → `core/tests/mpv_ports_{json,format,collections,clock,paths}.rs` (22 tests; json 22-row matrix incl. 6 fail + 5 extension rows verified by recount);
     audio/media → `audio/tests/mpv_{chmap,language,swresample}.rs` (18) + `decode/tests/mpv_{img_format,repack}.rs` (26, ffmpeg-gated tables);
     libmpv-integration → `ffi/tests/c/mpv_{lifetime,file_loading,lavfi_complex,options,track_selection}.c`
@@ -217,14 +217,14 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     per-binary accounting owed), `common.h` QPC/nanosleep + pthread shims.
     Sync 1µs flake fixed on main (5 ms bands, 5/5 + full workspace) to unblock
     `verify.ps1` green on rebase. Next: `agent/d3d11-phase4` per
-    `docs/19-d3d11-first-pixels.md` (first pixels, H.264 native path).
+    `docs/22-d3d11-full-path-plan.md` (first pixels, H.264 native path).
 21. D3D11 phase4 merged (`agent/d3d11-phase4`, steps 1a+1a′, 2026-10-11):
     real `D3D11CreateDevice` in `gpu-d3d/src/device.rs` (explicit FL 11.0,
     AddRef-adopt rule, `CheckFormatSupport` fail-closed, device lock +
     FFmpeg lock callbacks, SINGLETHREADED reject) + `device_tests.rs`
     (343 ln); `docs/20-d3d11-windows-traps.md` (five measured wrong
     assumptions) is now mandatory pre-read for Windows code (root
-    AGENTS.md item 7); `docs/21-d3d11-parallel-plan.md` (tracks A–D to
+    AGENTS.md item 7); `docs/22-d3d11-full-path-plan.md` (tracks A–D to
     end-to-end windowed H.264 + interim cpal audio); `docs/19`
     Pixel-2 refinements (copy-default mpv-verified, zero-copy
     non-negotiable per principle 4, visual proof = PNG artifact +
@@ -284,6 +284,13 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     dual-mode, typed ABI, reported fallbacks, multi-instance, headless).
     Side-door rule: no OUT item returns via example, helper, or
     "temporary" port without a `docs/04` entry first.
+28. Docs consolidation (2026-10-11, coordinator): ABI blueprints 11+12+15
+    merged to `docs/11-abi-blueprints.md`; ledger 17 merged into `docs/16`;
+    D3D11 plans 19+21 merged into `docs/22` as history; license audit
+    renamed `docs/24` → `docs/26` (collision fix); spec pack archived to
+    `archive/spec-2026-10-11` (zero inbound refs); `docs/05` rewritten as
+    a pointer (old edition called landed ABI work current). 32 active
+    docs down to 21. All inbound refs retargeted and verified zero.
 26. Dual-mode merged (`agent/dual-mode`): `docs/24-dual-mode-design.md`
     (mpv windowing oracle cites; Mode-A gaps: requirements query, device
     import beyond D3D11, sync contract, color contract) +

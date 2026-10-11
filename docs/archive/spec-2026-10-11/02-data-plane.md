@@ -28,7 +28,7 @@ handle out of `engine_acquire_frame`.
   unproven. Bounded output queue + recycle channel = frames-in-flight.
   Single-device ordering covers decode-write→embedder-read (no fences by habit).
 
-- D3D11 (`docs/19-d3d11-first-pixels.md`, in progress): device's own
+- D3D11 (`docs/22-d3d11-full-path-plan.md`, in progress): device's own
   `Enter/Leave` lock (no second mutex), `SetMultithreadProtected` disclosed as
   a borrowed-device side effect, `SINGLETHREADED` devices rejected (WARP-
   testable anywhere), pool sized by formula

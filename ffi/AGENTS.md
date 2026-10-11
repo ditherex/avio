@@ -1,6 +1,6 @@
 # `ffi/` — engine-ffi (the product surface)
 
-Stable C ABI: context lifecycle, transport controls, properties, events, frame acquire/release. Contract spec: `docs/01-master-plan.md` §4; version roadmap: `docs/12-master-plan-0-6.md` Part 1.
+Stable C ABI: context lifecycle, transport controls, properties, events, frame acquire/release. Contract spec: `docs/01-master-plan.md` §4; version roadmap: `docs/11-abi-blueprints.md` Part 1.
 
 ## Commands (from repo root)
 

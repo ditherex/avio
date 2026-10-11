@@ -1,6 +1,6 @@
 //! DXGI swapchain wrapper.
 //!
-//! Step 1b of `docs/19-d3d11-first-pixels.md`; build order step 2 of
+//! Step 1b of `docs/22-d3d11-full-path-plan.md`; build order step 2 of
 //! `docs/22-d3d11-full-path-plan.md` §4.
 //!
 //! Oracle: mpv `video/out/gpu/d3d11_helpers.c` (`mp_d3d11_create_swapchain`,

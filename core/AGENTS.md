@@ -17,5 +17,5 @@ cargo test -p engine-core --no-default-features
 
 ## Do NOT do here
 
-- Add a `PropertyKind` without updating the `ffi` format table + `engine.h` regen in the same sequenced change (`docs/12-master-plan-0-6.md` §2.4 pattern).
+- Add a `PropertyKind` without updating the `ffi` format table + `engine.h` regen in the same sequenced change (`docs/11-abi-blueprints.md` §2.4 pattern).
 - Own audio-device delay here; `core` consumes delay→clock correction, `audio/` reports the delay.

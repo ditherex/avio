@@ -13,7 +13,7 @@ vendored. No distribution happens from dev builds.
 Rule: distributed builds require LGPL-only FFmpeg (no `--enable-gpl`,
 no `--enable-nonfree`) over dynamic link. The nix dev build is
 GPL-tainted and non-distributable. A CI gate must check the linked
-buildconf. See `docs/24-license-posture.md` for the per-dep table and
+buildconf. See `docs/26-license-posture.md` for the per-dep table and
 embedder matrix.
 
 Open: pin the LGPL FFmpeg source, add the CI gate, label the dev build

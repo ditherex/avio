@@ -73,7 +73,7 @@ ffmpeg -hide_banner -loglevel error -y \
 [ -s "$FIX/trackAV.mp4" ] || fail "fixture $FIX/trackAV.mp4 missing/empty"
 echo "run.sh: fixture $FIX/trackAV.mp4 ($(stat -c%s "$FIX/trackAV.mp4") bytes)"
 
-# 3b. Track-selection fixture matrix (docs/17-mpv-test-ports.md §2 row 12a,
+# 3b. Track-selection fixture matrix (docs/16-libmpv-parity.md §2 row 12a,
 #     recipe per the §4 sketch: lavfi regen-only under $FIX, exact -map/
 #     -metadata:s/-disposition args from mpv test/samples/meson.build).
 #     Regen-only: NO media is committed (target/ + *.mkv/*.ts are gitignored).

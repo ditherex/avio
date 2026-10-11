@@ -74,7 +74,7 @@ cargo xtask check-header
 | 6 | API stabilisation: freeze `ENGINE_API_VERSION` 1.0 |
 
 Full phased detail: `docs/01-master-plan.md` §7. Freeze criteria:
-`docs/12-master-plan-0-6.md` Part 1 (authoritative).
+`docs/11-abi-blueprints.md` Part 1 (authoritative).
 
 ## Reuse vs. new work
 

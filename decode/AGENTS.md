@@ -24,4 +24,4 @@ cargo run -p engine-decode --example phase0_dump --features ffmpeg  # headless d
 ## Do NOT do here
 
 - Add codec implementations (`openh264`, `vpx-rs`, pure-Rust H.264) — decode stays a thin FFmpeg wrapper (root rule; `docs/04-decisions.md`).
-- Read `AVDictionaryEntry` lists directly; iterate tags with the `av_dict_get` loop (`docs/12-master-plan-0-6.md` §2.5).
+- Read `AVDictionaryEntry` lists directly; iterate tags with the `av_dict_get` loop (`docs/11-abi-blueprints.md` §2.5).

@@ -1,6 +1,6 @@
 # `gpu-d3d/` — engine-gpu-d3d (Windows backend, Phase 4 in progress)
 
-D3D11/D3D12 device + DXGI swapchain; exports `ID3D12Resource*` / `ID3D11Texture2D*`. Device creation merged (docs/19 step 1a); swapchain/interop pending. Plan: `docs/19-d3d11-first-pixels.md`; machine plan: `docs/archive/11-windows-workstation.md`.
+D3D11/D3D12 device + DXGI swapchain; exports `ID3D12Resource*` / `ID3D11Texture2D*`. Device creation merged (docs/19 step 1a); swapchain/interop pending. Plan: `docs/22-d3d11-full-path-plan.md`; machine plan: `docs/archive/11-windows-workstation.md`.
 
 ## Commands (from repo root)
 

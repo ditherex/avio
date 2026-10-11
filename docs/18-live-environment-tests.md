@@ -102,7 +102,7 @@ Tier-0 median · harness hang (suspect an inverted `== 0` drain check —
 
 ## §3 — Deferred-ports table (coverage closure)
 
-Every mpv test the ledger (`docs/17-mpv-test-ports.md` §5 + §2 CUT lists)
+Every mpv test the ledger (`docs/16-libmpv-parity.md` §5 + §2 CUT lists)
 did NOT port, plus what the port *headers* record as CUT/SKIP. "Ported
 subset" names the file that already covers part of the area — the row is
 about the *remainder*. Reopening any NO row needs a `04-decisions.md` entry
@@ -131,7 +131,7 @@ with new evidence (ledger §5 rule), not just this table.
 | D19 | `libmpv_lifetime.c` dlopen/LSAN | `ffi/tests/c/mpv_lifetime.c` (6 CHECKs: 2×2 create→load→destroy + order + NULL-safe destroy) | `dlopen`/`dlsym`/`dlclose` cycles + LSAN leak checks + two-phase init rows | CI ASAN job (leaks) + a dlopen harness on Linux (loadability is currently proven by the build-time link in `run.sh`) |
 | D20 | `libmpv_test_file_loading.c` init rows | `ffi/tests/c/mpv_file_loading.c` (14 CHECKs incl. missing-file negative edge) | `initialize(vo=null, ao=null, log-level)` rows | Two-phase init + vo/ao option stage (engine has neither — `engine_create` returns ready) |
 
-Ledger correction worth knowing before the session: `docs/17-mpv-test-ports.md`
+Ledger correction worth knowing before the session: `docs/16-libmpv-parity.md`
 §2 says the json test holds "5 expect_fail / 4 extension" rows — the ported
 file recounts **6** `expect_fail` + **5** extension rows from `json.c:41–72`
 (`core/tests/mpv_ports_json.rs` header is authoritative).

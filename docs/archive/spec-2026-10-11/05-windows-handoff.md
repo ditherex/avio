@@ -26,7 +26,7 @@ coding exercises the crop getters).
 Zero pixels, zero sound. `gpu-d3d` returns `E_NOTIMPL`; no render path built;
 `cpal-output` links only.
 
-## Next: `agent/d3d11-phase4` per `docs/19-d3d11-first-pixels.md`
+## Next: `agent/d3d11-phase4` per `docs/22-d3d11-full-path-plan.md`
 
 Device (create-or-wrap + `Enter/Leave` lock + disclosed protection +
 `SINGLETHREADED` rejection, WARP-testable) → swapchain (`winit` dev-dep

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use crate::{DecodeError, HwAccelKind};
 use engine_core::protocols::ByteSource;
 
-// ── 0.6 metadata plumbing (docs/12-master-plan-0-6.md §2.5) ────────────────
+// ── 0.6 metadata plumbing (docs/11-abi-blueprints.md §2.5) ────────────────
 
 /// Copy a possibly-null NUL-terminated FFmpeg string into an owned `String`.
 ///

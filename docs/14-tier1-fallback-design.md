@@ -381,7 +381,7 @@ Tier 0→2 (`ffi/src/lib.rs:531-534`). One warning per transition per
 session (first-frame or open-time), not per frame — per-frame warnings
 would flood the bounded bus and trip the overflow marker. A future
 machine-readable tier query (e.g. a `hw-tier` string property under the
-ABI 0.6 typed-values plan, `docs/12-master-plan-0-6.md`) is explicitly
+ABI 0.6 typed-values plan, `docs/11-abi-blueprints.md`) is explicitly
 deferred, not part of this design.
 
 ## 10. Acceptance tests
