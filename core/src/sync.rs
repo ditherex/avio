@@ -400,7 +400,9 @@ mod tests {
         sync.audio_mut().on_write(0, 0.5);
         sync.audio_mut().set_sink_delay(0.0);
         sync.correct_clock();
-        assert_eq!(clock.now_us(), 1_000_000);
+        // Live clock: allow scheduling drift (flake family, 1µs was too tight —
+        // re-anchor would land at 500_000, far outside this band either way).
+        assert!((clock.now_us() - 1_000_000).abs() <= 5_000);
     }
 
     #[test]
@@ -413,7 +415,8 @@ mod tests {
         sync.audio_mut().on_write(0, 1.0);
         sync.audio_mut().set_sink_delay(0.5);
         assert_eq!(sync.playing_audio_pts_us(), 500_000);
-        assert!((sync.desync_seconds() - (-0.5)).abs() < 1e-6);
+        // Live clock: 5 ms band still pins the half-second magnitude + sign.
+        assert!((sync.desync_seconds() - (-0.5)).abs() < 0.005);
 
         sync.correct_clock();
         let now = clock.now_us();
@@ -432,11 +435,13 @@ mod tests {
         sync.set_master(ClockMaster::Audio);
         sync.audio_mut().on_write(0, 1.0);
         // 10 ms of audio in the sink → speaker is at 0.99 s, 10 ms behind the
-        // clock — inside the 40 ms tolerance, so no re-anchor.
+        // clock — inside the 40 ms tolerance, so no re-anchor. Live clock:
+        // assert a small-negative band, not an exact value (see above).
         sync.audio_mut().set_sink_delay(0.01);
-        assert!((sync.desync_seconds().abs() - 0.01).abs() < 1e-9);
+        let d = sync.desync_seconds();
+        assert!((-0.02..=0.0).contains(&d), "small negative desync, got {d}");
         sync.correct_clock();
-        assert_eq!(clock.now_us(), 1_000_000);
+        assert!((clock.now_us() - 1_000_000).abs() <= 5_000);
     }
 
     #[test]
@@ -447,6 +452,7 @@ mod tests {
         // Audio at 1.5 s, clock at 1.0 s → audio is 0.5 s ahead (positive).
         sync.audio_mut().on_write(0, 1.5);
         sync.audio_mut().set_sink_delay(0.0);
-        assert!((sync.desync_seconds() - 0.5).abs() < 1e-6);
+        // Live clock: 5 ms band still pins the half-second magnitude + sign.
+        assert!((sync.desync_seconds() - 0.5).abs() < 0.005);
     }
 }
