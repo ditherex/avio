@@ -232,3 +232,15 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     merged/contained and deleted — only `main` remains locally and on
     remote; workspace-root zips removed. Next: tracks A+B+D parallel,
     then C (converter + FFI wiring + Pixels 1–2).
+22. D3D11 tracks A+B+D merged (2026-10-11, order B→A→D, all green):
+    B (`frame.rs` D3dFrame + zero-copy import + `get_format_d3d11`/wrap
+    Blockers A/B + pool formula `codec + max(6,queue+held+1) − 1` + drift
+    test) → A (`swapchain.rs` 1b + VIDEO_SUPPORT flag fix + BGRA verdict
+    + `d3d11_window.rs` example) → D (`open_default_backend` + sync-proof
+    `cpal_sync` tests). Merged-tree matrix: baseline 0 errors,
+    all-targets 0, header ✓, msvc gpu-d3d/audio 0, headless 301/301 +
+    audio+cpal 45/45. Cross-check limits recorded: ffmpeg-sys-next build
+    script refuses cross-compilation (cfg(windows) decode arms need
+    `verify.ps1`); example-without-feature on windows target fails
+    against stubs by design (box command always passes the feature).
+    Next: Track C (converter + `ffi/src/lib.rs` 1e wiring, sequenced).
