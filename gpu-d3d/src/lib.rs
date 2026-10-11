@@ -22,11 +22,22 @@ pub mod device;
 pub mod frame;
 pub mod swapchain;
 
+#[cfg(all(test, target_os = "windows", feature = "d3d11"))]
+mod device_tests;
+
 pub use device::D3dDevice;
 pub use frame::D3dFrame;
 
 use engine_core::EngineError;
 use thiserror::Error;
+
+/// `E_NOTIMPL` (0x80004001). Kept as a named constant so a real failure is
+/// never confused with "this path was never built".
+pub(crate) const E_NOTIMPL: u32 = 0x8000_4001;
+/// `E_FAIL` (0x80004005).
+pub(crate) const E_FAIL: u32 = 0x8000_4005;
+/// `E_INVALIDARG` (0x80070057).
+pub(crate) const E_INVALIDARG: u32 = 0x8007_0057;
 
 /// D3D-specific error type.
 #[derive(Debug, Error)]
