@@ -32,7 +32,7 @@
 ## NEXT (in order)
 
 1. **Tier-1 steps 3–4, `docs/14` (Linux, VM-testable)** — steps 1–2 DONE (merged): `CpuFrame` carrier → upload entry. Next: VAAPI readback (`interop/src/linux_vaapi_vulkan.rs` + per-frame fallback in `ffi/src/playback.rs`) → probing middle slot (`ffi/src/lib.rs`, `ffi/src/playback.rs`). Headless tests per `14` §10.3–10.5.
-2. **Test-ledger leftovers, `docs/17` (all headless, parallel)** — wave 1 landed except: (a) row 2 file-form `core/tests/mpv_ports_language.rs` (module + inline tests exist in `agent/lang`, unmerged); (b) row 4 three-line equivalence note in `ffi/tests/c/README.md`; (c) row 12a `run.sh` §3b fixture-matrix recipe (13-mkv + multiprograms.ts + sdh muxing, regen-only). None touches hotspots.
+2. **Test-ledger leftovers, `docs/17` (all headless, parallel)** — wave 1 landed except: (a) row 2 file-form `core/tests/mpv_ports_language.rs` (DONE on `agent/lang`: module + file-form test + audio rewire, unmerged); (b) row 4 three-line equivalence note in `ffi/tests/c/README.md`; (c) row 12a `run.sh` §3b fixture-matrix recipe (13-mkv + multiprograms.ts + sdh muxing, regen-only). None touches hotspots.
 2. **Tier-1 rows, `docs/14` steps 5–7 (OS-gated, parallel)** — D3D staging (`interop/src/windows_d3d11va_d3d.rs`), VT lock (`interop/src/macos_videotoolbox_metal.rs`), NVDEC copy (`interop/src/linux_nvdec_vulkan.rs`). One row per agent, each with its `gpu-*` backend owner.
 3. **Lavapipe runtime validation (`docs/05-next-steps.md` Step 3)** — needs a machine with a software-Vulkan ICD; unblocks frame-pool 2C. One-agent-sized, hardware-gated.
 4. **Platform backends (Phases 3–4)** — Metal present (`gpu-metal/`), D3D present (`gpu-d3d/`), then Phase 2 compositor wiring on real hardware. One backend per agent.
