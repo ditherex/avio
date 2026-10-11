@@ -98,16 +98,15 @@ them to the same present tail if cheap, otherwise record as follow-up.
 
 - From the decoded `AVFrame`'s D3D11VA hwframes context: extract
   `ID3D11Texture2D*` + subresource index, `AddRef`, wrap in `D3dFrame`.
-- **Copy-default, zero-copy later (verified against mpv source 2026-10-11):**
-  mpv's own D3D11VA path copies by default and offers zero-copy opt-in
-  (`video/out/d3d11/hwdec_d3d11va.c:64,70,202-268` — `copy_tex` with
-  `D3D11_BIND_SHADER_RESOURCE`, `CopySubresourceRegion1`, "no longer need the
-  original texture after copying"). Chromium's copying wrapper and Firefox do
-  the same. So Pixel 2 copies each acquired frame into an owned single-entry
-  SRV texture: pool slot frees immediately (starvation/sizing risk mostly
-  gone), the texture suits the video processor, padding stays behind. Cost =
-  one GPU-side copy. Zero-copy (AddRef-only) returns as a follow-up once
-  proof exists that it's safe — not in this branch.
+- **Zero-copy, no staging texture** — this is `01-master-plan.md` principle #4
+  (zero-copy in both directions) and it is not negotiable: mpv, Chromium and
+  Firefox copy by default, but copying is *their* tradeoff, not ours — the
+  engine's differentiation is the zero-copy handoff, and Pixel 2 proves it or
+  proves nothing. (Staging + `Map` is the Tier-1 fallback pattern per
+  `hwdec_dxva2dxgi.c:205-225,324` — later branch `docs/14` step 5, never the
+  Pixel-2 path. mpv's own `d3d11va-zero-copy` opt-in at
+  `video/out/d3d11/hwdec_d3d11va.c:64,70` confirms the shape exists upstream;
+  we make it the default, not the option.)
 - Anything else (unsupported subresource layout, lost device) →
   `InteropError` variant, never a silent skip.
 - **Array slices (acceptance):** D3D11VA decoder surfaces are texture *arrays*;
@@ -180,8 +179,8 @@ them to the same present tail if cheap, otherwise record as follow-up.
    Windows FFmpeg build has an H.264 encoder for regen, else record the gap.
 3. Seek-while-playing presents post-seek frames (lower-bound PTS rule, same as
    `smoke.c` — no proximity asserts).
-4. No CPU round-trip on the H.264 path (GPU-side copy only — state the
-   evidence: no `Map`/memcpy in the path, not a profiler claim yet).
+4. No CPU round-trip on the H.264 path (AddRef-only by construction — state the
+   evidence: no `Map`/memcpy/copy in the path, not a profiler claim yet).
 5. Debug layer: require a clean D3D11 debug-layer log in the transcript, or an
    explicit "layers unavailable" line (`04-decisions.md` test-against policy —
    GPU claims without it don't count).
