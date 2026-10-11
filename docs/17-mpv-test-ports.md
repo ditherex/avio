@@ -323,6 +323,8 @@ Wave 1 executed per §6. Landed vs ledger:
 | 13 sdh_filter, 14 codepoint_width | PARKED specs, no files (unchanged) |
 | 15 avio_crypto, 16 gl_video, 19 scale_sws, 20 scale_zimg, 22 encode | NOT ported, standing (§5) |
 
-Leftovers (all headless, none hotspot-touching): row-4 README equivalence note,
-row-12a `run.sh` §3b fixture-matrix recipe.
-Tracked in `TODO.md` NEXT 2.
+Leftovers closed this wave: row-2 file-form test (LANDED via `agent/lang`),
+row-4 README equivalence note + row-12a `run.sh` §3b fixture-matrix recipe
+(LANDED on `agent/ledger`: regen-only 12-mkv + ts + 4-sdh matrix per
+`samples/meson.build`; default subset of 5, full behind `FULL_MATRIX=1`;
+ffmpeg < 6.1 SKIP gate). No open ledger file work remains.
