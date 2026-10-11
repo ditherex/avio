@@ -215,8 +215,12 @@ fn yuyv422_deinterleaves() {
     assert_eq!(v, vec![4, 8]);
 }
 
-/// YVYU422 / UYVY422 (`repack.c:158-161`) share the YUYV byte skeleton with
-/// U/V roles permuted: YVYU `{Y0,V,Y1,U}` → `Y={1,3}, U={4}, V={2}`;
+/// YVYU422 / UYVY422 (`repack.c:158-161`) are MAPPING PINS, not kernel runs:
+/// both share the YUYV byte skeleton with U/V roles permuted, while the
+/// `deinterleave_422` kernel above pins YUYV order (`{Y0,U,Y1,V}`).
+/// Routing these rows through that kernel would assert the wrong role
+/// assignment, so the permutation is pinned by direct indexing instead:
+/// YVYU `{Y0,V,Y1,U}` → `Y={1,3}, U={4}, V={2}`;
 /// UYVY `{U,Y0,V,Y1}` carries the same samples with U,V leading.
 #[test]
 fn yvyu_uyvy_permute_chroma_roles() {
@@ -265,11 +269,12 @@ fn x2bgr10_swaps_blue_and_red() {
 }
 
 /// YA8 → YAP8 (`repack.c:166-167`): packed `{Y,A} = {1,2}` splits into
-/// `Y={1}, A={2}`.
+/// `Y={1}, A={2}` — routed through the channel-routing kernel with the
+/// identity order (2-byte pixels, plane 0 ← byte 0, plane 1 ← byte 1).
 #[test]
 fn ya8_splits_luma_and_alpha() {
-    let src = [1u8, 2];
-    assert_eq!((vec![src[0]], vec![src[1]]), (vec![1], vec![2]));
+    let planes = interleave_to_planar(&[1, 2], 2, &[0, 1]);
+    assert_eq!(planes, vec![vec![1], vec![2]]);
 }
 
 /// Round-trip property: NV12 split then re-interleave is the identity, so a
