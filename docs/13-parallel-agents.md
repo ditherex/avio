@@ -101,6 +101,13 @@ editing `engine_get_property` and `engine_set_property` simultaneously.
   always, no exceptions.** Per-crate runs are the signal under parallel
   load; full-workspace runs are the proof (the `coalesces_rapid_seeks`
   load-flake is fixed via rendezvous, but the principle stands).
+- **Bank self-contained tested steps early (seen 2026-10-11):** a slice step
+  that is additive, tested, and reviewed (e.g. D3D11 device creation) may
+  merge before its vertical slice completes — Pixel-stage completion is the
+  default merge point, banking is the exception with coordinator approval.
+- **Count asserts per binary, never only the total (seen 2026-10-11):**
+  platform deltas hide in totals (472 Unix vs 470 Windows = the `eof.c` pipe
+  branch). Runners print per-binary lines; review diffs them.
 - **Mid-session box reset recovery (seen 2026-10-11): the toolchain +
   `~/.nix-profile` can vanish mid-session, not just between sessions.
   Recovery order: `bootstrap.sh` (full re-provision) → re-run

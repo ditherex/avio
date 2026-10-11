@@ -17,6 +17,8 @@ cargo run -p engine-decode --example phase0_dump --features ffmpeg  # headless d
 
 - One file per agent max (`docs/13-parallel-agents.md`): `src/demux.rs`, `src/decoder.rs`, `src/audio.rs`, `src/hw_accel.rs`, `src/hw_frame.rs`, `src/packet_queue.rs`.
 - `StreamInfo`/`Demuxer` are read by `ffi/src/lib.rs` (`MediaInfo` fill) — shape changes need the FFI reader updated in sequence.
+- `CpuFrame` lives in `src/hw_frame.rs` (re-exported at the crate root) — readback arms and `render/` import it; never create a second carrier.
+- `get_format` matches VAAPI only — a new HW kind must extend the match or decode silently falls back to software (no error, no crash).
 - `decode/` emits `HwFrame`; tier selection lives in `ffi/src/lib.rs:417`, frame dispatch in `ffi/src/playback.rs:270` — duplicate neither here.
 
 ## Do NOT do here

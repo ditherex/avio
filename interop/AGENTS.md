@@ -14,10 +14,11 @@ Other rows (`linux-nvdec-vulkan`, `windows-d3d11va-*`, `macos-videotoolbox-metal
 ## Boundaries
 
 - Ideal parallel split: one row per agent (`docs/13-parallel-agents.md`): `src/linux_vaapi_vulkan.rs`, `src/linux_nvdec_vulkan.rs`, `src/windows_d3d11va_d3d.rs`, `src/windows_d3d11va_vulkan.rs`, `src/macos_videotoolbox_metal.rs`.
+- Windows rows are owned by the D3D11 branch: read `docs/20-d3d11-windows-traps.md` before touching them (measured API facts, mandatory).
 - Tier-1 arms live next to their Tier-0 import (`readback_*` beside `import_*`, `docs/14` §3); tier selection stays in `ffi/src/lib.rs` — no per-row prober here.
 - `build.rs` emits libva search paths via pkg-config — never hardcode `/nix/store` hashes.
 
 ## Do NOT do here
 
-- Derive row layout/sync from `../mpv` usage (`video/out/hwdec/`, `vo_gpu_next.c`), not from headers alone (root rule).
+- Derive row layout/sync from headers alone — diff `../mpv` usage first (`video/out/hwdec/`, `vo_gpu_next.c`): headers say what is *legal*, mpv usage says what is *correct* (root rule). Fabricated mpv paths have shipped in stub headers before — verify every cited path exists.
 - Accept formats outside the row gate (VAAPI: NV12/P010 only) — reject as `InteropError::UnsupportedFormat` so the prober falls through (`docs/14` §4a).

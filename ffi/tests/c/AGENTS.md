@@ -5,10 +5,11 @@ Plain-C integration tests against `ffi/include/engine.h`. Local spec: `README.md
 ## Commands (from repo root)
 
 ```sh
-ffi/tests/c/run.sh   # builds cdylib + fixtures, compiles smoke/props/eof, runs all three
+ffi/tests/c/run.sh   # builds cdylib + fixtures, compiles + runs all 10 binaries (smoke/props/eof/playlist/node + 5 mpv_*); ALL GREEN required
+ffi/tests/c/run.ps1  # Windows mirror (same recipes + matrix); run.sh itself is Linux-only and stays untouched
 ```
 
-`run.sh` compiles with `cc -std=c11 -Wall -Wextra -Iffi/include`, linking the freshly built `engine-ffi` cdylib plus native `-l` deps derived from cargo's own build outputs (never hardcoded).
+`run.sh` compiles with `cc -std=c11 -Wall -Wextra -Iffi/include`, linking the freshly built `engine-ffi` cdylib plus native `-l` deps derived from cargo's own build outputs (never hardcoded). Assert counts are per-binary (472 Unix / 470 Windows — the delta is the `eof.c` pipe branch); never compare only the total.
 
 ## Boundaries
 
@@ -20,4 +21,4 @@ ffi/tests/c/run.sh   # builds cdylib + fixtures, compiles smoke/props/eof, runs 
 
 - Hand-compile harnesses against a stale `.so` — always rebuild via `run.sh` first.
 - Assert post-seek frame PTS proximity — evict-oldest guarantees post-seek provenance, not proximity (`README.md` smoke row).
-- Add a fourth harness binary without extending `run.sh`'s compile + run loops.
+- Add a harness binary only with its `run.sh` (+ `run.ps1`) compile + run loops extended in the same change.

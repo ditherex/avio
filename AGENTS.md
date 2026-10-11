@@ -123,6 +123,9 @@ cargo xtask check-header  # must be green before stopping
   No direct pushes to `main`.
 - Never commit secrets, `*.mp4/*.mkv/*.webm` fixtures, `target/`, or the
   machine-specific `.cargo/config.toml` (all gitignored).
+- Precedence when files disagree: your task prompt > the nearest crate
+  `AGENTS.md` on conventions > this root file — except safety/secrets, where
+  this root always wins and no lower file may loosen it.
 
 ## Do NOT do in this VM
 

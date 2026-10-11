@@ -9,7 +9,7 @@ cargo check -p engine-ffi
 cargo check -p engine-ffi --features linux-vaapi-vulkan,libplacebo
 cargo xtask gen-header     # after ANY FFI change
 cargo xtask check-header   # must be green before stopping
-ffi/tests/c/run.sh         # smoke + props + eof harnesses, ALL GREEN required
+ffi/tests/c/run.sh         # 10 binaries (smoke/props/eof/playlist/node + 5 mpv_*), ALL GREEN required
 ```
 
 ## Boundaries
