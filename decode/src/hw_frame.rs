@@ -181,6 +181,17 @@ impl HwFrame {
         self._drop_guard = Some(guard);
         self
     }
+
+    /// Clone the backing-store guard, if any.
+    ///
+    /// The D3D11VA import path (`interop/src/windows_d3d11va_d3d.rs`) moves a
+    /// clone into the `D3dFrame` it returns: `AddRef` pins the *texture* but not the *pool slot*, so the
+    /// source `AVFrame` must stay alive until `engine_release_frame`
+    /// (docs/19 §1d). Cloning extends the slot hold without disturbing the
+    /// `HwFrame` itself.
+    pub fn drop_guard(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        self._drop_guard.clone()
+    }
 }
 
 impl std::fmt::Debug for HwFrame {
