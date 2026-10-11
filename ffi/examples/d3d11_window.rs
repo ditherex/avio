@@ -7,8 +7,8 @@
 //!
 //! winit owns the window (dev-dependency only — the library takes a raw
 //! `HWND` as `*mut c_void`; docs/22 §3) and hands its handle over. The
-//! `windows-rs` bridge does not exist, so the `RawWindowHandle::Win32 →
-//! HWND → *mut c_void` conversion below is by hand (docs/20 Part 2).
+//! `RawWindowHandle::Win32 → HWND` conversion runs through the Mode-B
+//! helper (`engine-present` `BorrowedWindow`; docs/24 §3).
 //!
 //! # Run (Windows box only)
 //!
@@ -179,7 +179,6 @@ impl winit::application::ApplicationHandler for Pixel0 {
 impl Pixel0 {
     fn init(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) -> anyhow::Result<()> {
         use anyhow::Context as _;
-        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
         let attrs = winit::window::Window::default_attributes()
             .with_title("avio pixel-0 (D3D11 swapchain)")
@@ -196,17 +195,22 @@ impl Pixel0 {
         let device = unsafe { engine_gpu_d3d::D3dDevice::create_d3d11(None) }
             .context("D3D11 device creation")?;
 
-        let handle = window.window_handle().context("window_handle")?;
-        let hwnd = match handle.as_raw() {
-            RawWindowHandle::Win32(h) => h.hwnd.get() as *mut std::ffi::c_void,
-            other => anyhow::bail!("expected Win32 window handle, got {other:?}"),
-        };
+        // Mode-B window helper (`present/src/window.rs`): the library never
+        // names toolkit types, so the harness converts the winit window to
+        // a borrowed raw pair plus size, then passes the plain `HWND`.
+        let borrowed = engine_present::BorrowedWindow::from_toolkit(
+            &window,
+            size.width,
+            size.height,
+        )
+        .context("raw window handles")?;
+        let hwnd = borrowed.expect_hwnd_ptr()?;
 
         let swapchain = engine_gpu_d3d::swapchain::DxgiSwapchain::create_or_resize(
             &device,
             hwnd,
-            size.width,
-            size.height,
+            borrowed.width(),
+            borrowed.height(),
         )
         .context("DxgiSwapchain::create_or_resize")?;
 
