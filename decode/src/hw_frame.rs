@@ -195,6 +195,225 @@ impl std::fmt::Debug for HwFrame {
     }
 }
 
+// ── CpuFrame ──────────────────────────────────────────────────────────────────
+
+/// Owned CPU-side frame carrier (Tier-1 fallback design, §5).
+///
+/// Both Tier-1 readback arms (one per `interop/` row) and Tier-2 software
+/// upload converge on this type: each readback arm allocates and fills a
+/// `CpuFrame` synchronously, and the shared render-side upload entry point
+/// (`render_software_upload`, implemented by a sibling step) consumes it.
+/// Tier-1 holds the decoder surface only for the duration of the copy; the
+/// `CpuFrame` itself owns plain CPU memory (`Vec`s), so it drops on any
+/// thread with no GPU drop-order constraint.
+///
+/// [`HwFrame::to_cpu_frame`][HwFrame#method.to_cpu_frame] (implemented next
+/// to the decode extract path in `decoder.rs`) materialises a `CpuFrame`
+/// from a live software `AVFrame`.
+#[derive(Debug, Clone)]
+pub struct CpuFrame {
+    pub width: u32,
+    pub height: u32,
+    /// AV_PIX_FMT_* value (v1: NV12 and P010 only).
+    pub pix_fmt: i32,
+    /// Owned plane bytes: [luma, chroma] for NV12/P010.
+    pub planes: [Vec<u8>; 2],
+    /// Row stride in bytes per plane (may exceed width * bpp).
+    pub strides: [usize; 2],
+    /// Colour/HDR metadata — cloned through from the source HwFrame.
+    pub color_metadata: ColorMetadata,
+    pub pts_us: i64,
+}
+
+impl CpuFrame {
+    /// Numeric value of `AV_PIX_FMT_NV12` for the linked FFmpeg
+    /// (libavutil 59.x; verified by compiling against the real header).
+    ///
+    /// Kept as a literal so this type (and its validation) works in stub
+    /// builds without the `ffmpeg` feature. A ffmpeg-gated unit test asserts
+    /// it matches `ffmpeg-sys-next::AVPixelFormat::AV_PIX_FMT_NV12`.
+    pub const PIX_FMT_NV12: i32 = 23;
+    /// Numeric value of `AV_PIX_FMT_P010LE` (== `AV_PIX_FMT_P010` on
+    /// little-endian targets, which is every target this engine supports).
+    ///
+    /// Same literal-vs-binding rationale as [`PIX_FMT_NV12`][Self::PIX_FMT_NV12].
+    pub const PIX_FMT_P010: i32 = 158;
+
+    /// v1 format gate: NV12 and P010 only (§5 "Source format gate").
+    pub fn is_supported_pix_fmt(pix_fmt: i32) -> bool {
+        pix_fmt == Self::PIX_FMT_NV12 || pix_fmt == Self::PIX_FMT_P010
+    }
+
+    /// Bytes per pixel per row-byte unit: 1 for NV12, 2 for P010 (u16 LE).
+    /// Returns `None` for unsupported formats.
+    pub fn bytes_per_pixel(pix_fmt: i32) -> Option<usize> {
+        match pix_fmt {
+            Self::PIX_FMT_NV12 => Some(1),
+            Self::PIX_FMT_P010 => Some(2),
+            _ => None,
+        }
+    }
+
+    /// Number of rows in `plane` (0 = luma at full height, 1 = chroma at half
+    /// height). Returns `None` for an out-of-range plane index.
+    pub fn plane_height(height: u32, plane: usize) -> Option<u32> {
+        match plane {
+            0 => Some(height),
+            1 => Some(height / 2),
+            _ => None,
+        }
+    }
+
+    /// Validating constructor enforcing the §5 layout contract.
+    ///
+    /// * `pix_fmt` must be NV12 or P010, else `DecodeError::SurfaceExtract`
+    ///   (the decode-crate spelling of the design's `UnsupportedFormat`).
+    /// * Height must be even (odd heights are `UnsupportedFormat` per §5);
+    ///   width must be even too, otherwise the half-width chroma plane has
+    ///   no well-defined size.
+    /// * Each stride must cover its row (`stride >= width * bpp`) and each
+    ///   plane buffer must hold exactly `stride * plane_height` bytes
+    ///   (padding preserved — the uploader never assumes
+    ///   `stride == width * bpp`).
+    pub fn new(
+        width: u32,
+        height: u32,
+        pix_fmt: i32,
+        planes: [Vec<u8>; 2],
+        strides: [usize; 2],
+        color_metadata: ColorMetadata,
+        pts_us: i64,
+    ) -> Result<Self, crate::DecodeError> {
+        let bpp = Self::bytes_per_pixel(pix_fmt).ok_or_else(|| {
+            crate::DecodeError::SurfaceExtract(format!(
+                "unsupported pixel format {pix_fmt} for CpuFrame (v1: NV12/P010 only)"
+            ))
+        })?;
+        if width == 0 || height == 0 {
+            return Err(crate::DecodeError::SurfaceExtract(format!(
+                "invalid CpuFrame dimensions {width}x{height}"
+            )));
+        }
+        if height % 2 != 0 {
+            return Err(crate::DecodeError::SurfaceExtract(format!(
+                "odd CpuFrame height {height} (NV12/P010 require even heights)"
+            )));
+        }
+        if width % 2 != 0 {
+            return Err(crate::DecodeError::SurfaceExtract(format!(
+                "odd CpuFrame width {width} (NV12/P010 require even widths)"
+            )));
+        }
+        let row_bytes = width as usize * bpp;
+        for plane in 0..2 {
+            let plane_rows = Self::plane_height(height, plane).expect("plane < 2");
+            if strides[plane] < row_bytes {
+                return Err(crate::DecodeError::SurfaceExtract(format!(
+                    "CpuFrame plane {plane} stride {} smaller than row width {row_bytes}",
+                    strides[plane],
+                )));
+            }
+            let want = strides[plane] * plane_rows as usize;
+            if planes[plane].len() != want {
+                return Err(crate::DecodeError::SurfaceExtract(format!(
+                    "CpuFrame plane {plane} size {} != stride {} x rows {plane_rows}",
+                    planes[plane].len(),
+                    strides[plane],
+                )));
+            }
+        }
+        Ok(Self {
+            width,
+            height,
+            pix_fmt,
+            planes,
+            strides,
+            color_metadata,
+            pts_us,
+        })
+    }
+
+    /// Stride-independent row extraction: the `y`-th row of `plane` as exactly
+    /// `width * bpp` content bytes (padding excluded).
+    ///
+    /// Returns `None` when `plane` is out of range, `y` is past the plane
+    /// height, or the row would overrun the plane buffer.
+    pub fn row(&self, plane: usize, y: u32) -> Option<&[u8]> {
+        let plane_rows = Self::plane_height(self.height, plane)?;
+        if y >= plane_rows {
+            return None;
+        }
+        // `bpp` is always `Some` here: `new` guarantees a supported format,
+        // and every other constructor funnels through `new`.
+        let row_bytes = self.width as usize * Self::bytes_per_pixel(self.pix_fmt)?;
+        let start = y as usize * self.strides[plane];
+        let end = start.checked_add(row_bytes)?;
+        self.planes[plane].get(start..end)
+    }
+}
+
+/// Copy the NV12/P010 planes out of a live `AVFrame` (FFmpeg-only).
+///
+/// Reads `data[0..2]` + `linesize[0..2]` + dimensions + format and returns
+/// owned plane buffers with explicit strides. The caller must guarantee the
+/// frame outlives the call (for [`HwFrame::to_cpu_frame`] this is the
+/// `_drop_guard` lifetime); the returned `Vec`s are independent copies.
+///
+/// `linesize` values are validated positive; formats outside NV12/P010 and
+/// odd dimensions are rejected exactly like [`CpuFrame::new`] rejects them
+/// (via `new`, so the gate logic lives in one place).
+#[cfg(feature = "ffmpeg")]
+pub(crate) fn copy_cpu_planes(
+    frame: &ffmpeg_sys_next::AVFrame,
+) -> Result<([Vec<u8>; 2], [usize; 2]), crate::DecodeError> {
+    let width = frame.width as u32;
+    let height = frame.height as u32;
+    let pix_fmt = frame.format;
+    let bpp = CpuFrame::bytes_per_pixel(pix_fmt).ok_or_else(|| {
+        crate::DecodeError::SurfaceExtract(format!(
+            "unsupported pixel format {pix_fmt} for CpuFrame (v1: NV12/P010 only)"
+        ))
+    })?;
+    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+        return Err(crate::DecodeError::SurfaceExtract(format!(
+            "invalid CpuFrame dimensions {width}x{height} (must be nonzero even)"
+        )));
+    }
+    let row_bytes = width as usize * bpp;
+    let mut planes: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+    let mut strides = [0usize; 2];
+    for plane in 0..2 {
+        let linesize = frame.linesize[plane];
+        if linesize <= 0 || (linesize as usize) < row_bytes {
+            return Err(crate::DecodeError::SurfaceExtract(format!(
+                "AVFrame plane {plane} linesize {linesize} smaller than row width {row_bytes}"
+            )));
+        }
+        let stride = linesize as usize;
+        let rows = CpuFrame::plane_height(height, plane).expect("plane < 2") as usize;
+        let mut buf = vec![0u8; stride * rows];
+        // SAFETY: `data[plane]` points at `linesize * rows` readable bytes
+        // for a valid decoded software AVFrame, and the caller guarantees
+        // the frame outlives this copy.
+        unsafe {
+            let src = frame.data[plane] as *const u8;
+            if src.is_null() {
+                return Err(crate::DecodeError::SurfaceExtract(format!(
+                    "AVFrame plane {plane} data pointer is null"
+                )));
+            }
+            for y in 0..rows {
+                let src_row = src.add(y * stride);
+                let dst_row = buf.as_mut_ptr().add(y * stride);
+                std::ptr::copy_nonoverlapping(src_row, dst_row, stride);
+            }
+        }
+        planes[plane] = buf;
+        strides[plane] = stride;
+    }
+    Ok((planes, strides))
+}
+
 // ── Color extraction helper (FFmpeg-only) ─────────────────────────────────────
 
 // ── Missing ffmpeg-sys-next bindings ─────────────────────────────────────────
@@ -328,4 +547,157 @@ fn rational_to_u16_50k(r: ffmpeg_sys_next::AVRational) -> u16 {
     }
     let scaled = (r.num as i64 * 50_000) / r.den as i64;
     scaled.clamp(0, u16::MAX as i64) as u16
+}
+
+// ── CpuFrame tests (§10.1: layout math) ───────────────────────────────────────
+
+#[cfg(test)]
+mod cpu_frame_tests {
+    use super::*;
+
+    /// Fill a plane buffer with position-dependent bytes so row extraction
+    /// can be checked exactly: `buf[i] = (i * 7 + 1) % 256`.
+    fn patterned(len: usize) -> Vec<u8> {
+        (0..len).map(|i| ((i * 7 + 1) % 256) as u8).collect()
+    }
+
+    fn nv12_frame() -> CpuFrame {
+        // 8x4 with padded strides (stride 12 > width 8): exercises the
+        // stride != width path the uploader must also handle.
+        let planes = [patterned(12 * 4), patterned(12 * 2)];
+        CpuFrame::new(8, 4, CpuFrame::PIX_FMT_NV12, planes, [12, 12], ColorMetadata::default(), 1234)
+            .expect("valid NV12 fixture")
+    }
+
+    #[test]
+    fn nv12_round_trip_padded_strides() {
+        let f = nv12_frame();
+        assert_eq!(f.width, 8);
+        assert_eq!(f.height, 4);
+        assert_eq!(f.pix_fmt, CpuFrame::PIX_FMT_NV12);
+        assert_eq!(f.strides, [12, 12]);
+        assert_eq!(f.planes[0].len(), 12 * 4);
+        assert_eq!(f.planes[1].len(), 12 * 2);
+        assert_eq!(f.pts_us, 1234);
+        // Stride-independent row extraction: content bytes only, no padding.
+        let row0 = f.row(0, 0).expect("luma row 0");
+        assert_eq!(row0.len(), 8);
+        assert_eq!(row0, &patterned(12 * 4)[0..8]);
+        let row3 = f.row(0, 3).expect("luma row 3");
+        assert_eq!(row3, &patterned(12 * 4)[36..44]);
+        let crow1 = f.row(1, 1).expect("chroma row 1");
+        assert_eq!(crow1.len(), 8);
+        assert_eq!(crow1, &patterned(12 * 2)[12..20]);
+        // Out-of-range access returns None, never panics.
+        assert!(f.row(0, 4).is_none());
+        assert!(f.row(1, 2).is_none());
+        assert!(f.row(2, 0).is_none());
+    }
+
+    #[test]
+    fn p010_round_trip_padded_strides() {
+        // 8x4 P010: row content = width * 2 = 16 bytes, stride 20 (padded).
+        let planes = [patterned(20 * 4), patterned(20 * 2)];
+        let f = CpuFrame::new(
+            8,
+            4,
+            CpuFrame::PIX_FMT_P010,
+            planes,
+            [20, 20],
+            ColorMetadata::default(),
+            0,
+        )
+        .expect("valid P010 fixture");
+        assert_eq!(f.planes[0].len(), 20 * 4);
+        assert_eq!(f.planes[1].len(), 20 * 2);
+        let row = f.row(0, 1).expect("luma row 1");
+        assert_eq!(row.len(), 16);
+        assert_eq!(row, &patterned(20 * 4)[20..36]);
+        let crow = f.row(1, 0).expect("chroma row 0");
+        assert_eq!(crow.len(), 16);
+        assert!(f.row(1, 2).is_none());
+    }
+
+    #[test]
+    fn rejects_odd_height() {
+        let planes = [patterned(8 * 5), patterned(8 * 2)];
+        let err = CpuFrame::new(
+            8,
+            5,
+            CpuFrame::PIX_FMT_NV12,
+            planes,
+            [8, 8],
+            ColorMetadata::default(),
+            0,
+        )
+        .expect_err("odd height must be rejected");
+        assert!(err.to_string().contains("odd"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rejects_odd_width() {
+        // Odd widths have no well-defined half-width chroma plane.
+        let planes = [patterned(7 * 4), patterned(7 * 2)];
+        let err = CpuFrame::new(
+            7,
+            4,
+            CpuFrame::PIX_FMT_NV12,
+            planes,
+            [7, 7],
+            ColorMetadata::default(),
+            0,
+        )
+        .expect_err("odd width must be rejected");
+        assert!(err.to_string().contains("odd"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rejects_unknown_pix_fmt() {
+        // YUV420P (planar, 3 planes) does not fit the 2-plane carrier;
+        // NV21 (swapped chroma order) and ARGB are not v1 formats either.
+        for pix_fmt in [0, 24, 25, -1] {
+            let planes = [Vec::new(), Vec::new()];
+            let err = CpuFrame::new(
+                8,
+                4,
+                pix_fmt,
+                planes,
+                [8, 8],
+                ColorMetadata::default(),
+                0,
+            )
+            .expect_err("unknown pix_fmt must be rejected");
+            assert!(
+                err.to_string().contains("unsupported"),
+                "pix_fmt={pix_fmt}: unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_bad_stride_and_size() {
+        // Stride narrower than the row.
+        let planes = [patterned(7 * 4), patterned(7 * 2)];
+        assert!(CpuFrame::new(8, 4, CpuFrame::PIX_FMT_NV12, planes, [7, 8], ColorMetadata::default(), 0).is_err());
+        // Plane buffer not exactly stride * rows.
+        let planes = [patterned(8 * 4 - 1), patterned(8 * 2)];
+        assert!(CpuFrame::new(8, 4, CpuFrame::PIX_FMT_NV12, planes, [8, 8], ColorMetadata::default(), 0).is_err());
+        // Zero dimensions.
+        let planes = [Vec::new(), Vec::new()];
+        assert!(CpuFrame::new(0, 4, CpuFrame::PIX_FMT_NV12, planes, [8, 8], ColorMetadata::default(), 0).is_err());
+    }
+
+    /// The literal format constants must match the FFmpeg headers (drift guard
+    /// for the stub-build literals).
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    fn pix_fmt_consts_match_ffmpeg() {
+        use ffmpeg_sys_next::AVPixelFormat;
+        assert_eq!(CpuFrame::PIX_FMT_NV12, AVPixelFormat::AV_PIX_FMT_NV12 as i32);
+        // LE is every target this engine supports; the `AV_PIX_FMT_P010`
+        // endian-alias macro itself is not bound by ffmpeg-sys-next
+        // (function-like macros don't survive bindgen), so assert the LE
+        // spelling the engine actually compares against.
+        assert_eq!(CpuFrame::PIX_FMT_P010, AVPixelFormat::AV_PIX_FMT_P010LE as i32);
+    }
 }
