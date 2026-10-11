@@ -47,6 +47,16 @@ them to the same present tail if cheap, otherwise record as follow-up.
 - Failure → `GpuD3dError::DeviceCreate` with the real `HRESULT` (keep the
   `E_NOTIMPL` variant for genuinely unbuilt paths only).
 - mpv study: `video/out/d3d11/context.c` device-creation idioms.
+- **Multithreading (acceptance):** the decode thread touches the same device
+  through FFmpeg's D3D11VA path, so the render-thread mutex alone does not
+  protect the immediate context. Enable
+  `ID3D11Multithread::SetMultithreadProtected(TRUE)` at creation. A borrowed
+  device created with `D3D11_CREATE_DEVICE_SINGLETHREADED` is **rejected** at
+  `engine_create` (fail closed — single-threaded + two threads is silent
+  corruption). Debug builds additionally assert the render-thread/device
+  discipline (thread-id or lock-held check) so violations surface in
+  development, since "embedder must not issue context work concurrently" is
+  otherwise untestable from outside.
 
 ### 1b. `DxgiSwapchain::create_or_resize` (`gpu-d3d/src/swapchain.rs`)
 
@@ -75,6 +85,18 @@ them to the same present tail if cheap, otherwise record as follow-up.
   `hwdec_dxva2dxgi.c:205-225,324` — later branch, not this one).
 - Anything else (unsupported subresource layout, lost device) →
   `InteropError` variant, never a silent skip.
+- **Array slices (acceptance):** D3D11VA decoder surfaces are texture *arrays*;
+  the frame is a subresource index (`HwSurfaceHandle::D3d11va.subresource`
+  already carries it). The embedder-facing handle exposes the slice index
+  beside the texture pointer, and sampling needs per-plane views (NV12 → R8 +
+  R8G8 SRVs) — build them at import, not in the embedder.
+- **Pool sizing (acceptance):** holding a frame pins a decoder surface until
+  release, so the frames context must be sized for decoder reference frames
+  *plus* frames in flight (`extra_hw_frames`), or the decoder starves while
+  the embedder holds frames. Size it explicitly; assert the bound in a unit test.
+- **Bind flags (acceptance):** the frames context must include
+  `SHADER_RESOURCE`, or the embedder cannot sample the texture at all. Verify
+  at creation; fail closed with `InteropError`, not a black screen.
 
 ### 1e. Wire `engine_create(D3D11, device)` (`ffi/src/lib.rs` — sequenced hotspot)
 
@@ -159,9 +181,15 @@ recorded so the branch doesn't relitigate them:
    Frames-in-flight already exists (bounded output queue + recycle channel).
 3. **Raw texture isn't enough — TRUE, MINIMAL NOW.** The native handle needs
    format + color metadata beside it or the embedder can't sample correctly.
-   This branch adds small additive getters (`engine_frame_format` + color
-   matrix/range/transfer/primaries — same additive pattern as every 0.x bump,
-   no layout breaks). Full libplacebo-RGB-before-handoff stays a later
+   Getters are **per-frame** (color/size/crop change mid-stream — engine-level
+   getters would lie): `engine_frame_format` + color matrix/range/transfer/
+   primaries + crop/rotation beside the existing per-frame
+   `engine_frame_pts/width/height` (`ffi/src/lib.rs:3113-3134`) — same additive
+   pattern as every 0.x bump, no layout breaks. Document
+   `engine_acquire_frame` as "returns a current frame, selection policy
+   unspecified" so a future `acquire_frame_for(time)` contradicts nothing
+   (24 fps on 60 Hz judders under any newest-ready policy — display-resample
+   owns that fix, later). Full libplacebo-RGB-before-handoff stays a later
    conversion decision. Subtitles/OSD: **neither** baked nor handed over in
    this branch — recorded, not silently dropped; ownership decision waits for
    the sub slice (`10-subtitle-design.md`).
