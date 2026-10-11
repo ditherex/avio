@@ -1,7 +1,7 @@
 //! Channel-layout fallback selection ported from mpv.
 //!
 //! Source: `../mpv/test/chmap.c` (212 lines, verified), backed by
-//! `../mpv/audio/chmap_sel.c:24-310` (replacement tables, `mp_chmap_is_better`,
+//! `../mpv/audio/chmap_sel.c:24-328` (replacement tables, `mp_chmap_is_better`,
 //! `mp_chmap_sel_fallback`), `../mpv/audio/chmap.c:28-113` (speaker ids +
 //! standard layout table), `../mpv/audio/chmap.h:29-73` (speaker-id enum,
 //! `MP_NUM_CHANNELS = 64`), registered in `../mpv/test/meson.build:76-84`.
@@ -92,12 +92,12 @@ impl ChMap {
         }
     }
 
-    /// All-`NA` map with `n` channels (`mp_chmap_set_unknown`, chmap.c:231-239).
+    /// All-`NA` map with `n` channels (`mp_chmap_set_unknown`, chmap.c:231-240).
     fn unknown(n: usize) -> ChMap {
         ChMap { sp: vec![NA; n] }
     }
 
-    /// Validity (`mp_chmap_is_valid`, chmap.c:127-137): non-empty, ids in
+    /// Validity (`mp_chmap_is_valid`, chmap.c:125-136): non-empty, ids in
     /// range, no duplicated real speaker (`NA` may repeat).
     fn is_valid(&self) -> bool {
         if self.sp.is_empty() {
@@ -121,7 +121,7 @@ impl ChMap {
     }
 
     /// Speaker mask, `NA` ignored; unknown maps become `(1 << num) - 1`
-    /// (`mp_chmap_to_lavc_unchecked`, chmap.c:248-262).
+    /// (`mp_chmap_to_lavc_unchecked`, chmap.c:248-264).
     fn mask(&self) -> u64 {
         if self.sp.len() > 64 {
             return 0;
@@ -162,7 +162,8 @@ impl ChMap {
     }
 
     /// Standard layout with `n` channels, else unknown
-    /// (`mp_chmap_from_channels` + `default_layouts`, chmap.c:104-124).
+    /// (`mp_chmap_from_channels` + `default_layouts`, chmap.c:112-122 and
+    /// chmap.c:217-224).
     fn from_channels(n: usize) -> ChMap {
         match n {
             1 => ChMap { sp: vec![FC] },
@@ -182,7 +183,7 @@ impl ChMap {
 
 // ── Fallback selector (mpv audio/chmap_sel.c) ───────────────────────────────
 
-/// `speaker_replacements` (chmap_sel.c:24-28): 5.1 <-> 5.1(side),
+/// `speaker_replacements` (chmap_sel.c:24-31): 5.1 <-> 5.1(side),
 /// 7.1 <-> 7.1(rear-ext, SDL/SDR).
 const REPLACEMENTS: [([u8; 2], [u8; 2]); 2] = [
     ([SL, SR], [BL, BR]),
@@ -211,9 +212,9 @@ fn replace_speakers(map: &ChMap, from: &[u8], to: &[u8]) -> Option<ChMap> {
     cand.is_valid().then_some(cand)
 }
 
-/// `mp_chmap_diffn_r` (chmap_sel.c:220-247): minimum `diffn` over the base map
+/// `mp_chmap_diffn_r` (chmap_sel.c:218-243): minimum `diffn` over the base map
 /// plus one variant per replacement entry, plus the stereo-for-mono special
-/// case. Per entry, mpv's `replace_speakers` (chmap_sel.c:36-60) tries
+/// case. Per entry, mpv's `replace_speakers` (chmap_sel.c:35-60) tries
 /// `list[1]→list[0]` first and takes it on any hit — the reverse direction
 /// runs only when the first replaces nothing — so we mirror that priority
 /// with `or_else` instead of minimizing over both directions.
@@ -234,14 +235,14 @@ fn diffn_r(a: &ChMap, b: &ChMap) -> u32 {
     best
 }
 
-/// `preferred_remix` (chmap_sel.c:39-60): mono plays perfectly as stereo.
+/// `preferred_remix` (chmap_sel.c:64-83): mono plays perfectly as stereo.
 fn is_preferred_remix(src: &ChMap, dst: &ChMap) -> bool {
     let mono = ChMap { sp: vec![FC] };
     let stereo = ChMap { sp: vec![FL, FR] };
     src.remove_na().equals_reordered(&mono) && dst.remove_na().equals_reordered(&stereo)
 }
 
-/// `mp_chmap_is_better` (chmap_sel.c:252-310).
+/// `mp_chmap_is_better` (chmap_sel.c:248-305).
 fn is_better(req: &ChMap, old: &ChMap, new: &ChMap) -> bool {
     if old.sp.is_empty() {
         return true;
@@ -288,7 +289,7 @@ struct Selector {
 }
 
 impl Selector {
-    /// `mp_chmap_sel_add_map` validity gate (chmap_sel.c:101-117): invalid
+    /// `mp_chmap_sel_add_map` validity gate (chmap_sel.c:99-113): invalid
     /// maps are refused. Returns whether the set grew (mirrors the
     /// `num_chmaps > count` assertion in `test_sel`, chmap.c:25).
     fn add_map(&mut self, map: ChMap) -> bool {
@@ -299,7 +300,7 @@ impl Selector {
         true
     }
 
-    /// `mp_chmap_sel_fallback` (chmap_sel.c:313-333): unknown candidates are
+    /// `mp_chmap_sel_fallback` (chmap_sel.c:308-328): unknown candidates are
     /// skipped; `None` when nothing is selectable.
     fn fallback(&self, req: &ChMap) -> Option<ChMap> {
         let mut best = ChMap { sp: vec![] };
@@ -462,7 +463,7 @@ fn default_layout_channel_counts() {
         assert_eq!(m.sp.len(), n);
     }
     // 0ch is empty/invalid in mpv too (is_valid requires num > 0);
-    // anything above 8ch is unknown (chmap.c:216-224, 231-239).
+    // anything above 8ch is unknown (chmap.c:217-224, 231-240).
     assert!(!ChMap::from_channels(0).is_valid());
     for n in [9usize, 16, 64] {
         assert!(
@@ -470,7 +471,7 @@ fn default_layout_channel_counts() {
             "{n}ch has no standard layout"
         );
     }
-    // Spot-check the canonical defaults (chmap.c:104-113).
+    // Spot-check the canonical defaults (default_layouts, chmap.c:112-122).
     assert_eq!(ChMap::from_channels(1), ChMap::parse("fc"));
     assert_eq!(ChMap::from_channels(2), ChMap::parse("fl-fr"));
     assert_eq!(ChMap::from_channels(6), ChMap::parse("fl-fr-fc-lfe-bl-br"));
@@ -486,17 +487,14 @@ fn default_layout_channel_counts() {
 /// `AudioBackend::init` fallback contract.
 #[test]
 fn fallback_drives_adopted_channel_count() {
-    let devices = ["7.1", "5.1", "2.1", "stereo", "mono"];
-    let counts = [8u32, 6, 3, 2, 1];
     let mut s = Selector::default();
-    let named = [
+    for l in [
         "fl-fr-fc-lfe-bl-br-sl-sr",
         "fl-fr-fc-lfe-bl-br",
         "fl-fr-lfe",
         "fl-fr",
         "fc",
-    ];
-    for l in &named {
+    ] {
         assert!(s.add_map(ChMap::parse(l)));
     }
     let adopted = s.fallback(&ChMap::parse("fl-fr-fc-lfe")).unwrap();
@@ -508,5 +506,4 @@ fn fallback_drives_adopted_channel_count() {
     };
     assert_eq!(fmt.channels, 6);
     assert_eq!(fmt.bytes_per_frame(), 6 * 4);
-    let _ = (devices, counts);
 }

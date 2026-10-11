@@ -147,8 +147,12 @@ fn val_and_weight_match_harness_scalars() {
     assert_eq!(val(1.0), 1.0 / 512.0);
     assert_eq!(val(8.0), 8.0 / 512.0);
     // weight is deterministic, in [0.5, 0.75), and varies per sample.
+    // Hardcoded `f64::from_bits` pins — no self-comparison, no formula
+    // replay: weight(1) = 0.5 + (2654435761>>2)/2^32, weight(12345) from the
+    // same wrapping multiply (swresample.c:80-83).
     assert_eq!(weight(0), 0.5);
-    assert_eq!(weight(12345), weight(12345));
+    assert_eq!(weight(1), f64::from_bits(0x3FE4F1BBCD800000)); // 0.6545084966346622
+    assert_eq!(weight(12345), f64::from_bits(0x3FE5095A43400000)); // 0.6573916734196246
     for n in [0u32, 1, 7, 1000, u32::MAX] {
         let w = weight(n);
         assert!((0.5..0.75).contains(&w), "weight({n}) = {w}");
@@ -172,24 +176,24 @@ fn output_length_is_exact_without_resampling() {
 #[test]
 fn output_length_scales_with_rate_and_speed() {
     // Resampled cases use a single 4000-sample frame (swresample.c:905).
-    for (in_rate, out_rate, speed) in [
-        (48000u32, 44100u32, 1.0),
-        (48000, 96000, 1.0),
-        (44100, 48000, 1.0),
-        (48000, 48000, 1.005),
-        (48000, 48000, 0.995),
-        (48000, 48000, 1.5),
-        (48000, 48000, 2.01),
-        (48000, 48000, 0.5),
+    // Precomputed expected totals — NOT the formula replayed: each `want`
+    // is the rounded integer below, so the test pins values instead of
+    // restating `expected_total`. All are exact (well inside the harness's
+    // ±8-sample filter-delay allowance, swresample.c:569-572).
+    for (in_rate, out_rate, speed, want) in [
+        (48000u32, 44100u32, 1.0, 3675i64), // 4000*44100/48000
+        (48000, 96000, 1.0, 8000), // 4000*96000/48000
+        (44100, 48000, 1.0, 4354), // 4000*48000/44100 = 4353.74…
+        (48000, 48000, 1.005, 3980), // 4000/1.005 = 3980.09…
+        (48000, 48000, 0.995, 4020), // 4000/0.995 = 4020.10…
+        (48000, 48000, 1.5, 2667), // 4000/1.5 = 2666.66…
+        (48000, 48000, 2.01, 1990), // 4000/2.01 = 1990.05…
+        (48000, 48000, 0.5, 8000), // 4000/0.5
     ] {
         let inputs = [Input { samples: 4000, in_rate, speed }];
         assert!(is_resample(&inputs, out_rate));
         let total = expected_total(&inputs, out_rate);
-        let want = 4000.0 * out_rate as f64 / (in_rate as f64 * speed);
-        assert!((total - want).abs() < 1e-9, "{in_rate}->{out_rate} @{speed}");
-        // The harness allows ±8 samples of filter delay/ramp (:571-572).
-        let got = total.round() as i64;
-        assert!(((got as f64) - total).abs() <= 8.0);
+        assert_eq!(total.round() as i64, want, "{in_rate}->{out_rate} @{speed}");
     }
 }
 
