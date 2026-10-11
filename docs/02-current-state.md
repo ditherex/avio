@@ -278,3 +278,9 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     path). Rule in `docs/04`: distributed builds need LGPL-only FFmpeg
     over dynamic link; dev build is non-distributable; no relicense.
     Open: LGPL source pin, CI gate, `docs/03` label, embedder notice.
+26. Dual-mode merged (`agent/dual-mode`): `docs/24-dual-mode-design.md`
+    (mpv windowing oracle cites; Mode-A gaps: requirements query, device
+    import beyond D3D11, sync contract, color contract) +
+    `present/src/window.rs` (`BorrowedWindow` from any toolkit handle +
+    3 headless tests) + example rewire (Win32→HWND match removed).
+    Rule kept: library never creates windows or pumps loops.

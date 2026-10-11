@@ -28,11 +28,10 @@
 
 ## IN PROGRESS
 
-- Dual-mode + export-all-APIs (`agent/dual-mode`, worktree `../avio-dualmode`):
-  Mode-A export audit plus Mode-B engine-owned window prototype in
-  `present/` + `ffi/examples/` + new `docs/24-dual-mode-design.md`.
-  Reads mpv `video/out` windowing plus `docs/01/19/22`. No `ffi/src`
-  touches. Merges after review.
+- Dual-mode (`agent/dual-mode`) MERGED: `docs/24-dual-mode-design.md`
+  (Mode-A gap list: requirements query, device import, sync contract,
+  color contract) + `present/src/window.rs` (`BorrowedWindow` + 3 tests)
+  + `d3d11_window.rs` rewire. Library still never creates windows.
 - License posture (`agent/license-posture`) MERGED: dev FFmpeg is
   GPLv3-effective (buildconf verified), dynamic link verified three ways,
   rule recorded in `docs/04` (LGPL-only FFmpeg for distributed builds, no

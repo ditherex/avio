@@ -30,6 +30,7 @@ repo root (`AGENTS.md`), then read the docs in the order that file gives.
 | [21-d3d11-parallel-plan.md](21-d3d11-parallel-plan.md) | Parallel completion plan, tracks A–D (landed) | history |
 | [22-d3d11-full-path-plan.md](22-d3d11-full-path-plan.md) | mpv-oracle full-path plan plus API surface plus build order | reference, Windows |
 | [23-agent-ready-system.md](23-agent-ready-system.md) | Agent-ready standard: file layout, writing rules, lint, CI | standing rules |
+| [24-dual-mode-design.md](24-dual-mode-design.md) | Dual-mode design: Mode-A export audit plus Mode-B engine-owned window | active |
 | [spec/](spec/) | Frozen review pack (control plane, data plane, testing, scope, Windows) | snapshot |
 | [archive/](archive/) | Superseded snapshots plus session history | history |
 
