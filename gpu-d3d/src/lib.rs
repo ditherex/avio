@@ -58,6 +58,26 @@ pub enum GpuD3dError {
     /// NT shared handle creation / open failed.
     #[error("shared handle error: {0}")]
     SharedHandle(String),
+
+    /// A format avio requires is not usable on this device.
+    #[cfg(feature = "d3d11")]
+    #[error("D3D11 device does not support {format:?} for {capability}")]
+    UnsupportedFormat {
+        /// The `DXGI_FORMAT` avio requires.
+        format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+        /// Which capability was missing, for the error text.
+        capability: String,
+    },
+
+    /// The device was created below the feature level avio requires.
+    #[cfg(feature = "d3d11")]
+    #[error("D3D11 feature level {got} is below the required {need}")]
+    UnsupportedFeatureLevel {
+        /// What the device actually reported.
+        got: String,
+        /// What avio requires.
+        need: String,
+    },
 }
 
 impl From<GpuD3dError> for EngineError {

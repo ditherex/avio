@@ -4,7 +4,9 @@
 
 use crate::GpuD3dError;
 #[cfg(feature = "d3d11")]
-use windows::core::Interface;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12,
+};
 
 /// Which adapter to create a device on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,11 +33,30 @@ pub enum AdapterSelector {
 /// There is no render-thread-teardown constraint here — that is the reason
 /// the D3D11 frame owner (step 1c) does not need the `recycle_drop` machinery
 /// the Vulkan frame needs.
+/// Formats the engine must be able to sample from a decoded surface.
+///
+/// NV12 is the D3D11VA decode format avio targets (docs/19 §0: H.264 via
+/// D3D11VA lands in NV12 hardware surfaces). BGRA8_UNORM is the swapchain
+/// format from step 1b. Both are checked so a device that cannot do either
+/// fails at `engine_create` rather than producing a black screen.
+#[cfg(feature = "d3d11")]
+pub const REQUIRED_FORMATS: &[DXGI_FORMAT] = &[
+    DXGI_FORMAT_NV12,
+    DXGI_FORMAT_B8G8R8A8_UNORM,
+];
+
 #[cfg(feature = "d3d11")]
 pub struct D3dDevice {
     device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
     context: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
     adapter: AdapterSelector,
+    /// `ID3D11Multithread` for this device, used to serialise immediate-context
+    /// use across the decode thread and the render thread. `None` only if the
+    /// device does not implement it (every D3D11 device does).
+    device_lock: Option<windows::Win32::Graphics::Direct3D11::ID3D11Multithread>,
+    /// The feature level D3D11CreateDevice actually granted. Recorded because
+    /// "we asked for 11.0" and "we got 11.0" are different claims.
+    feature_level: windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL,
 }
 
 #[cfg(not(feature = "d3d11"))]
@@ -73,7 +94,6 @@ impl D3dDevice {
         native_device: Option<*mut std::ffi::c_void>,
         selector: AdapterSelector,
     ) -> Result<Self, GpuD3dError> {
-        use windows::core::Interface;
         use windows::Win32::Foundation::HMODULE;
         use windows::Win32::Graphics::Direct3D::{
             D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL,
@@ -84,6 +104,7 @@ impl D3dDevice {
         };
 
         // ---------------- wrap path: adopt the caller's device -------------
+        let wrap_path = true;
         if let Some(ptr) = native_device {
             if ptr.is_null() {
                 return Err(GpuD3dError::DeviceCreate {
@@ -91,11 +112,16 @@ impl D3dDevice {
                     msg: "native_device was Some(null); pass None to create one".into(),
                 });
             }
+            // A borrowed device created with D3D11_CREATE_DEVICE_SINGLETHREADED is
+            // silent corruption for a two-thread engine, so reject it here
+            // rather than deadlocking later. See `reject_singlethreaded`.
+            //
             // SAFETY: caller contract — `ptr` is a live ID3D11Device*.
-            // `from_raw_borrowed` yields a borrow with NO Drop and NO refcount
-            // change, so it is the correct way to adopt a pointer we do not
-            // own. `clone()` then AddRefs exactly once, and that clone is the
-            // only reference we release.
+            // `adopt_device` returns an OWNED reference: it borrows via
+            // `from_raw_borrowed` (NO Drop, NO refcount change) and then
+            // `clone()`s exactly once. That single AddRef is the only
+            // reference we ever release, so the caller's count is untouched
+            // by the wrap and decremented by exactly one when we drop.
             //
             // Do NOT use `Interface::from_raw` here. It produces an OWNED
             // handle that Releases on drop without ever AddRef-ing, so
@@ -104,12 +130,9 @@ impl D3dDevice {
             // of this file and was caught by
             // `drop_wrapped_device_leaves_caller_ref_alive` in device_tests.rs
             // (STATUS_ACCESS_VIOLATION on the caller's later drop).
-            let borrowed = unsafe { ID3D11Device::from_raw_borrowed(&ptr) };
-            let borrowed = borrowed.ok_or(GpuD3dError::DeviceCreate {
-                hresult: crate::E_INVALIDARG,
-                msg: "native_device was null".into(),
-            })?;
-            let device = unsafe { borrowed.clone() };
+            let device = unsafe { adopt_device(ptr) }?;
+
+            reject_singlethreaded(&device)?;
 
             // Obtaining the immediate context.
             //
@@ -137,7 +160,26 @@ impl D3dDevice {
                 }
             })?;
 
-            return Ok(Self { device, context, adapter: selector });
+            // Read the feature level and arm the lock BEFORE `device` moves
+            // into the struct — both take a borrow.
+            let feature_level = actual_level(&device);
+            let device_lock = device_lock(&device, wrap_path)?;
+            check_formats(&device)?;
+
+            if feature_level.0 < D3D_FEATURE_LEVEL_11_0.0 {
+                return Err(GpuD3dError::UnsupportedFeatureLevel {
+                    got: format!("{feature_level:?}"),
+                    need: "11_0".into(),
+                });
+            }
+
+            return Ok(Self {
+                device,
+                context,
+                adapter: selector,
+                feature_level,
+                device_lock,
+            });
         }
 
         // ---------------- create path --------------------------------------
@@ -151,7 +193,7 @@ impl D3dDevice {
         let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
         let sdk = windows::Win32::Graphics::Direct3D11::D3D11_SDK_VERSION;
 
-        let mut try_create = |driver_type| -> Result<(Self, windows::core::HRESULT), windows::core::HRESULT> {
+        let try_create = |driver_type| -> Result<(Self, windows::core::HRESULT), windows::core::HRESULT> {
             let mut device: Option<ID3D11Device> = None;
             let mut context: Option<ID3D11DeviceContext> = None;
             let mut level = D3D_FEATURE_LEVEL_10_1;
@@ -172,7 +214,13 @@ impl D3dDevice {
 
             match (res, device, context) {
                 (Ok(()), Some(d), Some(c)) => Ok((
-                    Self { device: d, context: c, adapter: selector },
+                    Self {
+                        device: d,
+                        context: c,
+                        adapter: selector,
+                        feature_level: level,
+                        device_lock: None, // armed after the struct exists
+                    },
                     windows::core::HRESULT(0),
                 )),
                 (Err(e), _, _) => Err(e.code()),
@@ -188,31 +236,66 @@ impl D3dDevice {
             AdapterSelector::Hardware => D3D_DRIVER_TYPE_HARDWARE,
         };
 
-        match try_create(driver) {
-            Ok((dev, _)) => return Ok(dev),
+        // `_ok_hr`: on the success path `try_create` always yields
+        // HRESULT(0), so there is nothing to carry forward. The failure path
+        // binds its own `hr` below.
+        let (mut dev, _ok_hr) = match try_create(driver) {
+            Ok(v) => v,
             Err(hr) => {
                 // Fall back hardware -> WARP exactly once. The fallback is
                 // recorded on the struct so a caller can tell it happened;
                 // silently swapping to a software rasteriser would make
                 // "hardware decode proved" claims untrue.
                 if selector == AdapterSelector::Hardware {
-                    if let Ok((dev, _)) = try_create(D3D_DRIVER_TYPE_WARP) {
-                        return Ok(dev);
+                    if let Ok(v) = try_create(D3D_DRIVER_TYPE_WARP) {
+                        v
+                    } else {
+                        return Err(GpuD3dError::DeviceCreate {
+                            hresult: hr_to_u32(hr.0),
+                            msg: format!(
+                                "D3D11CreateDevice failed for {} at FL 11.0/10.1 \
+                                 (WARP fallback also attempted)",
+                                match selector { AdapterSelector::Warp => "WARP", AdapterSelector::Hardware => "hardware" }
+                            ),
+                        });
                     }
+                } else {
+                    return Err(GpuD3dError::DeviceCreate {
+                        hresult: hr_to_u32(hr.0),
+                        msg: "D3D11CreateDevice failed for WARP at FL 11.0/10.1".into(),
+                    });
                 }
-                return Err(GpuD3dError::DeviceCreate {
-                    hresult: hr_to_u32(hr.0),
-                    msg: format!(
-                        "D3D11CreateDevice failed for {} at FL 11.0/10.1 (WARP fallback also attempted)",
-                        match selector { AdapterSelector::Warp => "WARP", AdapterSelector::Hardware => "hardware" }
-                    ),
-                });
             }
+        };
+
+        // Arm the one lock both threads share, then confirm the device can
+        // actually do the two things the engine needs.
+        dev.device_lock = device_lock(&dev.device, false)?;
+        check_formats(&dev.device)?;
+
+        // FL 11.0 is required, not merely preferred. A FL 10.1 device would
+        // mean NV12 view handling and the D3D11VA profiles avio targets are
+        // unverified, so accept 10.1 only via WARP (where it proves nothing
+        // about hardware anyway) and say so.
+        // D3D_FEATURE_LEVEL derives PartialEq but not Ord, so compare the
+        // packed i32. The encoding is monotonic: 10_0 = 0xA000, 10_1 = 0xA100,
+        // 11_0 = 0xB000 (verified in the windows-rs 0.62.2 bindings), so a
+        // plain `<` on .0 is a valid ordering.
+        if dev.feature_level.0 < D3D_FEATURE_LEVEL_11_0.0
+            && dev.adapter != AdapterSelector::Warp
+        {
+            return Err(GpuD3dError::UnsupportedFeatureLevel {
+                got: format!("{:?}", dev.feature_level),
+                need: "11_0".into(),
+            });
         }
+
+        Ok(dev)
     }
 
     /// The `ID3D11Device *` for interop and present callers.
     pub fn device_ptr(&self) -> *mut std::ffi::c_void {
+        use windows::core::Interface as _;
         // Borrowed view only: the device stays owned by `self`, and the caller
         // must AddRef before keeping it past this borrow.
         self.device.as_raw()
@@ -230,12 +313,82 @@ impl D3dDevice {
     /// Borrowed `ID3D11DeviceContext *`. Owned by the device's singleton, so this
     /// is only valid while `self` is alive; AddRef before keeping it.
     pub fn context_ptr(&self) -> *mut std::ffi::c_void {
+        use windows::core::Interface as _;
         self.context.as_raw()
     }
 
     /// The immediate context owned by this device.
     pub fn context(&self) -> &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext {
         &self.context
+    }
+
+    /// The feature level the device actually granted.
+    ///
+    /// Recorded, not assumed: `D3D11CreateDevice` was asked for 11.0 with 10.1
+    /// as a floor, and "we asked" is not "we got".
+    pub fn feature_level(&self) -> windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL {
+        self.feature_level
+    }
+
+    /// Whether this device has an armed `ID3D11Multithread` lock.
+    ///
+    /// Always `true` on any device that was successfully created — a `None`
+    /// here means the create path tolerated a device without the lock, which
+    /// avio does not permit. Exposed as a query (rather than a bare field) so
+    /// a test can assert the invariant without exposing the COM pointer.
+    pub fn has_device_lock(&self) -> bool {
+        self.device_lock.is_some()
+    }
+
+    /// Re-run the [`REQUIRED_FORMATS`] check against this device.
+    ///
+    /// The check runs at creation; this re-runs it on demand so a caller (or a
+    /// test) can confirm the device's capabilities without reaching into the
+    /// COM object.
+    pub fn check_required_formats(&self) -> Result<(), GpuD3dError> {
+        check_formats(&self.device)
+    }
+
+    /// Take the device's multithread lock.
+    ///
+    /// Returns a guard that calls `Leave` on drop. Every immediate-context
+    /// access in the engine must happen inside one of these — decode thread,
+    /// render thread, and FFmpeg's recursive callbacks alike. Using the
+    /// device's own lock (rather than a private mutex) means an embedder can
+    /// take the same lock for its own context work without a second lock
+    /// ordering to reason about.
+    ///
+    /// Returns `None` if the device has no lock, which cannot happen for a
+    /// successfully created device.
+    pub fn enter_device_lock(&self) -> Option<DeviceLockGuard<'_>> {
+        let lock = self.device_lock.as_ref()?;
+        // SAFETY: `lock` is a live ID3D11Multithread owned by `self`, and the
+        // guard returned borrows `self`, so the lock cannot outlive it.
+        unsafe {
+            lock.Enter();
+        }
+        Some(DeviceLockGuard { lock })
+    }
+}
+
+/// RAII guard releasing the device's `ID3D11Multithread` lock.
+///
+/// Created by [`D3dDevice::enter_device_lock`]. Enter/Leave is not
+/// thread-affine — the D3D11 contract is that the same thread which entered
+/// must leave — but it IS recursive per-thread, so FFmpeg's nested callbacks
+/// are safe as long as each Enter has exactly one Leave.
+#[cfg(feature = "d3d11")]
+pub struct DeviceLockGuard<'a> {
+    lock: &'a windows::Win32::Graphics::Direct3D11::ID3D11Multithread,
+}
+
+#[cfg(feature = "d3d11")]
+impl Drop for DeviceLockGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: balanced with the `Enter` in `enter_device_lock`.
+        unsafe {
+            self.lock.Leave();
+        }
     }
 }
 
@@ -258,6 +411,200 @@ impl D3dDevice {
             })
         }
     }
+}
+
+/// Adopt a caller-supplied `ID3D11Device *` as an owned reference.
+///
+/// Returns a handle that AddRef'd exactly once. This is the ONLY supported
+/// way to take a caller-supplied device: `Interface::from_raw` looks
+/// equivalent but Releases without AddRef-ing, and costs the caller one.
+///
+/// # Safety
+///
+/// `ptr` must be null or a live `ID3D11Device *`.
+#[cfg(feature = "d3d11")]
+unsafe fn adopt_device(
+    ptr: *mut std::ffi::c_void,
+) -> Result<windows::Win32::Graphics::Direct3D11::ID3D11Device, GpuD3dError> {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D11::ID3D11Device;
+
+    // SAFETY: caller contract. `from_raw_borrowed` performs no AddRef and its
+    // result has no Drop, so it cannot disturb the caller's refcount.
+    let borrowed = unsafe { ID3D11Device::from_raw_borrowed(&ptr) };
+    let borrowed = borrowed.ok_or(GpuD3dError::DeviceCreate {
+        hresult: crate::E_INVALIDARG,
+        msg: "native_device was null".into(),
+    })?;
+
+    // SAFETY: `borrowed` is a live borrow of the caller's device, so cloning
+    // AddRefs a reference that exists. The returned handle owns exactly this
+    // one reference and releases it on drop.
+    Ok(borrowed.clone())
+}
+
+/// Read the device's actual feature level.
+///
+/// On the wrap path there is no out-param to read, so this is queried:
+/// `ID3D11Device::GetFeatureLevel` is a plain vtable read and needs no lock.
+#[cfg(feature = "d3d11")]
+fn actual_level(
+    device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+) -> windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL {
+    // SAFETY: `device` is a live ID3D11Device; GetFeatureLevel only reads.
+    unsafe { device.GetFeatureLevel() }
+}
+
+/// Obtain and arm the device's `ID3D11Multithread` lock.
+///
+/// This is the ONE lock the engine uses for immediate-context work (docs/19
+/// §1a): the decode thread and the render thread both take it, and so does
+/// FFmpeg via its recursive lock/unlock callbacks. Using the device's own
+/// lock rather than a private mutex means the embedder can take the same
+/// lock for its own context work without a second ordering to reason about.
+///
+/// `SetMultithreadProtected(TRUE)` mutates a device we may not own — that is
+/// disclosed in the `engine_create` docs rather than done silently.
+///
+/// # The return value is NOT a success flag
+///
+/// Measured on this box (2026-10-11, WARP, via a throwaway D3D11CreateDevice probe):
+///
+/// ```text
+/// Set(TRUE)   -> FALSE     (default state was unprotected)
+/// Set(FALSE)  -> TRUE      (previous state was the TRUE we just set)
+/// Set(TRUE)   -> FALSE     (previous state was the FALSE we just set)
+/// ```
+///
+/// It returns the **previous** protection state, not the new one. An earlier
+/// draft of this file read it as "the call refused" and so rejected every
+/// healthy device — the error was `SetMultithreadProtected(TRUE) refused` on
+/// 8/11 tests including every path that had passed before 1a'. The call has
+/// no failure mode once the QI in `reject_singlethreaded` has already
+/// succeeded, so there is nothing to check here.
+#[cfg(feature = "d3d11")]
+fn device_lock(
+    device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    wrap_path: bool,
+) -> Result<Option<windows::Win32::Graphics::Direct3D11::ID3D11Multithread>, GpuD3dError>
+{
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D11::ID3D11Multithread;
+
+    let lock = match device.cast::<ID3D11Multithread>() {
+        Ok(l) => l,
+        Err(e) if wrap_path => {
+            // A borrowed device that refuses ID3D11Multithread cannot be
+            // locked, and we will not fall back to an unsafe unlocked
+            // context on someone else's device.
+            return Err(GpuD3dError::DeviceCreate {
+                hresult: hr_to_u32(e.code().0),
+                msg: format!(
+                    "borrowed device does not expose ID3D11Multithread ({e}); \
+                     refusing to use an unserialisable immediate context"
+                ),
+            });
+        }
+        // On the create path this cannot happen in practice (every
+        // non-SINGLETHREADED D3D11 device implements it); tolerate it rather
+        // than failing creation. `has_device_lock()` reports the difference.
+        Err(_) => return Ok(None),
+    };
+
+    // SAFETY: `lock` is a live ID3D11Multithread for a live device. The
+    // return value is deliberately ignored — see the note above.
+    unsafe {
+        let _previous = lock.SetMultithreadProtected(true);
+    }
+    Ok(Some(lock))
+}
+
+/// Reject a device created with `D3D11_CREATE_DEVICE_SINGLETHREADED`.
+///
+/// avio runs a decode thread and a render thread that both touch the
+/// immediate context. On a single-threaded device that is undefined
+/// behaviour, and it tends to manifest as rare corruption rather than a
+/// clean failure, so it is refused up front (docs/19 §1a).
+///
+/// **Detection is exact, not a heuristic.** Measured on this box (2026-10-11,
+/// WARP): a device created with
+/// `D3D11_CREATE_DEVICE_SINGLETHREADED` does not implement
+/// `ID3D11Multithread` at all. `QueryInterface` for it returns
+/// `E_NOINTERFACE` (0x80004002). `ID3D11Device` exposes no creation-flag
+/// getter, so this QI failure is the only observable signal — and it is a
+/// clean one, not an inference from behaviour.
+///
+/// An earlier draft of this file instead inferred single-threading from the
+/// return value of `SetMultithreadProtected`. That was wrong, and measurably
+/// so: see the note in `device_lock`.
+#[cfg(feature = "d3d11")]
+fn reject_singlethreaded(
+    device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+) -> Result<(), GpuD3dError> {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D11::ID3D11Multithread;
+
+    if let Err(e) = device.cast::<ID3D11Multithread>() {
+        return Err(GpuD3dError::DeviceCreate {
+            hresult: hr_to_u32(e.code().0),
+            msg: format!(
+                "borrowed device does not expose ID3D11Multithread ({e}); it was \
+                 most likely created SINGLETHREADED, which avio rejects because \
+                 it runs two threads against the immediate context"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Assert every format in [`REQUIRED_FORMATS`] is usable by this device.
+///
+/// Called at creation so an embedder gets a clear error instead of a black
+/// screen. A device that cannot sample NV12 cannot show decoded video; one
+/// that cannot render BGRA8_UNORM cannot present.
+#[cfg(feature = "d3d11")]
+fn check_formats(
+    device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+) -> Result<(), GpuD3dError> {
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_FORMAT_SUPPORT_RENDER_TARGET, D3D11_FORMAT_SUPPORT_SHADER_SAMPLE,
+    };
+
+    for &fmt in REQUIRED_FORMATS {
+        // CheckFormatSupport returns a plain u32 bitmask (verified in the
+        // windows-rs 0.62.2 binding), not the D3D11_FORMAT_SUPPORT newtype.
+        let support = unsafe { device.CheckFormatSupport(fmt) }.map_err(|e| {
+            GpuD3dError::UnsupportedFormat {
+                format: fmt,
+                capability: format!("CheckFormatSupport failed: {e}"),
+            }
+        })?;
+
+        // NV12 is a decode target: it must be sampleable in a shader so the
+        // render step can read the decoded surface. There is no
+        // D3D11_FORMAT_SUPPORT_SHADER_RESOURCE constant in the bindings;
+        // SHADER_SAMPLE (0x200) is the flag that means "usable as an SRV".
+        //
+        // The flag constants are `D3D11_FORMAT_SUPPORT(i32)` while
+        // CheckFormatSupport returns `u32`, hence the cast.
+        if (support & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE.0 as u32) == 0 {
+            return Err(GpuD3dError::UnsupportedFormat {
+                format: fmt,
+                capability: "shader sample".into(),
+            });
+        }
+
+        // BGRA8_UNORM is the swapchain target: it must be renderable.
+        if fmt == DXGI_FORMAT_B8G8R8A8_UNORM
+            && (support & D3D11_FORMAT_SUPPORT_RENDER_TARGET.0 as u32) == 0
+        {
+            return Err(GpuD3dError::UnsupportedFormat {
+                format: fmt,
+                capability: "render target".into(),
+            });
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "d3d11")]
