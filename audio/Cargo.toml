@@ -16,6 +16,12 @@ tracing       = { workspace = true }
 # audio headers (ALSA) — see the `cpal-output` feature below.
 cpal   = { workspace = true, optional = true }
 rubato = { workspace = true, optional = true }
+# Native Windows backend (Phase 5, WASAPI leg): reuses the pinned workspace
+# `windows` crate (same one the D3D backend uses), so no new external crate.
+# Windows-only: the `windows` crate (via `windows-future`) does not compile
+# on non-Windows hosts, so the dep is target-gated; the pure negotiation/feed
+# math in `wasapi.rs` still builds and tests everywhere behind the feature.
+# Optional + default-off, exactly like `cpal-output` above.
 
 [features]
 default = []
@@ -26,6 +32,28 @@ ffmpeg = ["engine-decode/ffmpeg"]
 # resampling via rubato. DEFAULT OFF — enabling it requires system audio
 # headers at build time (ALSA on Linux).
 cpal-output = ["dep:cpal", "dep:rubato"]
+# Native Windows output: shared-mode WASAPI first (primary), exclusive-mode
+# opt-in. DEFAULT OFF. The `windows` calls are `#[cfg(windows)]`-gated so
+# headless Linux builds run the negotiation/feed math + graceful-unavailable
+# paths; audible proof is a Windows-box job.
+wasapi = ["dep:windows"]
+
+[target.'cfg(windows)'.dependencies]
+# Target-gated (see above): the `windows` crate does not compile on
+# non-Windows hosts. `wasapi = ["dep:windows"]` enables it on Windows; on
+# other targets the feature resolves to the pure-Rust module only.
+windows = { workspace = true, optional = true, features = [
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    # `CreateEventW` (feed-worker event) lives behind `Win32_Security`.
+    "Win32_Security",
+] }
 
 [[test]]
 name = "av_sync_roundtrip"

@@ -38,6 +38,17 @@ mod cpal_backend;
 #[cfg(feature = "cpal-output")]
 pub use cpal_backend::{probe_output_devices, CpalBackend, OutputPipeline};
 
+// Native Windows backend (Phase 5, WASAPI leg). Module + constructor only;
+// default-backend selection stays in `open_default_backend` below (the
+// coordinator wires selection later).
+#[cfg(feature = "wasapi")]
+mod wasapi;
+#[cfg(feature = "wasapi")]
+pub use wasapi::{
+    device_delay_seconds, negotiate_exclusive, negotiate_shared, plan_feed, wasapi_backend,
+    ExclusiveCandidate, FeedPlan, WasapiBackend, WasapiMixFormat, WasapiShareMode,
+};
+
 mod pump;
 pub use pump::AudioPump;
 
