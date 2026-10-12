@@ -23,7 +23,7 @@
 use crate::{
     demux::Demuxer,
     hw_accel::HwDeviceCtx,
-    hw_frame::{HwFrame, HwSurfaceHandle},
+    hw_frame::{HwFrame, HwSurfaceHandle, NvdecFrameLayout},
     DecodeError, HwAccelKind,
 };
 #[cfg(feature = "ffmpeg")]
@@ -954,6 +954,23 @@ impl VideoDecoder {
             });
         }
 
+        // Linux NVDEC/CUDA: data[i] hold `CUdeviceptr` values exactly as
+        // system-memory frames hold plane pointers (FFmpeg
+        // `libavutil/pixfmt.h:257-258`). mpv reads the same fields as
+        // planes and strides (`video/mp_image.c:1105-1108`
+        // `mp_image_from_av_frame`, `video/out/hwdec/hwdec_cuda.c:250-251`
+        // `mapper_map`).
+        //
+        // The handle holds the luma pointer only. The chroma pointer,
+        // pitches, format, and CUDA context travel in `NvdecFrameLayout`
+        // (see `HwFrame::nvdec_layout`). A null luma pointer fails closed
+        // here. It never falls through to the software arm below (that
+        // would misread device pointers as CPU planes).
+        #[cfg(target_os = "linux")]
+        if fmt == AVPixelFormat::AV_PIX_FMT_CUDA as i32 {
+            return nvdec_handle_from_frame(frame);
+        }
+
         // Windows D3D11VA: data[0] is the `ID3D11Texture2D *`, data[1] the
         // array index as `intptr_t` (Blocker A extraction arm).
         //
@@ -998,6 +1015,129 @@ impl VideoDecoder {
         Err(DecodeError::SurfaceExtract(format!(
             "unknown pixel format {fmt} in decoded frame"
         )))
+    }
+}
+
+// ── NVDEC handle + layout readers (Linux/CUDA) ──────────────────────────────
+//
+// The `Nvdec` handle variant keeps its single-field shape on purpose:
+// `interop/src/linux_nvdec_vulkan.rs` destructures `Nvdec { cu_device_ptr }`
+// exactly, and that file is owned by a sibling arm. The remaining
+// decode-owned readback inputs travel in `NvdecFrameLayout` instead, with
+// the same field names the interop `NvdecReadbackLayout` documents.
+
+/// Prefix of FFmpeg's `AVCUDADeviceContext`
+/// (`libavutil/hwcontext_cuda.h`: `cuda_ctx`, `stream`, `internal`).
+///
+/// `ffmpeg-sys-next` binds no CUDA hwcontext struct, so only the first
+/// field is named here. Same prefix-declaration pattern as the D3D11VA
+/// structs in `hw_accel.rs`. Never constructed in Rust. It aliases
+/// FFmpeg-owned device memory.
+#[cfg(feature = "ffmpeg")]
+#[repr(C)]
+struct AvCudaDeviceContextPrefix {
+    /// `CUcontext` handle FFmpeg decodes with.
+    cuda_ctx: *mut std::ffi::c_void,
+}
+
+/// Build the `Nvdec` handle from a live CUDA `AVFrame`.
+///
+/// Reads the luma `CUdeviceptr` from `data[0]`. A null pointer fails
+/// closed. It never guesses a pointer value.
+#[cfg(feature = "ffmpeg")]
+pub(crate) fn nvdec_handle_from_frame(
+    frame: &ffmpeg_sys_next::AVFrame,
+) -> Result<HwSurfaceHandle, DecodeError> {
+    if frame.data[0].is_null() {
+        return Err(DecodeError::SurfaceExtract(
+            "CUDA frame with null luma device pointer (data[0])".into(),
+        ));
+    }
+    Ok(HwSurfaceHandle::Nvdec {
+        cu_device_ptr: frame.data[0] as usize as u64,
+    })
+}
+
+/// Build the decode-owned NVDEC readback layout from a live CUDA `AVFrame`.
+///
+/// Reads the chroma `CUdeviceptr` (`data[1]`), the device pitches
+/// (`linesize[0..2]`), the plane format, and the decode CUDA context. Null
+/// plane pointers and non-positive pitches fail closed. Width/pitch
+/// coherence stays with the readback planner, which owns the format gate.
+/// The context and plane format come from the frame's `hw_frames_ctx`
+/// chain when reachable; else the layout reports no context and the frame
+/// format. A missing context refuses the copy downstream. It never blocks
+/// the layout build.
+#[cfg(feature = "ffmpeg")]
+pub(crate) fn nvdec_layout_from_frame(
+    frame: &ffmpeg_sys_next::AVFrame,
+) -> Result<NvdecFrameLayout, DecodeError> {
+    if frame.data[1].is_null() {
+        return Err(DecodeError::SurfaceExtract(
+            "CUDA frame with null chroma device pointer (data[1])".into(),
+        ));
+    }
+    let mut src_pitches = [0usize; 2];
+    for plane in 0..2 {
+        let linesize = frame.linesize[plane];
+        if linesize <= 0 {
+            return Err(DecodeError::SurfaceExtract(format!(
+                "CUDA frame reports invalid linesize {linesize} on plane {plane}"
+            )));
+        }
+        src_pitches[plane] = linesize as usize;
+    }
+    let (pix_fmt, cuda_context) = nvdec_ctx_and_sw_format(frame);
+    Ok(NvdecFrameLayout {
+        pix_fmt,
+        chroma_device_ptr: frame.data[1] as usize as u64,
+        src_pitches,
+        cuda_context,
+    })
+}
+
+/// Read the plane format and decode CUDA context through the frame's
+/// `hw_frames_ctx` chain.
+///
+/// Chain: `AVFrame.hw_frames_ctx` → `AVHWFramesContext` (`sw_format`,
+/// `device_ctx`) → `AVHWDeviceContext.hwctx` → `AVCUDADeviceContext`
+/// (`cuda_ctx` first field). Every link is null-checked. Unreachable links
+/// yield the frame format and no context. They never trap.
+#[cfg(feature = "ffmpeg")]
+fn nvdec_ctx_and_sw_format(frame: &ffmpeg_sys_next::AVFrame) -> (i32, Option<u64>) {
+    // SAFETY: every pointer is null-checked before dereference. The caller
+    // guarantees the frame (and its referenced frames context) outlives
+    // the call. Only reads occur. No writes occur.
+    unsafe {
+        let frames_ref = frame.hw_frames_ctx;
+        if frames_ref.is_null() {
+            return (frame.format, None);
+        }
+        let fctx = (*frames_ref).data as *mut ffmpeg_sys_next::AVHWFramesContext;
+        if fctx.is_null() {
+            return (frame.format, None);
+        }
+        // `fctx` aliases FFmpeg-owned frames-context memory. `sw_format`
+        // is a plain enum field. Reading it cannot trap.
+        let sw_format = (*fctx).sw_format as i32;
+        let pix_fmt = if sw_format >= 0 {
+            sw_format
+        } else {
+            frame.format
+        };
+        let dev = (*fctx).device_ctx;
+        if dev.is_null() {
+            return (pix_fmt, None);
+        }
+        let hwctx = (*dev).hwctx as *mut AvCudaDeviceContextPrefix;
+        if hwctx.is_null() {
+            return (pix_fmt, None);
+        }
+        let ctx = (*hwctx).cuda_ctx;
+        if ctx.is_null() {
+            return (pix_fmt, None);
+        }
+        (pix_fmt, Some(ctx as usize as u64))
     }
 }
 
@@ -1064,6 +1204,36 @@ impl HwFrame {
             self.color_metadata.clone(),
             self.pts_us,
         )
+    }
+
+    /// Build the decode-owned NVDEC readback layout for this frame.
+    ///
+    /// Reads the chroma device pointer, device pitches, plane format, and
+    /// decode CUDA context out of the live `AVFrame` behind `_drop_guard`
+    /// (see [`nvdec_layout_from_frame`]). The caller maps the result field
+    /// by field onto the interop row's `NvdecReadbackLayout`
+    /// (`interop/src/linux_nvdec_vulkan.rs`). Returns
+    /// `DecodeError::SurfaceExtract` for non-`Nvdec` handles, for a missing
+    /// guard, and for null planes or bad pitches.
+    pub fn nvdec_layout(&self) -> Result<NvdecFrameLayout, DecodeError> {
+        let HwSurfaceHandle::Nvdec { .. } = &self.handle else {
+            return Err(DecodeError::SurfaceExtract(
+                "nvdec_layout supports HwSurfaceHandle::Nvdec only \
+                 (HW surfaces use the per-row Tier-1 readback arms)"
+                    .into(),
+            ));
+        };
+
+        let guard = self._drop_guard.as_ref().ok_or_else(|| {
+            DecodeError::SurfaceExtract("HwFrame has no live AVFrame drop guard".into())
+        })?;
+        let av_guard = guard.downcast_ref::<AvFrameGuard>().ok_or_else(|| {
+            DecodeError::SurfaceExtract("HwFrame drop guard is not a live AVFrame".into())
+        })?;
+        // SAFETY: `AvFrameGuard::frame` is a valid `av_frame_clone` output
+        // owned by the guard, which outlives this call (`&self` borrow).
+        let av_frame = unsafe { &*av_guard.frame };
+        nvdec_layout_from_frame(av_frame)
     }
 }
 
@@ -1374,6 +1544,197 @@ mod d3d11_pool_tests {
         assert_eq!(
             AV_PIX_FMT_YUV420P_I32,
             ffmpeg_sys_next::AVPixelFormat::AV_PIX_FMT_YUV420P as i32
+        );
+    }
+}
+
+// ── NVDEC extraction tests (headless slice) ─────────────────────────────────
+//
+// Real CUDA frames need an NVIDIA driver, so these tests drive the pure
+// field readers with synthetic `AVFrame`s. Fake device pointers are only
+// ever cast to integers, never dereferenced. The box-gated proof (live
+// CUDA frame through extract into interop readback with pixel-compare)
+// runs on an NVIDIA box.
+
+/// All tests in this module need the `ffmpeg` feature (live `AVFrame`s).
+#[cfg(all(test, feature = "ffmpeg"))]
+mod nvdec_extract_tests {
+    use super::*;
+    use crate::hw_frame::ColorMetadata;
+
+    const LUMA_PTR: u64 = 0x1000;
+    const CHROMA_PTR: u64 = 0x2000;
+
+    /// Synthetic CUDA `AVFrame` by value. No buffers are allocated. The
+    /// readers only cast `data[i]` to integers, so fake non-null pointers
+    /// are safe. `hw_frames_ctx` stays null (no device on this box), so
+    /// the layout reports no CUDA context.
+    fn synthetic_cuda_frame() -> ffmpeg_sys_next::AVFrame {
+        // SAFETY: `zeroed` is valid for a plain-data bindgen struct that
+        // is never passed to FFmpeg. Only safe field reads occur below.
+        let mut frame: ffmpeg_sys_next::AVFrame = unsafe { std::mem::zeroed() };
+        frame.format = ffmpeg_sys_next::AVPixelFormat::AV_PIX_FMT_CUDA as i32;
+        frame.width = 64;
+        frame.height = 48;
+        frame.data[0] = LUMA_PTR as *mut u8;
+        frame.data[1] = CHROMA_PTR as *mut u8;
+        frame.linesize[0] = 128;
+        frame.linesize[1] = 128;
+        frame
+    }
+
+    /// The CUDA format value must differ from every software format the
+    /// old code could misclassify. `AV_PIX_FMT_CUDA >= 0` once fell into
+    /// the software arm. The new arm claims it first.
+    #[test]
+    fn cuda_format_shadows_no_software_format() {
+        use ffmpeg_sys_next::AVPixelFormat;
+        let cuda = AVPixelFormat::AV_PIX_FMT_CUDA as i32;
+        assert!(cuda >= 0, "CUDA format must be non-negative");
+        for sw in [
+            AVPixelFormat::AV_PIX_FMT_YUV420P as i32,
+            AVPixelFormat::AV_PIX_FMT_NV12 as i32,
+            AVPixelFormat::AV_PIX_FMT_P010LE as i32,
+        ] {
+            assert_ne!(cuda, sw, "CUDA arm must not claim software format {sw}");
+        }
+    }
+
+    #[test]
+    fn handle_builds_luma_ptr() {
+        let frame = synthetic_cuda_frame();
+        let handle = nvdec_handle_from_frame(&frame).expect("valid CUDA frame");
+        match handle {
+            HwSurfaceHandle::Nvdec { cu_device_ptr } => {
+                assert_eq!(cu_device_ptr, LUMA_PTR);
+            }
+            _ => panic!("expected Nvdec handle, got {handle:?}"),
+        }
+    }
+
+    #[test]
+    fn handle_rejects_null_luma() {
+        let mut frame = synthetic_cuda_frame();
+        frame.data[0] = std::ptr::null_mut();
+        let err = nvdec_handle_from_frame(&frame).expect_err("null luma must fail");
+        assert!(
+            err.to_string().contains("data[0]"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn layout_plumbing_on_synthetic_frame() {
+        use ffmpeg_sys_next::AVPixelFormat;
+        let frame = synthetic_cuda_frame();
+        let layout = nvdec_layout_from_frame(&frame).expect("valid CUDA frame");
+        assert_eq!(layout.chroma_device_ptr, CHROMA_PTR);
+        assert_eq!(layout.src_pitches, [128, 128]);
+        // No device chain on this box, so the frame format stands in and
+        // no context is reported. The readback planner rejects the
+        // non-NV12/P010 format downstream. It never copies blind.
+        assert_eq!(layout.pix_fmt, AVPixelFormat::AV_PIX_FMT_CUDA as i32);
+        assert_eq!(layout.cuda_context, None);
+    }
+
+    #[test]
+    fn layout_rejects_null_chroma() {
+        let mut frame = synthetic_cuda_frame();
+        frame.data[1] = std::ptr::null_mut();
+        let err = nvdec_layout_from_frame(&frame).expect_err("null chroma must fail");
+        assert!(
+            err.to_string().contains("data[1]"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn layout_rejects_bad_linesize() {
+        for bad in [0, -32] {
+            let mut frame = synthetic_cuda_frame();
+            frame.linesize[0] = bad;
+            let err = nvdec_layout_from_frame(&frame).expect_err("bad pitch must fail");
+            assert!(err.to_string().contains("linesize"), "pitch {bad}: {err}");
+        }
+    }
+
+    /// The `HwFrame::nvdec_layout` method reads through the live drop
+    /// guard exactly as the real path does (clone-backed guard, fake
+    /// device pointers, no device chain).
+    #[test]
+    fn method_reads_layout_through_live_guard() {
+        use ffmpeg_sys_next::*;
+        // SAFETY: fresh `av_frame_alloc` output. Fields are set directly.
+        // Fake `data` pointers are never dereferenced. The guard frees it.
+        let raw = unsafe {
+            let f = av_frame_alloc();
+            assert!(!f.is_null(), "av_frame_alloc failed (OOM)");
+            (*f).format = AVPixelFormat::AV_PIX_FMT_CUDA as i32;
+            (*f).width = 64;
+            (*f).height = 48;
+            (*f).data[0] = LUMA_PTR as *mut u8;
+            (*f).data[1] = CHROMA_PTR as *mut u8;
+            (*f).linesize[0] = 128;
+            (*f).linesize[1] = 128;
+            f
+        };
+        let hw = HwFrame::new(
+            HwSurfaceHandle::Nvdec {
+                cu_device_ptr: LUMA_PTR,
+            },
+            2000,
+            0,
+            64,
+            48,
+            0,
+            ColorMetadata::default(),
+        )
+        .with_drop_guard(Arc::new(AvFrameGuard { frame: raw }));
+        let layout = hw.nvdec_layout().expect("guard-backed layout");
+        assert_eq!(layout.chroma_device_ptr, CHROMA_PTR);
+        assert_eq!(layout.src_pitches, [128, 128]);
+        assert_eq!(layout.cuda_context, None);
+    }
+
+    /// Non-`Nvdec` handles are rejected before the guard is touched.
+    #[test]
+    fn method_rejects_non_nvdec_handle() {
+        let hw = HwFrame::new(
+            HwSurfaceHandle::Software {
+                width: 64,
+                height: 48,
+                pix_fmt: CpuFrame::PIX_FMT_NV12,
+            },
+            0,
+            0,
+            64,
+            48,
+            0,
+            ColorMetadata::default(),
+        );
+        let err = hw.nvdec_layout().expect_err("Software handle must fail");
+        assert!(err.to_string().contains("Nvdec"), "unexpected error: {err}");
+    }
+
+    /// An `Nvdec` handle without a live guard fails closed. It never
+    /// reads freed memory.
+    #[test]
+    fn method_needs_live_guard() {
+        let hw = HwFrame::new(
+            HwSurfaceHandle::Nvdec {
+                cu_device_ptr: LUMA_PTR,
+            },
+            0,
+            0,
+            64,
+            48,
+            0,
+            ColorMetadata::default(),
+        );
+        let err = hw.nvdec_layout().expect_err("missing guard must fail");
+        assert!(
+            err.to_string().contains("drop guard"),
+            "unexpected error: {err}"
         );
     }
 }
