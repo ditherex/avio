@@ -28,6 +28,8 @@ repo root (`AGENTS.md`), then read the docs in the order that file gives.
 | [24-dual-mode-design.md](24-dual-mode-design.md) | Dual-mode design: Mode-A export audit plus Mode-B engine-owned window | active |
 | [25-mpv-lib-vs-player-map.md](25-mpv-lib-vs-player-map.md) | mpv tree map: library vs player stances per folder | standing rules |
 | [26-license-posture.md](26-license-posture.md) | License audit: per-dep table, linkage proof, embedder matrix | reference |
+| [27-embedder-notice.md](27-embedder-notice.md) | Embedder notice: texts to ship plus source offer | guidance |
+| [28-waves-next.md](28-waves-next.md) | Wave plan: three agents plus merge order | active |
 | [archive/](archive/) | Superseded snapshots plus session history, including the frozen `spec-2026-10-11` review pack | history |
 
 ## Agent bootstrap

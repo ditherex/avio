@@ -11,15 +11,14 @@ happens on real hardware later. Cheap confidence comes first.
 
 ## Order
 
-1. Tier-1 steps 3–4 (`docs/14`): VAAPI readback plus probing. VM-testable.
+1. Tier-1 tails (`docs/14` step 8): lavapipe loop plus `render_frame` wiring. VM-testable.
 2. Windows-box Pixel runbook (`docs/18`, `docs/22` §4): `verify.ps1`,
    Pixels 0–2, PNG artifacts plus transcripts.
 3. Lavapipe Step 3: the only runtime ever feasible without real hardware.
    Unblocks frame pool 2C.
-4. Phase 3 Metal, then Phase 5 hardening (native audio, libass subs,
-   NVDEC, HDR), then 1.0 freeze per `docs/11-abi-blueprints.md` Part 2.
-5. License follow-ups (`docs/26`): LGPL source pin, CI buildconf gate,
-   `docs/03` dev-build label, embedder notice.
+4. Box proofs for landed code (audible audio, libass raster, NVDEC driver run, HDR),
+   then 1.0 freeze per `docs/11-abi-blueprints.md` Part 2.
+5. License tail (`docs/26`): flip the CI gate to enforce mode once the LGPL source builds.
 
 ## Do NOT do in this VM
 

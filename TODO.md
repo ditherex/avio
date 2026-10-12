@@ -4,6 +4,17 @@
 
 ## DONE-checked (proof in parentheses)
 
+- [x] Wave 2026-10-12d (native audio real + libass-real + negotiation +
+  wasapi + boxproof): PipeWire/AUHAL real backends + selection, hand FFI
+  `AssSubtitleRenderer`, CUDA/VT negotiation + crop sources + geometry
+  getters, WASAPI backend, runbook + lavapipe CI — full matrix green.
+- [x] Wave 2026-10-12c (Tier-1 completion: D3D wiring + VT lock + NVDEC
+  copy + present Surface): all Tier-1 arms code-landed headless.
+- [x] Wave 2026-10-12b (soundness + VAAPI Part 1 + license CI + lint):
+  panic contract, readback arm, LGPL pin + gate + notice, 43 hard → 0.
+- [x] License posture outcomes (`docs/26:105-130` + `docs/27`): LGPL pin,
+  buildconf gate (report mode), dev-build label, embedder notice.
+
 - [x] Agent-ready system (`docs/23-agent-ready-system.md`): root `AGENTS.md`
   Strict rewrite (lint 0) + `CLAUDE.md` import file + re-indexed
   `docs/README.md` + vendored `ste-lint.py` + CI `docs-lint` job — landed.
@@ -35,89 +46,30 @@
 
 ## IN PROGRESS
 
-- Native audio real (`agent/native-audio-real`) MERGED locally (push
-  queued): PipeWire real (`pipewire` 0.10, `pipewire-output`) + AUHAL
-  real (objc2-audio 0.3.2, `auhal-output`, darwin check 0) + selection
-  wiring (AUHAL→PipeWire→WASAPI→cpal→Null, bounded probes). pipewire
-  feature needs system libpipewire (absent here, recorded). Matrix
-  451/451 + darwin/msvc zero.
-- libass-real (`agent/libass-real`) MERGED locally (push queued):
-  hand-declared minimal FFI (no new crate — crates.io libass-sys stale)
-  + `AssSubtitleRenderer` + 17 headless tests + 3 box-gated raster tests.
-  Feature link needs system libass (absent here, recorded).
-- Known flake (unrelated, filed 2026-10-12): full-feature `engine-ffi`
+- Known flake (filed 2026-10-12): full-feature `engine-ffi`
   `--lib` stalls 60s+ in `stream_load_dispatch_reaches_the_handler`
   (custom-protocol dispatch); outside CI's headless matrix. Investigate
   separately from the coalesce-seeks flake.
-- Wave 2026-10-12c (negotiation + wasapi, merged locally, PUSH QUEUED):
-  CUDA/VT negotiation arms + crop/rotation sources + 6 geometry getters
-  (header regen, no break) + WASAPI shared+exclusive backend (msvc 0,
-  box-gated audible proof). Matrix 418/418 + C 10/10. Branches
-  `agent/negotiation`, `agent/wasapi` merge locally, push when auth returns.
-- Wave 2026-10-12b (audio/subs, coordinator-merged locally, PUSH QUEUED
-  on token): pipewire stub + auhal stub (both wired, darwin cross-check
-  exit 0 for auhal) + subtitle plumbing (trait/null/queue/blend) +
-  boxproof (`docs/18` executable runbook + lavapipe CI job, 0 hard).
-  Matrix 411/411. Branches `agent/pipewire-stub`, `agent/auhal-stub`,
-  `agent/subtitles-plumbing` merge locally, push when auth returns.
-- Wasapi/negotiation/boxproof relaunched after the restart killed their
-  sessions (worktrees were clean). Running now.
 - Audio pump (`agent/audio-pump`) MERGED: `AudioPump` (decode-thread
   driven, S10 zero-deviation, bounded drain, EOF tail drain) + session
   wiring (select/feed/delay→AvSync/reset-on-seek) + video-only degrade.
-  Follow-up filed: `engine_audio_delay` extern for the ≤40ms assertion.
-- Tier-1 NVDEC/CUDA follow-up, PART 1 MERGED (`agent/nvdec-decode-arm`):
-  CUDA extraction arm + `NvdecFrameLayout` sidecar (variant ungrown to
-  protect interop destructuring); CUDA fmt-117 software-shadow bug fixed.
-  PART 2 (decode-owned): `get_format_cuda` negotiation arm — extract is
-  reachable only once negotiation selects CUDA.
-- Tier-1 step 5 (`agent/tier1-d3d-staging`) MERGED: `readback_d3d11va_to_cpu`
-  (staging texture + copy + Map + row-copy → `CpuFrame`, NV12/P010 gates,
-  1088-row crop handled) + `should_stage_after_import_error` classifier +
-  16 Windows-gated tests. Wiring into `render_frame` is the sequenced
-  follow-up (ffi-owned). Matrix 341/341.
-- Mode-A gaps MERGED (`agent/mode-a`): requirements query (D3D11/Vulkan,
-  D3D12/Metal deferred), wrap entries (fail-closed), sync tie + rules,
-  color getters (crop/rotation deferred, no source). Matrix 341/341.
-- Tier-1 Part 2 (`agent/tier1-part2`) MERGED — see item 29. Mode-A ran
-  after it as the sole `ffi/src/lib.rs` writer.
-- Wave 2026-10-12 (4 parallel, all green at merge): FFI soundness
-  (`agent/ffi-soundness`: panic contract over 65 externs + seek/EOF/Send/
-  validation/union-init, C harness 10/10) + Tier-1 VAAPI arm Part 1
-  (`agent/tier1-vaapi`: `readback_vaapi_to_cpu` + 14 tests) + license CI
-  follow-ups (`agent/license-ci`: LGPL pin + buildconf gate + taint
-  label + `docs/27`) + lint adoption (`agent/lint-deltas`: 43 hard → 0).
-  All merged, branches deleted. Matrix at merge: 325/325 + C 10/10.
-- Tier-1 Part 2 (`agent/tier1-part2`, worktree `../avio-tier1b`):
-  per-frame fallback in `render_vaapi` + probing slot + §10.4/10.5 tests.
-  Spec delivered by Part 1. Merges after review.
-- Mode-A gaps queued after Part 2 (both need `ffi/src/lib.rs`):
-  requirements query → device import → sync contract → color getters.
-- License posture (`agent/license-posture`) MERGED: dev FFmpeg is
-  GPLv3-effective (buildconf verified), dynamic link verified three ways,
-  rule recorded in `docs/04` (LGPL-only FFmpeg for distributed builds, no
-  relicense). Open checks: pin LGPL source, CI buildconf gate, `docs/03`
-  dev-build label, embedder notice.
 - Windows setup: `agent/windows-setup` MERGED (build + `run.ps1` C matrix 470/472, accounting resolved via the `eof.c` pipe branch).
 - D3D11 full path code-complete on main (Tracks A+B+C+D + `playback.rs`
   present-tail follow-up; matrix green — see `docs/02` items 22–23).
   Next: Windows-box Pixel 0/1/2 runbook — `verify.ps1`, `d3d11_window`
   Pixel-0 run, Pixel-1 SW-upload + Pixel-2 zero-copy runs with
   `--features d3d11,engine-interop/windows-d3d11va-d3d`, PNG artifacts +
-  transcripts, debug-layer log. Deferred (designed, not started):
-  demux-audio pump feeding `open_default_backend` (no dead objects wired).
-- Branch hygiene 2026-10-11: all agent branches verified merged/contained and deleted — only `main` remains locally and on remote; workspace-root zips removed (copies in `attached_assets/`).
-- Tier-1 next (`docs/14` steps 3–4): VAAPI readback arm (`interop/src/linux_vaapi_vulkan.rs` + per-frame fallback in `ffi/src/playback.rs`) → probing middle slot (`ffi/src/lib.rs`). Steps 5–7 OS-gated after.
+  transcripts, debug-layer log.
 - Claim via `.github/ISSUE_TEMPLATE/agent-task.md` before starting new work.
 
 ## NEXT (in order)
 
-1. **FFI soundness hardening (own branch, own review — NOT inside setup slices).** Reviewer findings from the Windows-setup wave, verified headline first: `ffi/src/lib.rs:13` documents panic-catching but `ffi/` has zero `catch_unwind` (only two in `decode/src/demux.rs`); since Rust 1.81 escape aborts the host and profiles keep default unwind, `catch_unwind` works once added — never set `panic = "abort"` without revisiting the contract; `engine_seek`/`engine_wait_event` need finite-and-range validation (`Duration::from_secs_f64` panics on NaN/negative/INF); zero-initialize the event union; `handle_seek_flush` drain may swallow `EndOfStream` (seek-near-EOF parks in Playing); `unsafe impl Send for OutputFrame` SAFETY comment false on `SendError` path; 63/64 event-union bytes uninitialized per `wait_event`; `engine_create` ignores backend/device args (stale Phase-0 TODO). Order: panic contract first (soundness), then EOF-swallow + Send, then the rest. Gating flake FIXED: `core/src/sync.rs` live-clock asserts now use 5 ms bands (proven 5/5 + full workspace); CI Phase 4 unblocked on this item.
-2. **Tier-1 steps 3–4, `docs/14` (Linux, VM-testable)** — steps 1–2 DONE (merged): `CpuFrame` carrier → upload entry. Next: VAAPI readback (`interop/src/linux_vaapi_vulkan.rs` + per-frame fallback in `ffi/src/playback.rs`) → probing middle slot (`ffi/src/lib.rs`, `ffi/src/playback.rs`). Headless tests per `14` §10.3–10.5.
-3. **Test-ledger leftovers, `docs/17`** — DONE this wave (`agent/lang`: file-form `core/tests/mpv_ports_language.rs` + audio rewire; `agent/ledger`: README row-4 note + `run.sh` §3b matrix, full C matrix 10/10 green). No open ledger file work.
-4. **Tier-1 rows, `docs/14` steps 5–7 (OS-gated, parallel)** — D3D staging (`interop/src/windows_d3d11va_d3d.rs`), VT lock (`interop/src/macos_videotoolbox_metal.rs`), NVDEC copy (`interop/src/linux_nvdec_vulkan.rs`). One row per agent, each with its `gpu-*` backend owner.
+1. **FFI soundness — DONE** (panic guard over all externs, float saturation, union zero-init, EOS-safe flush, Send comment, create-args audit. C 10/10).
+2. **Tier-1 tails (docs/14 step 8 + wiring follow-ups)** — lavapipe loop plus `render_frame` wiring tails. VM-testable.
+3. **Tier-1 box proofs (D3D staging, VT lock, NVDEC copy)** — code landed headless. Driver runs stay box-gated.
+4. **`engine_audio_delay` extern** — filed follow-up for the ≤40 ms A/V-sync assertion. Additive, VM-doable.
 5. **Lavapipe runtime validation (`docs/05-next-steps.md` Step 3)** — needs a machine with a software-Vulkan ICD; unblocks frame-pool 2C. One-agent-sized, hardware-gated.
-6. **Platform backends (Phases 3–4)** — Metal present (`gpu-metal/`), D3D present (`gpu-d3d/`), then Phase 2 compositor wiring on real hardware. One backend per agent.
+6. **Platform backends** — Metal present (`gpu-metal/`), then Phase 2 compositor wiring on real hardware. One backend per agent. (D3D present landed.)
 7. **1.0 freeze** — criteria in `docs/11-abi-blueprints.md` Part 1 (stable shape ×2 releases, ≥2 platforms, no headless-testable gaps, frozen errors, compositor consumer builds). Coordinator-owned.
 
 ## NEVER (per `docs/04-decisions.md` — reopen there with new evidence, not in code)

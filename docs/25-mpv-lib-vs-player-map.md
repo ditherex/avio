@@ -12,7 +12,7 @@ player side. This doc maps every mpv top-level dir to one stance. Stances:
 
 | mpv path | avio stance |
 |---|---|
-| `include/mpv/client.h` | MIRROR through S1–S10 + chapter/track (ABI 0.7). Render part diverged on purpose. Gaps: per-frame getters, requirements query. |
+| `include/mpv/client.h` | MIRROR through S1–S10 + chapter/track (ABI 0.7). Render part diverged on purpose. Per-frame getters and D3D11/Vulkan queries landed. D3D12/Metal queries stay deferred. |
 | `include/mpv/stream_cb.h` | MIRROR (S12b read-only registry). |
 | `include/mpv/render.h`, `render_gl.h` | DIVERGED. Stock render API is OpenGL plus software only. Avio exports every backend instead (D3D11 now, rest per phase). |
 | `player/client.c` | PORT the handle semantics (replies, userdata, lifecycle). Never the file. |

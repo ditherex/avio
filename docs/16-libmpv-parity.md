@@ -37,7 +37,7 @@ The brief's pre-counts were close but not exact. Verified numbers govern:
 | `render.h` params | 25 | **25** ✓ = 21 enum values (`INVALID=0` … `SW_POINTER=20`, `:176–424`) + 1 alias macro (`DRM_OSD_SIZE`, `:431`) + 2 API-type strings (`OPENGL`/`SW`, `:468/470`) + 1 update flag (`UPDATE_FRAME`) | §1c |
 | `render_gl.h` exports | 0 | **0** ✓ (5 structs only: `init_params`/`fbo`/`drm_params`/`drm_draw_surface_size`/`drm_params_v2`, `:106–199`) | §1d |
 | `stream_cb.h` exports | 1 | **1** ✓ (`mpv_stream_cb_add_ro`, `:233`) | §1e |
-| Ours: exported symbols | 39 `engine_*` | **35 `#[no_mangle]` items = 34 extern fns + `ENGINE_API_VERSION`** (`ffi/src/lib.rs:47,822–2048`); 9 `ENGINE_EVENT_*` ✓; 14 `ENGINE_PROPERTY_*` ✓ | §1f |
+| Ours: exported symbols | 39 `engine_*` | **81 `#[no_mangle]` items = 80 extern fns + `ENGINE_API_VERSION`** (`ffi/src/lib.rs`). 19 `ENGINE_EVENT_*`. 17 `ENGINE_PROPERTY_*`. | §1f |
 
 Roll-up of the 45 `client.h` functions: **40 COVERED** (15 at plan time +
 S1–S4's 7 + S5's 2 + S6's 2 + S7's 4 + S8's 1 + S9's 2 + S10's 6 + S12a's
@@ -137,7 +137,7 @@ mpv line = `../mpv/include/mpv/client.h`. Ours line = this repo at `4c69040`.
 | `QUEUE_OVERFLOW = 24` (:1367) | COVERED | `ENGINE_EVENT_QUEUE_OVERFLOW 7` (`engine.h:68`; `EventQueueOverflow`, `core/src/event.rs:49`) |
 | `HOOK = 25` (:1374) | COVERED | `ENGINE_EVENT_HOOK 14` (name + continuation id + userdata; 5 s auto-continue) |
 
-Event roll-up: 7 covered / 9 gap-planned / 3 out-of-scope = 19. ✓
+Event roll-up: 16 covered / 0 gap-planned / 3 out-of-scope = 19. ✓
 
 ---
 
@@ -539,7 +539,7 @@ this is the only item in the doc that is closed without a reopen hook.
 - [x] S8 lifecycle/reconfig + OSD (`playback.rs` push sites + `playlist.c` extension).
 - [x] §3 decision entries for S9/S10/S12a/S12b (all four gates landed in `04-decisions.md` 2026-10-10).
 - [x] S9 hooks + S10 async + S12a log tap + S12b custom protocols (all landed; S11 when (a)–(d) hold).
-- [ ] Each slice: §7-style verification matrix green
+- [x] Each slice: §7-style verification matrix green
       (`cargo check --workspace --no-default-features`,
       `--all-targets`, `cargo test --workspace --no-default-features`,
       full-feature baseline check, `ffi/tests/c/run.sh` ALL GREEN,

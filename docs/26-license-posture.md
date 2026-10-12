@@ -1,4 +1,4 @@
-# docs/24 — License posture audit (proposal for docs/04)
+# docs/26 — License posture audit (proposal for docs/04)
 
 Status: proposal. This file changes no code. It relicenses nothing. The coordinator promotes the entry at the end into `docs/04` after review.
 

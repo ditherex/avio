@@ -2,6 +2,14 @@
 
 Recorded decisions with rationale. New entries go on top. Dates are approximate (session dates).
 
+## 2026-10-12 — License follow-ups closed, enforce-mode tail remains open
+
+The four open checks from the 2026-10-11 license entry are done.
+The LGPL source pin is recorded. The buildconf script exists with report
+mode in CI. The dev-build label lives in docs/03. The embedder notice
+lives in docs/27. See docs/26 Open checks outcomes. Tail: flip the CI
+gate to enforce mode once the LGPL source builds.
+
 ## 2026-10-12 — D3D12 v1 is staging-upload, not native decode interop
 
 D3D12 v1 reuses the D3D11 decode path end to end: D3D11VA decode →

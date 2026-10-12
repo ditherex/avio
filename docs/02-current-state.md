@@ -51,17 +51,17 @@ and `cargo test --workspace --no-default-features`.
 | Item | Status |
 |---|---|
 | GPU runtime (Vulkan device, libplacebo pipeline, swapchain, present) | Compiles; never executed — headless VM, no GPU, no software-Vulkan ICD |
-| Interop matrix | 1/5 rows real code: VAAPI→Vulkan compiles; NVDEC, D3D11VA×2, VideoToolbox are skeletons (Phases 3–5) |
+| Interop matrix | Import: 2 rows compile (VAAPI→Vulkan, D3D11VA→D3D11). Readback: 4 arms landed headless (VAAPI, D3D staging, VT lock, NVDEC copy). D3D11VA→Vulkan stays a stub. Runtime stays unverified. |
 | Zero-copy decode→GPU and GPU→UI handoff | DESIGNED/COMPILE; runtime-unverified |
 | Frame-pool reuse | NOT STARTED (hardware-gated — needs runnable libplacebo, Step 2C) |
 | On-screen playback / present loop | Impossible in this VM |
-| Platform audio backends (PipeWire/WASAPI/AUHAL) | Not coded (Phase 5, hardware-gated) |
-| Subtitle rendering | DESIGNED (`10-subtitle-design.md`, libass via FFI); not implemented (Phase 5) |
+| Platform audio backends (PipeWire/WASAPI/AUHAL) | Real code landed with selection wiring. Contract tests green. Audible proof stays box-gated. |
+| Subtitle rendering | Plumbing plus `AssSubtitleRenderer` landed headless. Raster proof stays box-gated. |
 | Write-side property API, command dispatch | DONE (ABI 0.5) |
 | Typed property values, string properties | DONE (ABI 0.6) |
-| macOS/Metal + Windows/D3D | Skeletons (Phases 3–4) |
-| Tier-1 fallback (HW→readback→upload arm per interop row) | PARTIAL (steps 1–2 DONE, headless-verified: `CpuFrame` carrier + `HwFrame::to_cpu_frame` in `decode/src/hw_frame.rs`/`decoder.rs`; `render_software_upload` + `engine_pl_upload_sw_frame` shim + shared render tail in `render/`; full spec `docs/14-tier1-fallback-design.md`; probing + readback arms pending) |
-| Tier-2 path (SW decode→upload) | PARTIAL (`HwFrame::Software` + `to_cpu_frame` + `render_software_upload` exist, headless-tested; lavapipe/full-loop runtime-unverified) |
+| macOS/Metal + Windows/D3D | D3D11 path is code-complete on main. Present tail and converter landed. Metal stays a stub. Box pixels stay pending. |
+| Tier-1 fallback (HW→readback→upload arm per interop row) | PARTIAL (steps 1–7 code-landed headless: carrier, upload, VAAPI readback, probing cache, D3D staging, VT lock, NVDEC copy; lavapipe loop and wiring tails pending; full spec `docs/14-tier1-fallback-design.md`) |
+| Tier-2 path (SW decode→upload) | PARTIAL (`HwFrame::Software` + `to_cpu_frame` + `render_software_upload` exist, headless-tested; lavapipe and full-loop runtime stay unverified) |
 
 ## Known debt
 
@@ -85,12 +85,9 @@ and `cargo test --workspace --no-default-features`.
 - **Doc-layout drift:** the workspace was flattened (crates live at the repo
   root, not under `engine/`); older archive docs still use the `engine/`
   prefix and `attached_assets/mpv` — treat `../mpv/` as the reference path.
-- **Load-flake (pre-existing, 2026-10):** `ffi::playback::session_coalesces_rapid_seeks`
-  has a 5 s wall-clock deadline and FAILS under full-workspace parallel test
-  load (verified identical failure on `main` without 0.7 code — not a 0.7
-  regression). Passes in isolation and in per-crate runs (35/35). Mitigation:
-  run `cargo test -p engine-ffi` separately, or raise/quench the deadline;
-  recorded for a hardening pass, not fixed in 0.7.
+- **Seek-flake fixed (2026-10):** `ffi::playback::session_coalesces_rapid_seeks`
+  now uses a thread rendezvous with a 120 s failsafe. It survives parallel load.
+  Run per-crate suites for signal. Run the full workspace for proof.
 
 ## 2026-08 work history (one line per slice)
 
@@ -278,20 +275,20 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     path). Rule in `docs/04`: distributed builds need LGPL-only FFmpeg
     over dynamic link; dev build is non-distributable; no relicense.
     Open: LGPL source pin, CI gate, `docs/03` label, embedder notice.
-27. mpv library-vs-player map (`docs/25`, coordinator): every mpv dir
+26. mpv library-vs-player map (`docs/25`, coordinator): every mpv dir
     ruled MIRROR (contract), PORT (oracle→Rust), REF (facts), or OUT
     (player side, never). Superpowered deltas restated (all-APIs export,
     dual-mode, typed ABI, reported fallbacks, multi-instance, headless).
     Side-door rule: no OUT item returns via example, helper, or
     "temporary" port without a `docs/04` entry first.
-28. Docs consolidation (2026-10-11, coordinator): ABI blueprints 11+12+15
+27. Docs consolidation (2026-10-11, coordinator): ABI blueprints 11+12+15
     merged to `docs/11-abi-blueprints.md`; ledger 17 merged into `docs/16`;
     D3D11 plans 19+21 merged into `docs/22` as history; license audit
     renamed `docs/24` → `docs/26` (collision fix); spec pack archived to
     `archive/spec-2026-10-11` (zero inbound refs); `docs/05` rewritten as
     a pointer (old edition called landed ABI work current). 32 active
     docs down to 21. All inbound refs retargeted and verified zero.
-29. VM-doable wave 2026-10-12 (coordinator): soundness (panic contract
+28. VM-doable wave 2026-10-12 (coordinator): soundness (panic contract
     over 65 externs + 6 more findings, C 10/10), Tier-1 Part 1 (readback
     arm) + Part 2 (fallback + probing, 3 reasoned deviations), license CI
     (LGPL pin + gate + notice), lint adoption (43 hard → 0), Mode-A gaps
@@ -301,7 +298,7 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     this session, both recovered via `bootstrap.sh`; toolchain reinstalls
     wipe the msvc target component (re-add documented in
     `gpu-d3d/AGENTS.md`).
-30. Tier-1 step 5 merged (`agent/tier1-d3d-staging`): D3D staging readback
+29. Tier-1 step 5 merged (`agent/tier1-d3d-staging`): D3D staging readback
     arm beside the native path (lock → borrow → GetDesc → gate → staging
     copy → blocking Map → row-copy → Unmap, surface never pooled) +
     fallthrough classifier (stages on share/format/other failures, never
@@ -310,7 +307,7 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     target-gated; Linux suite unchanged), feature-enabled msvc check
     needs the box (ffmpeg sysroot), `render_frame` wiring is sequenced
     follow-up.
-26. Dual-mode merged (`agent/dual-mode`): `docs/24-dual-mode-design.md`
+30. Dual-mode merged (`agent/dual-mode`): `docs/24-dual-mode-design.md`
     (mpv windowing oracle cites; Mode-A gaps: requirements query, device
     import beyond D3D11, sync contract, color contract) +
     `present/src/window.rs` (`BorrowedWindow` from any toolkit handle +

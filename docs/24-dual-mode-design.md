@@ -52,21 +52,21 @@ Mode A means the embedder owns the device and the target. The engine exposes eve
 | Vulkan | Name only (`VkImage`) | Stub (pointer ignored) | Pair-based surface only |
 | Metal | Name only (`MTLTexture`) | Stub | Stub |
 
-### 2.2 Requirements query: missing on all four backends
+### 2.2 Requirements query: D3D11 and Vulkan landed
 
-The engine never tells the embedder what it needs before device creation. The list includes D3D11 creation flags, format support gates, the feature-level floor, the Vulkan surface extensions, and the Metal pixel formats. Today the embedder guesses and `engine_create` fails late. Follow-up: one query entry per backend. It runs before device creation.
+The engine never tells the embedder what it needs before device creation. The list includes D3D11 creation flags, format support gates, the feature-level floor, the Vulkan surface extensions, and the Metal pixel formats. D3D11 and Vulkan publish their needs. D3D12 and Metal stay silent. Follow-up: one query entry per backend. It runs before device creation. D3D11 and Vulkan queries exist. D3D12 and Metal queries stay deferred. They had no source.
 
-### 2.3 Embedder-device import: D3D11 only
+### 2.3 Embedder-device import: all four entries exist
 
-`engine_create` wraps an embedder D3D11 device with an added reference. It rejects single-threaded devices. It probes video support at create time. Vulkan, D3D12, and Metal keep the stub path. `engine_create` ignores the pointer outside the D3D11 arm. Follow-up: one wrap entry per backend with the same reject-early shape.
+`engine_create` wraps an embedder D3D11 device with an added reference. It rejects single-threaded devices. It probes video support at create time. Vulkan, D3D12, and Metal reject early with diagnostics. Only D3D11 wraps a live device. Follow-up: one wrap entry per backend with the same reject-early shape. D3D11 wraps a live device. Vulkan, D3D12, and Metal entries reject early with a fail-closed shape.
 
-### 2.4 Sync contract: partial
+### 2.4 Sync contract: rules written, runs pending
 
-Vulkan semaphore plumbing exists, but no hardware run proves it. D3D11 follows the single-device rule. One shared device orders all work. `Present` stays thread-safe. No fence appears. D3D12 and Metal state no rule. The frames-in-flight bound still needs a tie to the pool formula on every backend. Follow-up: write the per-backend rule down before hardware runs.
+Vulkan semaphore plumbing exists, but no hardware run proves it. D3D11 follows the single-device rule. One shared device orders all work. `Present` stays thread-safe. No fence appears. D3D12 and Metal state no rule. Frames-in-flight ties landed with the pool formula. Follow-up: write the per-backend rule down before hardware runs. Vulkan plumbing and the D3D11 single-device rule stand. Frames-in-flight ties landed with the pool formula. Hardware runs stay pending.
 
-### 2.5 Color contract: missing on all four backends
+### 2.5 Color contract: per-frame getters landed
 
-Frames carry width, height, PTS, and (D3D11 only) slice plus format. No frame carries color metadata. No transfer, no primaries, no matrix, no range, no crop, no rotation. The embedder cannot sample the texture with confidence today. `docs/19` §6 names the additive per-frame getters as the next step. Follow-up: add them beside `engine_frame_subresource` with no layout break.
+Frames carry width, height, PTS, slice, format, color, crop, rotation, and flip. The transfer, primaries, matrix, and range getters landed beside the geometry getters. `docs/22` §6 names the remaining per-frame work. Follow-up: add them beside `engine_frame_subresource` with no layout break. Color, crop, rotation, and flip getters sit beside `engine_frame_subresource`. No layout broke.
 
 ## 3. Mode-B design
 

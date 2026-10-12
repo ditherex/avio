@@ -39,11 +39,11 @@ code, compile/link-verified only · **DESIGNED** = architecture fixed, not coded
 
 | Row | Status | Where |
 |---|---|---|
-| VAAPI → Vulkan (`VASurfaceID`→DRM fd→`VK_EXT_external_memory_dma_buf`) | **COMPILE** | `interop/src/linux_vaapi_vulkan.rs` (488 ln) — never runtime-validated |
-| NVDEC → Vulkan (CUDA ext-memory fast path) | **NOT STARTED** | skeleton (Phase 5) |
-| D3D11VA → D3D11/D3D12 (native) | **COMPILE (code-complete)** | device + swapchain + D3dFrame + zero-copy import + get_format/wrap + converter + render arm + present externs; box run (Pixels) pending |
-| D3D11VA → Vulkan (NT shared handle) | **NOT STARTED** | skeleton (Phase 4) |
-| VideoToolbox → Metal (CVPixelBuffer→IOSurface→MTLTexture) | **NOT STARTED** | skeleton (Phase 3) |
+| VAAPI → Vulkan (`VASurfaceID`→DRM fd→`VK_EXT_external_memory_dma_buf`) | **COMPILE + Tier-1 PARTIAL** | Import path compiles. Readback arm `readback_vaapi_to_cpu` landed with headless tests. Per-frame fallback runs in `render_vaapi`. Runtime stays unverified. |
+| NVDEC → Vulkan (CUDA ext-memory fast path) | **PARTIAL** | Import stays a stub. Copy arm `readback_nvdec_to_cpu` landed. CUDA extraction arm and layout sidecar landed. Negotiation arm landed. Driver run stays box-gated. |
+| D3D11VA → D3D11/D3D12 (native) | **CODE-COMPLETE + Tier-1 PARTIAL** | Device, swapchain, D3dFrame, import, converter, render arm, and present externs landed. Staging readback arm and classifier landed. `render_frame` wiring and box pixels stay pending. |
+| D3D11VA → Vulkan (NT shared handle) | **NOT STARTED** | Stub only. No change. |
+| VideoToolbox → Metal (CVPixelBuffer→IOSurface→MTLTexture) | **PARTIAL** | Import stays a stub. Lock arm `readback_videotoolbox_to_cpu` landed. Link-time and Mac compile checks stay box-gated. |
 
 ## §6 — Render pipeline
 
@@ -63,8 +63,8 @@ code, compile/link-verified only · **DESIGNED** = architecture fixed, not coded
 | 4 — Windows/D3D | **CODE-COMPLETE (box run pending)** | Tracks A+B+C+D + present tail merged; Pixels 0–2 + audible-audio proof need the Windows box (`verify.ps1` + PNG runbook) |
 | 5 — NVDEC fast path | NOT STARTED | |
 | 5 — HDR pass-through correctness | **COMPILE** | AV→PL colour mapping verified vs mpv; tone-mapping runtime-unverified |
-| 5 — Subtitle rendering | **DESIGNED** | `docs/10-subtitle-design.md` (libass lifecycle, render-thread ownership, BGRA overlay); no code yet |
-| 5 — Audio pipeline | **PARTIAL** | `audio/` crate landed: `AudioBackend` trait + `NullBackend` + negotiation types (headless-tested); A/V sync core (`core/sync.rs`: PTS-ordered FIFO + delay→clock correction) headless-tested; platform backends (WASAPI/AUHAL/PipeWire) not coded — `docs/08-audio-design.md`; interim 2026-10: `cpal` 0.18 + `rubato` 5 DONE (`cpal-output`, default off, 21+1 tests green headless); native still Phase 5 |
+| 5 — Subtitle rendering | **PARTIAL** | Design stands. Plumbing (trait, null, queue, blend) landed with 11 tests. `AssSubtitleRenderer` landed with 17 headless tests. Raster tests and system libass link stay box-gated. |
+| 5 — Audio pipeline | **PARTIAL** | Core, `cpal` interim, pump, and selection wiring landed and headless-tested. PipeWire, AUHAL, and WASAPI backends landed as real code. Audible proof stays box-gated. `engine_audio_delay` stays a filed follow-up. |
 | 5 — Seeking edge cases | MOSTLY DONE | clamp, coalesce, clock-freeze, EOF deferral, post-EOF resume |
 | 5 — Format coverage | **DONE (headless)** | `decode/tests/format_coverage.rs`: h264/mpeg4/vp8/vp9/av1 decode+seek matrix (3 tests, 6 codecs) |
 | 6 — API stabilization (freeze 1.0) | NOT STARTED | currently 0.7; roadmap 0.5→1.0 in `docs/11-abi-blueprints.md` (Part 1) |
@@ -96,7 +96,7 @@ code, compile/link-verified only · **DESIGNED** = architecture fixed, not coded
 | Item | Status |
 |---|---|
 | Zero-copy decode→GPU and GPU→UI | DESIGNED/COMPILE; runtime-unverified |
-| Tier-1 fallback (HW→readback→upload) + per-codec probing | PARTIAL — `docs/14-tier1-fallback-design.md` steps 1–2 DONE (headless-verified `CpuFrame` + upload entry, §10.1/§10.2 green); steps 3–8 pending |
+| Tier-1 fallback (HW→readback→upload) + per-codec probing | PARTIAL — Steps 1–7 code-landed headless (carrier, upload, VAAPI readback, probing cache, D3D staging, VT lock, NVDEC copy). Step 8 lavapipe loop and `render_frame` wiring tails stay pending. Box runs stay pending. |
 | Principle 6 ("two platforms prove the architecture first") | respected (D3D last) — but **0** platforms runtime-proven yet |
 | Frame-pool reuse (Step 2C) | NOT STARTED — hardware-gated (needs runnable libplacebo) |
 | A/V sync (audio buffer by PTS + delay→clock correction) | DONE (headless) | `core/sync.rs` (`PtsQueue`/`AvSync`) + `audio/tests/av_sync_roundtrip.rs` |
