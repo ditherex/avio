@@ -1,6 +1,6 @@
 # `gpu-d3d/` — engine-gpu-d3d (Windows backend, Phase 4 in progress)
 
-D3D11/D3D12 device + DXGI swapchain; exports `ID3D12Resource*` / `ID3D11Texture2D*`. Device creation merged (docs/19 step 1a); swapchain/interop pending. Plan: `docs/22-d3d11-full-path-plan.md`; machine plan: `docs/archive/11-windows-workstation.md`.
+D3D11/D3D12 device + DXGI swapchain. Exports `ID3D12Resource*` / `ID3D11Texture2D*`. Device creation merged (docs/19 step 1a). Swapchain/interop pending. Plan: `docs/22-d3d11-full-path-plan.md`. Machine plan: `docs/archive/11-windows-workstation.md`.
 
 ## Commands (from repo root)
 
@@ -15,13 +15,13 @@ cargo check -p engine-gpu-d3d --features d3d11 --target x86_64-pc-windows-msvc
 
 ## Boundaries
 
-- One backend per agent with `gpu-vulkan/` + `gpu-metal/` (`docs/13-parallel-agents.md`); prefer the same owner as the two `interop/src/windows_*.rs` rows.
+- One backend per agent with `gpu-vulkan/` + `gpu-metal/` (`docs/13-parallel-agents.md`). Prefer the same owner as the two `interop/src/windows_*.rs` rows.
 - D3D11VA→D3D12 readback goes through the D3D11 staging texture — no D3D12 readback heap in v1 (`docs/14` §4b).
-- Windows is last by design (messiest interop; D3D-last per `docs/09-master-plan-status.md` Principle 6 row).
+- Windows is last by design (messiest interop. D3D-last per `docs/09-master-plan-status.md` Principle 6 row).
 
 ## Do NOT do here
 
-- Validate on Linux — no D3D runtime here; compile-level only.
+- Validate on Linux — no D3D runtime here. Compile-level only.
 - Hand-write DXGI/D3D bindings — `windows-rs` owns them.
 - Write D3D11/DXGI code from memory, from headers, or from the crate alone.
   Workflow is **crate → plan → probe → code** (`docs/20` Part 7): the crate
