@@ -35,10 +35,18 @@
 
 ## IN PROGRESS
 
-- Dual-mode (`agent/dual-mode`) MERGED: `docs/24-dual-mode-design.md`
-  (Mode-A gap list: requirements query, device import, sync contract,
-  color contract) + `present/src/window.rs` (`BorrowedWindow` + 3 tests)
-  + `d3d11_window.rs` rewire. Library still never creates windows.
+- Wave 2026-10-12 (4 parallel, all green at merge): FFI soundness
+  (`agent/ffi-soundness`: panic contract over 65 externs + seek/EOF/Send/
+  validation/union-init, C harness 10/10) + Tier-1 VAAPI arm Part 1
+  (`agent/tier1-vaapi`: `readback_vaapi_to_cpu` + 14 tests) + license CI
+  follow-ups (`agent/license-ci`: LGPL pin + buildconf gate + taint
+  label + `docs/27`) + lint adoption (`agent/lint-deltas`: 43 hard → 0).
+  All merged, branches deleted. Matrix at merge: 325/325 + C 10/10.
+- Tier-1 Part 2 (`agent/tier1-part2`, worktree `../avio-tier1b`):
+  per-frame fallback in `render_vaapi` + probing slot + §10.4/10.5 tests.
+  Spec delivered by Part 1. Merges after review.
+- Mode-A gaps queued after Part 2 (both need `ffi/src/lib.rs`):
+  requirements query → device import → sync contract → color getters.
 - License posture (`agent/license-posture`) MERGED: dev FFmpeg is
   GPLv3-effective (buildconf verified), dynamic link verified three ways,
   rule recorded in `docs/04` (LGPL-only FFmpeg for distributed builds, no
