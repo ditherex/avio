@@ -361,3 +361,14 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     failure was environmental (degraded post-reset lib dirs), fixed by
     hardening `setup-cargo-config.sh` (out-fallback queries + runtime
     lib dirs) — code was never at fault.
+38. Vulkan follow-up merged (`agent/vulkan-followup`, coordinator-merged):
+    `VulkanDevice::wrap_external` (embedder-owned instance/physical/
+    device adopt, D3D AddRef-rule analogue with disclosed no-teardown
+    Drop, `owned` flag; FFI wiring left to the Mode-A owner) + win32
+    ext-function loader/accessor (cfg-windows, Linux codegen untouched)
+    + `InvalidExternalHandle` error variant. gpu-vulkan 10/10 stub +
+    12/12 vulkan-feature tests; msvc cross-checks green. P010 Vulkan
+    format settled as G10X6 (tree-consistent with the VAAPI Tier-0
+    `drm_fourcc_to_vk_format` mapping; the G16 view alternative stays a
+    box-probe note, not a second path). Box-gated: live-handle wrap,
+    win32 loader on hardware, NT msvc compile (ffmpeg sysroot gate).

@@ -46,6 +46,14 @@
 
 ## IN PROGRESS
 
+- Vulkan follow-up (`agent/vulkan-followup`) MERGED: `wrap_external`
+  (embedder-owned Vulkan device adopt, disclosed no-teardown Drop) +
+  win32 ext loader/accessor + `InvalidExternalHandle`. FFI wiring
+  (`engine_create` surface for wrap) left to the Mode-A owner.
+  P010 Vulkan format settled G10X6 (VAAPI Tier-0 mapping is the
+  tree standard). Box-gated remainder: live-handle wrap proof, NT
+  import pixels + debug-layer log, NVDEC import compare, staged-upload
+  pixels + validation layers, lavapipe Tier-2 loop.
 - Three-way wave MERGED (Anvil + Vulcan + Facade, coordinator-merged):
   audio follow-ups, subtitle decode, CI tails, Vulkan upload, NVDEC/NT
   imports, `engine_audio_delay`. Matrix 485/485 + C 10/10. Only `main`
