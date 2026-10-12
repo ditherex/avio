@@ -54,6 +54,12 @@ pub enum GpuVulkanError {
     /// Memory allocation failed.
     #[error("memory allocation failed: {0}")]
     Allocation(String),
+
+    /// The CPU frame pixel format or dimensions are outside the upload
+    /// allowlist (v1: NV12/P010, nonzero even dimensions, strides covering
+    /// the row). The caller falls through to the next tier.
+    #[error("unsupported frame format for upload: {0}")]
+    UnsupportedFormat(String),
 }
 
 impl From<GpuVulkanError> for EngineError {
