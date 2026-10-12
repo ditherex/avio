@@ -17,6 +17,7 @@ pub mod surface;
 pub mod window;
 
 pub use presenter::Presenter;
+pub use surface::Surface;
 pub use window::BorrowedWindow;
 
 use thiserror::Error;
