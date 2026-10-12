@@ -40,6 +40,12 @@ PKG_CONFIG_PATH_FOR_TARGET = { value = "/nix/store/ac6zzp8z7sj0zc2njwmpv4acps028
 
 If another pkg-config-based dependency is ever added, use the same `[env]` pattern; do not append unrelated paths to this value.
 
+- **Post-reset trap:** if `setup-cargo-config.sh` runs while
+  `~/.nix-profile/bin` is still empty (profile not yet rematerialized), it
+  writes a degraded config with missing pc dirs. Re-run the script after
+  the profile returns, then re-verify with `pkg-config --modversion`
+  before trusting a green check.
+
 ## Native dependency versions (bumped 2026-08)
 
 Current pinned versions in the machine-bake (newest the `stable-25_05` channel ships):
