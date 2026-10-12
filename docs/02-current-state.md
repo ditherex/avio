@@ -301,6 +301,15 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     this session, both recovered via `bootstrap.sh`; toolchain reinstalls
     wipe the msvc target component (re-add documented in
     `gpu-d3d/AGENTS.md`).
+30. Tier-1 step 5 merged (`agent/tier1-d3d-staging`): D3D staging readback
+    arm beside the native path (lock → borrow → GetDesc → gate → staging
+    copy → blocking Map → row-copy → Unmap, surface never pooled) +
+    fallthrough classifier (stages on share/format/other failures, never
+    on type-mismatch/not-built) + Import mapping preserves
+    `UnsupportedFormat`. Caveats kept: tests Windows-gated (module is
+    target-gated; Linux suite unchanged), feature-enabled msvc check
+    needs the box (ffmpeg sysroot), `render_frame` wiring is sequenced
+    follow-up.
 26. Dual-mode merged (`agent/dual-mode`): `docs/24-dual-mode-design.md`
     (mpv windowing oracle cites; Mode-A gaps: requirements query, device
     import beyond D3D11, sync contract, color contract) +

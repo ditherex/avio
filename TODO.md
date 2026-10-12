@@ -35,6 +35,11 @@
 
 ## IN PROGRESS
 
+- Tier-1 step 5 (`agent/tier1-d3d-staging`) MERGED: `readback_d3d11va_to_cpu`
+  (staging texture + copy + Map + row-copy → `CpuFrame`, NV12/P010 gates,
+  1088-row crop handled) + `should_stage_after_import_error` classifier +
+  16 Windows-gated tests. Wiring into `render_frame` is the sequenced
+  follow-up (ffi-owned). Matrix 341/341.
 - Mode-A gaps MERGED (`agent/mode-a`): requirements query (D3D11/Vulkan,
   D3D12/Metal deferred), wrap entries (fail-closed), sync tie + rules,
   color getters (crop/rotation deferred, no source). Matrix 341/341.
