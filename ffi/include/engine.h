@@ -999,6 +999,23 @@ double engine_position(const struct engine_ctx *ctx);
 double engine_duration(const struct engine_ctx *ctx);
 
 /**
+ * Buffered audio in the sink in seconds, or -1.0 if no file is loaded or the
+ * file carries no audio.
+ *
+ * This is the `ao_get_delay` value (mpv `audio/out/buffer.c:295`): device
+ * delay from backend state (`:305`) plus queued samples over the sample rate
+ * (`:317`), clamped at zero (`:309`). It feeds the playing-PTS computation
+ * (`player/audio.c:624-629`: written PTS minus delay). It is NOT mpv's
+ * `audio-delay` user option (an A/V offset at `player/command.c:1952`) —
+ * this reports sink buffering only.
+ *
+ * The decode thread refreshes the shared cell on every `AudioPump::poll_delay`;
+ * a loaded-but-never-played file reports the last polled value (0.0 fresh at
+ * load). Null-safe (returns -1.0), same contract as [`engine_position`].
+ */
+double engine_audio_delay(const struct engine_ctx *ctx);
+
+/**
  * Current [`PlaybackState`] as a stable C code (`ENGINE_STATE_*`), or -1 if
  * `ctx` is NULL. Pollable counterpart to `engine_wait_event`, mirroring mpv's
  * `pause`/`core-idle` properties.
