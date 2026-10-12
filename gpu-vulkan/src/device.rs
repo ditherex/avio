@@ -135,11 +135,20 @@ pub(crate) struct VulkanDeviceInner {
     pub compute_queue: ash::vk::Queue,
     pub transfer_queue: ash::vk::Queue,
 
+    /// Ownership flag: `true` when `create()` built the instance + device
+    /// (drop destroys both), `false` when `wrap_external()` adopted an
+    /// embedder-owned pair (drop destroys neither — see the wrap docs).
+    pub owned: bool,
+
     /// Memory allocator for host-visible and device-local allocations.
     pub allocator: std::sync::Arc<parking_lot::Mutex<gpu_allocator::vulkan::Allocator>>,
 
     /// Extension function loader for `VK_KHR_external_memory_fd`.
     pub ext_external_memory_fd: ash::khr::external_memory_fd::Device,
+    /// Extension function loader for `VK_KHR_external_memory_win32`
+    /// (NT-handle import row). Windows only; zero presence on Linux.
+    #[cfg(target_os = "windows")]
+    pub ext_external_memory_win32: ash::khr::external_memory_win32::Device,
 }
 
 impl VulkanDevice {
@@ -309,6 +318,9 @@ impl VulkanDevice {
             // ── 7. Load extension function tables ────────────────────────────
             let ext_external_memory_fd =
                 ash::khr::external_memory_fd::Device::new(&instance, &device);
+            #[cfg(target_os = "windows")]
+            let ext_external_memory_win32 =
+                ash::khr::external_memory_win32::Device::new(&instance, &device);
 
             tracing::info!(
                 graphics_family = queue_families.graphics,
@@ -327,11 +339,190 @@ impl VulkanDevice {
                     graphics_queue,
                     compute_queue,
                     transfer_queue,
+                    owned: true,
                     allocator,
                     ext_external_memory_fd,
+                    #[cfg(target_os = "windows")]
+                    ext_external_memory_win32,
                 },
             })
         }
+    }
+
+    /// Wrap an embedder-created Vulkan device (Phase-2 Mode-A import,
+    /// docs/24 §2.3: one wrap entry per backend with the same reject-early
+    /// shape as D3D `adopt_device`).
+    ///
+    /// `instance`, `physical_device`, and `device` are the raw `VkInstance`,
+    /// `VkPhysicalDevice`, and `VkDevice` handles the embedder created. The
+    /// queue family indices must be valid families on `device` (graphics is
+    /// used for uploads and layout transitions; compute/transfer may equal
+    /// graphics when the embedder has no dedicated families).
+    ///
+    /// # Ownership — the AddRef/disclosure rule
+    ///
+    /// Vulkan handles are not reference-counted: there is no `AddRef` to
+    /// take, so the engine acquires **no** ownership. The embedder keeps
+    /// full ownership of all three handles and must keep the `VkInstance`
+    /// and `VkDevice` alive until after both the returned `VulkanDevice`
+    /// and every frame created from it are dropped. `Drop` on a wrapped
+    /// device performs no Vulkan teardown calls at all — no
+    /// `vkDeviceWaitIdle` (it would stall embedder queues), no
+    /// `vkDestroyDevice`, no `vkDestroyInstance`. The engine never releases
+    /// more than it adopted; here it adopted nothing, so it releases
+    /// nothing. This is disclosed (not silent), exactly like the D3D
+    /// `SetMultithreadProtected` mutation.
+    ///
+    /// # Embedder contract (fail-closed)
+    ///
+    /// * Null handles are rejected with
+    ///   [`GpuVulkanError::InvalidExternalHandle`] before the loader is
+    ///   touched (headless-testable edge).
+    /// * The `VkDevice` must have been created with every extension in
+    ///   [`VULKAN_REQUIRED_DEVICE_EXTENSIONS`] (plus
+    ///   [`VULKAN_REQUIRED_DEVICE_EXTENSIONS_WINDOWS`] on Windows). The wrap
+    ///   loads the `external_memory_fd` (and Win32) function tables but
+    ///   cannot re-verify enablement; a device built without them fails
+    ///   later at import time, not here.
+    ///
+    /// The allocator, queue handles, and extension tables initialise from
+    /// the adopted device exactly like `create()` steps 5–7.
+    ///
+    /// # Safety
+    ///
+    /// All three handles must be live Vulkan handles from the same
+    /// instance/device pair, and the family indices must be valid queue
+    /// families on `device`. Passing anything else is undefined behaviour
+    /// (the loader resolves function pointers and reads queues through
+    /// them).
+    ///
+    /// Box-gated: constructing from non-null handles needs a live driver,
+    /// so only the null-reject edges run headless. Real-device proof needs
+    /// a GPU box (this VM has none).
+    #[cfg(feature = "vulkan")]
+    pub unsafe fn wrap_external(
+        instance: *mut std::ffi::c_void,
+        physical_device: *mut std::ffi::c_void,
+        device: *mut std::ffi::c_void,
+        graphics_family: u32,
+        compute_family: u32,
+        transfer_family: u32,
+    ) -> Result<Self, GpuVulkanError> {
+        // Fail closed before touching the loader: a null handle must never
+        // reach `Instance::load` / `vkGetDeviceQueue`.
+        check_external_handles(instance, physical_device, device)?;
+
+        use ash::vk::Handle as _;
+
+        // ── 1. Load Vulkan entry point (same loader the create path uses) ──
+        let entry = unsafe {
+            ash::Entry::load()
+                .map_err(|e| GpuVulkanError::InstanceCreate(e.to_string()))?
+        };
+
+        // ── 2. Adopt (never create) ─────────────────────────────────────────
+        //
+        // SAFETY: caller contract — all three handles are live and belong to
+        // the same instance/device pair. `Instance::load` / `Device::load`
+        // only resolve function pointers; they create no Vulkan objects and
+        // take no ownership, so `Drop` (gated on `owned == false`) must not
+        // — and does not — destroy them.
+        let ash_instance = unsafe {
+            ash::Instance::load(
+                entry.static_fn(),
+                ash::vk::Instance::from_raw(instance as u64),
+            )
+        };
+        let ash_device = unsafe {
+            ash::Device::load(
+                ash_instance.fp_v1_0(),
+                ash::vk::Device::from_raw(device as u64),
+            )
+        };
+        let ash_physical =
+            ash::vk::PhysicalDevice::from_raw(physical_device as u64);
+        let queue_families =
+            external_queue_families(graphics_family, compute_family, transfer_family);
+
+        // ── 5. Retrieve queue handles (create() step 5, verbatim) ───────────
+        let graphics_queue =
+            unsafe { ash_device.get_device_queue(queue_families.graphics, 0) };
+        let compute_queue =
+            unsafe { ash_device.get_device_queue(queue_families.compute, 0) };
+        let transfer_queue =
+            unsafe { ash_device.get_device_queue(queue_families.transfer, 0) };
+
+        // ── 6. Initialise memory allocator (create() step 6, verbatim) ──────
+        let allocator = {
+            use gpu_allocator::vulkan::{Allocator, AllocatorCreateDesc};
+
+            let alloc = Allocator::new(&AllocatorCreateDesc {
+                instance: ash_instance.clone(),
+                device: ash_device.clone(),
+                physical_device: ash_physical,
+                debug_settings: Default::default(),
+                buffer_device_address: false,
+                allocation_sizes: Default::default(),
+            })
+            .map_err(|e| GpuVulkanError::Allocation(e.to_string()))?;
+
+            std::sync::Arc::new(parking_lot::Mutex::new(alloc))
+        };
+
+        // ── 7. Load extension function tables (create() step 7 + Win32) ─────
+        let ext_external_memory_fd =
+            ash::khr::external_memory_fd::Device::new(&ash_instance, &ash_device);
+        #[cfg(target_os = "windows")]
+        let ext_external_memory_win32 =
+            ash::khr::external_memory_win32::Device::new(&ash_instance, &ash_device);
+
+        tracing::info!(
+            graphics_family = queue_families.graphics,
+            compute_family  = queue_families.compute,
+            transfer_family = queue_families.transfer,
+            "wrapped external Vulkan device (borrowed: never destroyed)"
+        );
+
+        Ok(VulkanDevice {
+            inner: VulkanDeviceInner {
+                _entry: entry,
+                instance: ash_instance,
+                physical_device: ash_physical,
+                device: ash_device,
+                queues: queue_families,
+                graphics_queue,
+                compute_queue,
+                transfer_queue,
+                owned: false,
+                allocator,
+                ext_external_memory_fd,
+                #[cfg(target_os = "windows")]
+                ext_external_memory_win32,
+            },
+        })
+    }
+
+    /// Stub `wrap_external`: without the `vulkan` feature there is no loader
+    /// to adopt handles into, so this always fails (mirrors the `create()`
+    /// stub, which likewise ignores its pointer argument).
+    ///
+    /// # Safety
+    ///
+    /// Same contract as the real entry; never dereferences (always errors).
+    #[cfg(not(feature = "vulkan"))]
+    pub unsafe fn wrap_external(
+        instance: *mut std::ffi::c_void,
+        physical_device: *mut std::ffi::c_void,
+        device: *mut std::ffi::c_void,
+        graphics_family: u32,
+        compute_family: u32,
+        transfer_family: u32,
+    ) -> Result<Self, GpuVulkanError> {
+        // Fail closed on null even in stub builds (no loader touched):
+        // null is a caller bug, `NotBuilt` is a build config — report each.
+        check_external_handles(instance, physical_device, device)?;
+        let _ = (graphics_family, compute_family, transfer_family);
+        Err(GpuVulkanError::NotBuilt)
     }
 
     /// Raw `vk::Device` handle (needed by the interop layer).
@@ -350,6 +541,15 @@ impl VulkanDevice {
     #[cfg(feature = "vulkan")]
     pub fn ext_external_memory_fd(&self) -> &ash::khr::external_memory_fd::Device {
         &self.inner.ext_external_memory_fd
+    }
+
+    /// `VK_KHR_external_memory_win32` function table (NT-handle import row).
+    /// Windows only; mirrors [`Self::ext_external_memory_fd`].
+    #[cfg(all(feature = "vulkan", target_os = "windows"))]
+    pub fn ext_external_memory_win32(
+        &self,
+    ) -> &ash::khr::external_memory_win32::Device {
+        &self.inner.ext_external_memory_win32
     }
 
     /// Physical device memory properties (needed by the interop layer to pick
@@ -405,6 +605,18 @@ impl Drop for VulkanDevice {
     fn drop(&mut self) {
         #[cfg(feature = "vulkan")]
         unsafe {
+            // Borrowed (wrap_external) devices perform NO Vulkan teardown:
+            // Vulkan has no AddRef, so there is no acquired reference to
+            // release — the embedder owns the VkInstance/VkDevice (see the
+            // wrap docs). In particular no `vkDeviceWaitIdle` (it would
+            // stall embedder queues) and no `vkDestroyDevice` /
+            // `vkDestroyInstance`. The engine never releases more than it
+            // adopted. The allocator Arc still drops here, freeing
+            // engine-owned allocations while the embedder-owned device is
+            // still valid per the wrap lifetime contract.
+            if !self.inner.owned {
+                return;
+            }
             // Drain any in-flight work before tearing down.
             let _ = self.inner.device.device_wait_idle();
             // `gpu_allocator::Allocator` holds clones of ash::Device and will
@@ -424,6 +636,47 @@ impl Drop for VulkanDevice {
             // destructors after this function returns.
         }
     }
+}
+
+// ── External-handle validation (wrap path, every config) ────────────────────
+
+/// Fail closed on null embedder handles before the loader is touched.
+///
+/// Runs on every config (including stub builds) so the null-reject edge is
+/// headless-testable without a driver. Non-null pointers are NOT validated
+/// here — liveness is the caller's `unsafe` contract (see `wrap_external`).
+fn check_external_handles(
+    instance: *mut std::ffi::c_void,
+    physical_device: *mut std::ffi::c_void,
+    device: *mut std::ffi::c_void,
+) -> Result<(), GpuVulkanError> {
+    if instance.is_null() {
+        return Err(GpuVulkanError::InvalidExternalHandle(
+            "VkInstance was null; pass a live instance or None to create one".into(),
+        ));
+    }
+    if physical_device.is_null() {
+        return Err(GpuVulkanError::InvalidExternalHandle(
+            "VkPhysicalDevice was null; pass the physical device the VkDevice was created from"
+                .into(),
+        ));
+    }
+    if device.is_null() {
+        return Err(GpuVulkanError::InvalidExternalHandle(
+            "VkDevice was null; pass a live device or None to create one".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Pack embedder-supplied queue family indices (wrap path).
+///
+/// Trivial by design: the wrap performs no family discovery (unlike
+/// `find_queue_families` on the create path) — the embedder states its
+/// families and they are plumbed straight into queue retrieval.
+#[cfg(feature = "vulkan")]
+fn external_queue_families(graphics: u32, compute: u32, transfer: u32) -> QueueFamilies {
+    QueueFamilies { graphics, compute, transfer }
 }
 
 // ── Physical device selection ─────────────────────────────────────────────────
@@ -622,5 +875,97 @@ mod requirement_tests {
                 .to_str()
                 .expect("valid UTF-8")],
         );
+    }
+}
+
+// ── Wrap-path tests (headless: null reject + family plumbing) ────────────────
+//
+// Non-null handles need a live driver, so no test constructs from them here.
+// Real-device proof is box-gated (this VM has no GPU).
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::*;
+
+    fn live() -> *mut std::ffi::c_void {
+        std::ptr::NonNull::<std::ffi::c_void>::dangling().as_ptr()
+    }
+
+    /// Each null handle fails closed with its own diagnostic (every config,
+    /// no driver touched).
+    #[test]
+    fn check_rejects_each_null_handle() {
+        for (inst, pdev, dev, what) in [
+            (std::ptr::null_mut(), live(), live(), "VkInstance"),
+            (live(), std::ptr::null_mut(), live(), "VkPhysicalDevice"),
+            (live(), live(), std::ptr::null_mut(), "VkDevice"),
+        ] {
+            match check_external_handles(inst, pdev, dev) {
+                Err(GpuVulkanError::InvalidExternalHandle(msg)) => {
+                    assert!(msg.contains(what), "diagnostic names {what}: {msg}");
+                }
+                Err(e) => panic!("expected InvalidExternalHandle for null {what}, got {e:?}"),
+                Ok(()) => panic!("expected InvalidExternalHandle for null {what}, got Ok"),
+            }
+        }
+    }
+
+    /// All-live handles pass validation (liveness itself stays an `unsafe`
+    /// caller contract — this only gates the null edge).
+    #[test]
+    fn check_accepts_all_live_handles() {
+        assert!(check_external_handles(live(), live(), live()).is_ok());
+    }
+
+    /// Embedder family indices plumb straight through (no discovery on the
+    /// wrap path). Needs `ash` for `QueueFamilies`, so feature-gated.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn external_families_plumbing() {
+        let q = external_queue_families(3, 3, 5);
+        assert_eq!((q.graphics, q.compute, q.transfer), (3, 3, 5));
+        // Dedicated families stay distinct (not deduplicated like create()).
+        let q = external_queue_families(0, 1, 2);
+        assert_eq!((q.graphics, q.compute, q.transfer), (0, 1, 2));
+    }
+
+    /// `wrap_external` rejects null before touching the loader (feature
+    /// build, headless-safe: validation precedes `Entry::load`).
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn wrap_rejects_null_before_loader() {
+        for (inst, pdev, dev, what) in [
+            (std::ptr::null_mut(), live(), live(), "VkInstance"),
+            (live(), std::ptr::null_mut(), live(), "VkPhysicalDevice"),
+            (live(), live(), std::ptr::null_mut(), "VkDevice"),
+        ] {
+            // SAFETY: all-null-or-dangling, never dereferenced — validation
+            // returns before any handle is read.
+            match unsafe { VulkanDevice::wrap_external(inst, pdev, dev, 0, 0, 0) } {
+                Err(GpuVulkanError::InvalidExternalHandle(msg)) => {
+                    assert!(msg.contains(what), "diagnostic names {what}: {msg}");
+                }
+                Err(e) => panic!("expected InvalidExternalHandle for null {what}, got {e:?}"),
+                Ok(_) => panic!("expected InvalidExternalHandle for null {what}, got Ok"),
+            }
+        }
+    }
+
+    /// Stub build: null still fails closed as a caller bug, live handles
+    /// report the build config (`NotBuilt`).
+    #[cfg(not(feature = "vulkan"))]
+    #[test]
+    fn stub_wrap_null_vs_notbuilt() {
+        // SAFETY: stub never dereferences (validation only, then errors).
+        match unsafe { VulkanDevice::wrap_external(std::ptr::null_mut(), live(), live(), 0, 0, 0) } {
+            Err(GpuVulkanError::InvalidExternalHandle(_)) => {}
+            Err(e) => panic!("stub null must be InvalidExternalHandle, got {e:?}"),
+            Ok(_) => panic!("stub null must be InvalidExternalHandle, got Ok"),
+        }
+        match unsafe { VulkanDevice::wrap_external(live(), live(), live(), 0, 0, 0) } {
+            Err(GpuVulkanError::NotBuilt) => {}
+            Err(e) => panic!("stub live handles must be NotBuilt, got {e:?}"),
+            Ok(_) => panic!("stub live handles must be NotBuilt, got Ok"),
+        }
     }
 }
