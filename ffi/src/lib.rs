@@ -1781,6 +1781,150 @@ pub unsafe extern "C" fn engine_renderer_ready(ctx: *const EngineCtx) -> c_int {
 
 // ── Playback control ─────────────────────────────────────────────────────────
 
+// ── Tier-1 probing (docs/14-tier1-fallback-design.md §7) ─────────────────────
+
+/// Decode tier in the Tier 0 → Tier 1 → Tier 2 probe order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum DecodeTier {
+    /// Hardware decode plus zero-copy import.
+    Tier0,
+    /// Hardware decode plus readback upload (rides the Tier-0 vehicle,
+    /// second-chanced per frame in `render_vaapi`).
+    Tier1,
+    /// Software decode plus upload.
+    Tier2,
+}
+
+/// Codecs known to have no VAAPI profile on Linux (design §7 table).
+/// Unknown names fall through to the full order.
+fn vaapi_no_profile(codec: &str) -> bool {
+    matches!(
+        codec,
+        "vp8" | "mpeg4" | "mpeg1video" | "mpeg2video" | "vc1" | "wmv3" | "theora"
+    )
+}
+
+/// Trial plan for a codec. Codecs with no hardware profile go straight to
+/// Tier 2 without a spurious warning (design §7 rule 3). Unknown codecs
+/// keep the full order. Without the render stack only Tier 2 exists.
+fn tier_trial_plan(codec: Option<&str>) -> &'static [DecodeTier] {
+    #[cfg(all(
+        feature = "linux-vaapi-vulkan",
+        feature = "libplacebo",
+        target_os = "linux"
+    ))]
+    {
+        match codec {
+            Some(c) if vaapi_no_profile(c) => &[DecodeTier::Tier2],
+            _ => &[DecodeTier::Tier0, DecodeTier::Tier1, DecodeTier::Tier2],
+        }
+    }
+    #[cfg(not(all(
+        feature = "linux-vaapi-vulkan",
+        feature = "libplacebo",
+        target_os = "linux"
+    )))]
+    {
+        let _ = codec;
+        &[DecodeTier::Tier2]
+    }
+}
+
+/// Winning tier per codec name for the process lifetime (design §7 rule 1).
+static TIER_CACHE: Lazy<Mutex<HashMap<String, DecodeTier>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// Cached winning tier for `codec`, if a previous open recorded one.
+fn cached_tier(codec: &str) -> Option<DecodeTier> {
+    TIER_CACHE.lock().get(codec).copied()
+}
+
+/// Record the winning tier for `codec`.
+fn record_tier(codec: &str, tier: DecodeTier) {
+    TIER_CACHE.lock().insert(codec.to_owned(), tier);
+}
+
+/// Trial plan honouring the cache. A cached Tier 2 skips the hardware tiers
+/// on the next open of the same codec (§10.4). A cached Tier 0 changes
+/// nothing, so the full order still runs.
+fn cached_trial_plan(codec: Option<&str>) -> Vec<DecodeTier> {
+    if let Some(c) = codec {
+        if cached_tier(c) == Some(DecodeTier::Tier2) {
+            return vec![DecodeTier::Tier2];
+        }
+    }
+    tier_trial_plan(codec).to_vec()
+}
+
+/// Warning for a won tier. Tier 0 and Tier 1 stay silent: Tier 1 rides the
+/// hardware decoder, and its per-frame fallbacks log at debug level only
+/// (§10.5, no new warning state). Tier 2 warns only when a hardware tier
+/// was attempted first; a direct Tier 2 (no-profile codec, cached tier,
+/// stub build) emits nothing.
+fn tier_fallback_warning(won: DecodeTier, hw_attempted: bool) -> Option<String> {
+    let stack = cfg!(all(
+        feature = "linux-vaapi-vulkan",
+        feature = "libplacebo",
+        target_os = "linux"
+    ));
+    match (won, hw_attempted, stack) {
+        (DecodeTier::Tier2, true, true) => Some("VAAPI decode unavailable; using software decode".to_owned()),
+        _ => None,
+    }
+}
+
+/// First video stream codec name of an opened decoder (cache key).
+fn video_codec_of(dec: &engine_decode::VideoDecoder) -> Option<String> {
+    dec.streams()
+        .iter()
+        .find(|s| s.is_video)
+        .and_then(|s| s.codec_name.clone())
+}
+
+/// Metadata-only codec pre-probe: container open, no hardware device.
+/// Fail-open: any failure yields `None` and the full order runs.
+#[cfg(all(
+    feature = "linux-vaapi-vulkan",
+    feature = "libplacebo",
+    target_os = "linux"
+))]
+fn probe_video_codec_name(path: &str, interrupt: Arc<AtomicBool>) -> Option<String> {
+    let demuxer = engine_decode::demux::Demuxer::open(
+        path,
+        engine_decode::HwAccelKind::Software,
+        interrupt,
+    )
+    .ok()?;
+    demuxer
+        .streams()
+        .iter()
+        .find(|s| s.is_video)
+        .and_then(|s| s.codec_name.clone())
+}
+
+/// Drive a trial plan in order; the first success wins (§10.4). The caller
+/// supplies one `attempt` closure per tier, so scripted mock openers test
+/// this exact sequencing with no FFmpeg. Tier 1 has no decoder vehicle of
+/// its own: production reaches it only when Tier 0 failed, and without a
+/// hardware decoder there is no readback source, so the production Tier-1
+/// attempt reports no vehicle and the plan falls through to Tier 2.
+fn execute_tier_plan<T, E>(
+    plan: &[DecodeTier],
+    mut attempt: impl FnMut(DecodeTier) -> Result<T, E>,
+) -> Result<(T, DecodeTier), E> {
+    let mut last_err: Option<E> = None;
+    for &tier in plan {
+        match attempt(tier) {
+            Ok(value) => return Ok((value, tier)),
+            Err(e) => {
+                tracing::debug!(?tier, "decode tier trial failed");
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.expect("tier trial plan is never empty"))
+}
+
 /// Open a video decoder for `path`, preferring VA-API and falling back to
 /// software decode (mpv `--hwdec=auto` style). Returns the decoder, the active
 /// hw kind, and an optional warning to surface as a `Warning` event.
@@ -1817,85 +1961,136 @@ fn open_video_decoder(
                 })
             };
             let display = redact_url(path);
-            // The VAAPI path only makes sense when the full render stack is
-            // compiled in; otherwise there is no way to present a hardware
-            // surface.
-            #[cfg(all(
-                feature = "linux-vaapi-vulkan",
-                feature = "libplacebo",
-                target_os = "linux"
-            ))]
-            {
-                match open_source().and_then(|source| {
-                    VideoDecoder::open_custom(
-                        &display,
-                        source,
-                        HwAccelKind::Vaapi,
-                        None,
-                        Arc::clone(&interrupt),
-                    )
-                    .map_err(EngineError::from)
-                }) {
-                    Ok(dec) => return Ok((dec, HwAccelKind::Vaapi, None)),
-                    Err(e) => {
-                        tracing::warn!(
-                            "VAAPI unavailable for '{}'; falling back to software decode ({e})",
-                            redact_url(path),
-                        );
+            // Tier trials in T0 → T1 → T2 order. No pre-probe here: each
+            // probe would cost a handler open (often a network handshake),
+            // so the codec stays unknown and the full order runs. Wins still
+            // record into the shared per-codec cache for file opens.
+            let plan = cached_trial_plan(None);
+            let hw_attempted = plan
+                .iter()
+                .any(|t| matches!(t, DecodeTier::Tier0 | DecodeTier::Tier1));
+            let (dec, tier) = execute_tier_plan(&plan, |tier| match tier {
+                DecodeTier::Tier0 => {
+                    #[cfg(all(
+                        feature = "linux-vaapi-vulkan",
+                        feature = "libplacebo",
+                        target_os = "linux"
+                    ))]
+                    {
+                        match open_source().and_then(|source| {
+                            VideoDecoder::open_custom(
+                                &display,
+                                source,
+                                HwAccelKind::Vaapi,
+                                None,
+                                Arc::clone(&interrupt),
+                            )
+                            .map_err(EngineError::from)
+                        }) {
+                            Ok(dec) => Ok(dec),
+                            Err(e) => {
+                                tracing::warn!(
+                                    "VAAPI unavailable for '{}'; falling back to software decode ({e})",
+                                    redact_url(path),
+                                );
+                                Err(e)
+                            }
+                        }
+                    }
+                    #[cfg(not(all(
+                        feature = "linux-vaapi-vulkan",
+                        feature = "libplacebo",
+                        target_os = "linux"
+                    )))]
+                    {
+                        Err(EngineError::DecodeError {
+                            code: -1,
+                            msg: "VAAPI custom-protocol decode needs the render stack".into(),
+                        })
                     }
                 }
-            }
-            let dec = open_source().and_then(|source| {
-                VideoDecoder::open_custom(
-                    &display,
-                    source,
-                    HwAccelKind::Software,
-                    None,
-                    Arc::clone(&interrupt),
-                )
-                .map_err(EngineError::from)
+                DecodeTier::Tier1 => Err(EngineError::DecodeError {
+                    code: -1,
+                    msg: "no VAAPI decoder vehicle for Tier-1 readback".into(),
+                }),
+                DecodeTier::Tier2 => open_source()
+                    .and_then(|source| {
+                        VideoDecoder::open_custom(
+                            &display,
+                            source,
+                            HwAccelKind::Software,
+                            None,
+                            Arc::clone(&interrupt),
+                        )
+                        .map_err(EngineError::from)
+                    }),
             })?;
-            let warning = if cfg!(all(
-                feature = "linux-vaapi-vulkan",
-                feature = "libplacebo",
-                target_os = "linux"
-            )) {
-                Some("VAAPI decode unavailable; using software decode".to_owned())
-            } else {
-                None
+            if let Some(codec) = video_codec_of(&dec) {
+                record_tier(&codec, tier);
+            }
+            let kind = match tier {
+                DecodeTier::Tier0 | DecodeTier::Tier1 => HwAccelKind::Vaapi,
+                DecodeTier::Tier2 => HwAccelKind::Software,
             };
-            return Ok((dec, HwAccelKind::Software, warning));
+            return Ok((dec, kind, tier_fallback_warning(tier, hw_attempted)));
         }
     }
 
-    // The VAAPI path only makes sense when the full render stack is compiled
-    // in; otherwise there is no way to present a hardware surface.
+    // Metadata-only pre-probe feeds the per-codec plan (fail-open keeps the
+    // full order). Only where the render stack exists — elsewhere Tier 2 is
+    // the whole plan and a probe open would buy nothing.
     #[cfg(all(
         feature = "linux-vaapi-vulkan",
         feature = "libplacebo",
         target_os = "linux"
     ))]
-    {
-        match VideoDecoder::open(path, HwAccelKind::Vaapi, None, Arc::clone(&interrupt)) {
-            Ok(dec) => return Ok((dec, HwAccelKind::Vaapi, None)),
-            Err(e) => {
-                tracing::warn!(path, error = %e, "VAAPI unavailable; falling back to software decode");
-            }
-        }
-    }
-
-    let dec = VideoDecoder::open(path, HwAccelKind::Software, None, Arc::clone(&interrupt))
-        .map_err(EngineError::from)?;
-    let warning = if cfg!(all(
+    let probed_codec: Option<String> = probe_video_codec_name(path, Arc::clone(&interrupt));
+    #[cfg(not(all(
         feature = "linux-vaapi-vulkan",
         feature = "libplacebo",
         target_os = "linux"
-    )) {
-        Some("VAAPI decode unavailable; using software decode".to_owned())
-    } else {
-        None
+    )))]
+    let probed_codec: Option<String> = None;
+    let plan = cached_trial_plan(probed_codec.as_deref());
+    let hw_attempted = plan
+        .iter()
+        .any(|t| matches!(t, DecodeTier::Tier0 | DecodeTier::Tier1));
+    let (dec, tier) = execute_tier_plan(&plan, |tier| match tier {
+        DecodeTier::Tier0 => match VideoDecoder::open(
+            path,
+            HwAccelKind::Vaapi,
+            None,
+            Arc::clone(&interrupt),
+        ) {
+            Ok(dec) => Ok(dec),
+            Err(e) => {
+                tracing::warn!(path, error = %e, "VAAPI unavailable; falling back to software decode");
+                Err(EngineError::from(e))
+            }
+        },
+        // Tier 1 rides the Tier-0 vehicle: this trial runs only when Tier 0
+        // failed, and without a hardware decoder there is no readback
+        // source — fall through to Tier 2.
+        DecodeTier::Tier1 => Err(EngineError::DecodeError {
+            code: -1,
+            msg: "no VAAPI decoder vehicle for Tier-1 readback".into(),
+        }),
+        DecodeTier::Tier2 => VideoDecoder::open(
+            path,
+            HwAccelKind::Software,
+            None,
+            Arc::clone(&interrupt),
+        )
+        .map_err(EngineError::from),
+    })?;
+    if let Some(codec) = video_codec_of(&dec) {
+        record_tier(&codec, tier);
+    }
+    let kind = match tier {
+        DecodeTier::Tier0 | DecodeTier::Tier1 => HwAccelKind::Vaapi,
+        DecodeTier::Tier2 => HwAccelKind::Software,
     };
-    Ok((dec, HwAccelKind::Software, warning))
+    Ok((dec, kind, tier_fallback_warning(tier, hw_attempted)))
 }
 
 impl EngineCtx {
@@ -9664,5 +9859,226 @@ mod tests {
             engine_release_frame(std::ptr::null_mut(), std::ptr::null_mut());
             engine_free(std::ptr::null_mut());
         }
+    }
+
+    // ── Tier-1 prober (§10.4 mock sequences, §10.5 warning discipline) ────────
+    //
+    // Scripted mock openers drive the real `execute_tier_plan` with no
+    // FFmpeg. The cache tests use unique codec keys so parallel tests never
+    // share entries.
+
+    /// Scripted per-tier mock opener: `script` maps each planned tier to its
+    /// outcome. Records the tiers actually attempted in `calls`.
+    fn mock_attempt(
+        calls: &mut Vec<DecodeTier>,
+        script: &std::collections::HashMap<DecodeTier, Result<&'static str, &'static str>>,
+        tier: DecodeTier,
+    ) -> Result<&'static str, &'static str> {
+        calls.push(tier);
+        script[&tier]
+    }
+
+    /// Full script: every tier fails except Tier 2.
+    fn failing_script() -> std::collections::HashMap<DecodeTier, Result<&'static str, &'static str>> {
+        std::collections::HashMap::from([
+            (DecodeTier::Tier0, Err("t0-down")),
+            (DecodeTier::Tier1, Err("t1-no-vehicle")),
+            (DecodeTier::Tier2, Ok("sw-decoder")),
+        ])
+    }
+
+    #[cfg(all(
+        feature = "linux-vaapi-vulkan",
+        feature = "libplacebo",
+        target_os = "linux"
+    ))]
+    #[test]
+    fn tier_plan_covers_hw_codecs_and_unknown() {
+        use DecodeTier::{Tier0, Tier1, Tier2};
+        let full = [Tier0, Tier1, Tier2];
+        assert_eq!(tier_trial_plan(None), &full);
+        for codec in ["h264", "hevc", "vp9", "av1", "vvc", "weird-future-codec"] {
+            assert_eq!(tier_trial_plan(Some(codec)), &full, "codec {codec}");
+        }
+    }
+
+    #[cfg(all(
+        feature = "linux-vaapi-vulkan",
+        feature = "libplacebo",
+        target_os = "linux"
+    ))]
+    #[test]
+    fn tier_plan_sw_only_skips_hw_tiers() {
+        for codec in ["vp8", "mpeg4", "mpeg1video", "mpeg2video", "vc1", "wmv3", "theora"] {
+            assert_eq!(tier_trial_plan(Some(codec)), &[DecodeTier::Tier2], "codec {codec}");
+        }
+    }
+
+    /// Stub builds have no hardware tiers: every codec plans Tier 2 only.
+    #[cfg(not(all(
+        feature = "linux-vaapi-vulkan",
+        feature = "libplacebo",
+        target_os = "linux"
+    )))]
+    #[test]
+    fn tier_plan_stub_is_tier2_only() {
+        assert_eq!(tier_trial_plan(None), &[DecodeTier::Tier2]);
+        for codec in ["h264", "vp8", "weird-future-codec"] {
+            assert_eq!(tier_trial_plan(Some(codec)), &[DecodeTier::Tier2], "codec {codec}");
+        }
+    }
+
+    #[test]
+    fn tier_prober_t0_fails_t1_tried_t2_wins() {
+        use DecodeTier::{Tier0, Tier1, Tier2};
+        // Literal full order: the executor sequencing holds in every build.
+        let plan = vec![Tier0, Tier1, Tier2];
+        let script = failing_script();
+        let mut calls = Vec::new();
+        let won = execute_tier_plan(&plan, |tier| mock_attempt(&mut calls, &script, tier));
+        assert_eq!(won, Ok(("sw-decoder", Tier2)));
+        // Tier 1 is tried even though Tier 0 failed — the middle slot runs.
+        assert_eq!(calls, vec![Tier0, Tier1, Tier2]);
+    }
+
+    #[test]
+    fn tier_prober_t0_win_skips_rest() {
+        let plan = vec![DecodeTier::Tier0, DecodeTier::Tier1, DecodeTier::Tier2];
+        let mut script = failing_script();
+        script.insert(DecodeTier::Tier0, Ok("hw-decoder"));
+        let mut calls = Vec::new();
+        let won = execute_tier_plan(&plan, |tier| mock_attempt(&mut calls, &script, tier));
+        assert_eq!(won, Ok(("hw-decoder", DecodeTier::Tier0)));
+        assert_eq!(calls, vec![DecodeTier::Tier0]);
+    }
+
+    #[test]
+    fn tier_prober_all_fail_returns_last_error() {
+        let plan = vec![DecodeTier::Tier0, DecodeTier::Tier1, DecodeTier::Tier2];
+        let mut script = failing_script();
+        script.insert(DecodeTier::Tier2, Err("t2-down"));
+        let mut calls = Vec::new();
+        let won: Result<(&str, DecodeTier), &str> =
+            execute_tier_plan(&plan, |tier| mock_attempt(&mut calls, &script, tier));
+        assert_eq!(won, Err("t2-down"));
+        assert_eq!(calls.len(), 3);
+    }
+
+    #[test]
+    fn tier_cache_second_open_skips_failed_tiers() {
+        // A recorded Tier 2 consults to a Tier-2-only plan: the next open of
+        // the same codec never attempts the hardware tiers.
+        record_tier("tier1-test-codec-swall", DecodeTier::Tier2);
+        assert_eq!(cached_tier("tier1-test-codec-swall"), Some(DecodeTier::Tier2));
+        let plan = cached_trial_plan(Some("tier1-test-codec-swall"));
+        assert_eq!(plan, vec![DecodeTier::Tier2]);
+        let script = failing_script();
+        let mut calls = Vec::new();
+        let won = execute_tier_plan(&plan, |tier| mock_attempt(&mut calls, &script, tier));
+        assert_eq!(won, Ok(("sw-decoder", DecodeTier::Tier2)));
+        assert_eq!(calls, vec![DecodeTier::Tier2]);
+    }
+
+    #[test]
+    fn tier_cache_t0_win_changes_nothing() {
+        // A cached Tier 0 consults to the same plan an uncached codec gets:
+        // the full order still runs, so a later failure still falls through.
+        record_tier("tier1-test-codec-hwall", DecodeTier::Tier0);
+        assert_eq!(
+            cached_trial_plan(Some("tier1-test-codec-hwall")),
+            tier_trial_plan(Some("tier1-test-uncached-hw")).to_vec()
+        );
+    }
+
+    #[test]
+    fn tier1_transition_emits_no_warning() {
+        // Tier-0→1 stays silent: per-frame fallbacks log at debug level only.
+        assert_eq!(tier_fallback_warning(DecodeTier::Tier0, true), None);
+        assert_eq!(tier_fallback_warning(DecodeTier::Tier1, true), None);
+        // A direct Tier 2 (no hardware tier attempted) emits nothing.
+        assert_eq!(tier_fallback_warning(DecodeTier::Tier2, false), None);
+    }
+
+    /// Tier 2 after attempted hardware tiers keeps the existing warning.
+    /// Render-stack only: stub builds never attempt hardware tiers.
+    #[cfg(all(
+        feature = "linux-vaapi-vulkan",
+        feature = "libplacebo",
+        target_os = "linux"
+    ))]
+    #[test]
+    fn tier2_fallback_warns_after_hw_attempt() {
+        assert_eq!(
+            tier_fallback_warning(DecodeTier::Tier2, true),
+            Some("VAAPI decode unavailable; using software decode".to_owned())
+        );
+    }
+
+    /// Stub builds never warn: without the render stack no hardware tier
+    /// exists to fall back from.
+    #[cfg(not(all(
+        feature = "linux-vaapi-vulkan",
+        feature = "libplacebo",
+        target_os = "linux"
+    )))]
+    #[test]
+    fn tier_fallback_never_warns_without_render_stack() {
+        for tier in [DecodeTier::Tier0, DecodeTier::Tier1, DecodeTier::Tier2] {
+            for hw in [false, true] {
+                assert_eq!(tier_fallback_warning(tier, hw), None);
+            }
+        }
+    }
+
+    /// At most one tier-transition warning per session on the bus (§10.5):
+    /// a scripted T0-fail → T1-fail → T2-win session pushes exactly one
+    /// `Warning`, and a later Tier-0→1 per-frame fallback pushes nothing.
+    /// Render-stack only: stub builds never warn (covered below).
+    #[cfg(all(
+        feature = "linux-vaapi-vulkan",
+        feature = "libplacebo",
+        target_os = "linux"
+    ))]
+    #[test]
+    fn tier_warning_discipline_one_per_session_max() {
+        let bus = EventBus::new(16);
+        // Session: mock open where Tier 2 wins after hardware tiers failed.
+        let plan = vec![DecodeTier::Tier0, DecodeTier::Tier1, DecodeTier::Tier2];
+        let hw_attempted = plan
+            .iter()
+            .any(|t| matches!(t, DecodeTier::Tier0 | DecodeTier::Tier1));
+        let script = failing_script();
+        let mut calls = Vec::new();
+        let won = execute_tier_plan(&plan, |tier| mock_attempt(&mut calls, &script, tier));
+        let (_, won_tier) = won.expect("Tier 2 wins the scripted session");
+        if let Some(warning) = tier_fallback_warning(won_tier, hw_attempted) {
+            bus.push(engine_core::EngineEvent::Warning(warning));
+        }
+        // Later Tier-0→1 per-frame fallback: silent (no bus push).
+        assert_eq!(tier_fallback_warning(DecodeTier::Tier1, true), None);
+        let mut warnings = 0;
+        while let Some(ev) = bus.try_recv() {
+            if matches!(ev, engine_core::EngineEvent::Warning(_)) {
+                warnings += 1;
+            }
+        }
+        assert_eq!(warnings, 1);
+    }
+
+    /// Stub builds stay silent on the bus: a direct Tier-2 session has no
+    /// hardware attempt, so the warning helper yields nothing to push.
+    #[cfg(not(all(
+        feature = "linux-vaapi-vulkan",
+        feature = "libplacebo",
+        target_os = "linux"
+    )))]
+    #[test]
+    fn tier_warning_discipline_stub_silent() {
+        let bus = EventBus::new(16);
+        let won_tier = DecodeTier::Tier2;
+        if let Some(warning) = tier_fallback_warning(won_tier, false) {
+            bus.push(engine_core::EngineEvent::Warning(warning));
+        }
+        assert!(bus.try_recv().is_none());
     }
 }
