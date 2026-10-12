@@ -101,3 +101,30 @@ Open: pin the LGPL FFmpeg source, add the CI gate, label the dev
 build in docs/03, write the embedder notice. No relicense happens
 without an explicit decision entry.
 ```
+
+## Open checks: outcomes (2026-10-12)
+
+LGPL source pin: nixpkgs 25.05 at rev
+`650e572363c091045cdbc5b36b0f4c1f614d3058` holds FFmpeg 7.1.1,
+the same version as the dev `ffmpeg-full` build. No stock attribute
+is LGPL-only. The `generic.nix` builder defaults to `withGPL = true`
+and `withVersion3 = true`. The LGPL form needs the override
+`ffmpeg_7.override { withGPL = false; withVersion3 = false; }`.
+That override drops the GPL-gated codecs (x264, x265, and xvid,
+among others), the version3-gated libs (opencore AMR and
+vo-amrwbenc), and samba. It keeps FFmpeg 7.1.1. Research only.
+No nix env changed. Nothing rebuilt.
+
+Buildconf gate: `scripts/check-ffmpeg-buildconf.sh` reads
+`ffmpeg -buildconf` and prints CLEAN or TAINTED with the flags
+behind the verdict. TAINTED means `--enable-gpl` or `--enable-nonfree`
+is present. Report mode exits 0. Enforce mode exits 1 on TAINTED.
+The linked dev build prints TAINTED in both modes, as expected.
+CI runs the script in report mode in the ffmpeg-gated job.
+
+Dev-build label: `docs/03-environment.md` marks the `ffmpeg-full`
+dev build as GPL-tainted and non-distributable next to the pinned
+versions. It records the LGPL pin beside the warning.
+
+Embedder notice: `docs/27-embedder-notice.md` holds the texts to
+ship, the source offer wording, per-matrix guidance, and store notes.

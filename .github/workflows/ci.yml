@@ -29,6 +29,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg libclang-dev pkg-config libva-dev libvulkan-dev libplacebo-dev
       - run: rm -f .cargo/config.toml # VM-only Nix pins (force=true) would override the runner env
+      - run: ./scripts/check-ffmpeg-buildconf.sh # report mode, always exits 0, records linked FFmpeg taint
       - run: cargo test -p engine-decode --features ffmpeg --test format_coverage --test audio_decode
       - run: cargo test -p engine-audio --features ffmpeg
 
