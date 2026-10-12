@@ -291,6 +291,12 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     `archive/spec-2026-10-11` (zero inbound refs); `docs/05` rewritten as
     a pointer (old edition called landed ABI work current). 32 active
     docs down to 21. All inbound refs retargeted and verified zero.
+29. VM-doable wave 2026-10-12 (coordinator): soundness (panic contract
+    over 65 externs + 6 more findings, C 10/10), Tier-1 Part 1 (readback
+    arm) + Part 2 (fallback + probing, 3 reasoned deviations), license CI
+    (LGPL pin + gate + notice), lint adoption (43 hard → 0). Matrix:
+    334/334 + C 10/10. Part-2 deviations accepted: no duplicate T1 open,
+    T0→1 stays debug-silent, no custom-protocol pre-probe.
 26. Dual-mode merged (`agent/dual-mode`): `docs/24-dual-mode-design.md`
     (mpv windowing oracle cites; Mode-A gaps: requirements query, device
     import beyond D3D11, sync contract, color contract) +
