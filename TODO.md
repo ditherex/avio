@@ -46,6 +46,10 @@
 
 ## IN PROGRESS
 
+- Three-way wave MERGED (Anvil + Vulcan + Facade, coordinator-merged):
+  audio follow-ups, subtitle decode, CI tails, Vulkan upload, NVDEC/NT
+  imports, `engine_audio_delay`. Matrix 485/485 + C 10/10. Only `main`
+  remains, local and remote.
 - Known flake (filed 2026-10-12): full-feature `engine-ffi`
   `--lib` stalls 60s+ in `stream_load_dispatch_reaches_the_handler`
   (custom-protocol dispatch); outside CI's headless matrix. Investigate

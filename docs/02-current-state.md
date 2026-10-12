@@ -354,3 +354,10 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     delay math, darwin cross-check 0 with 4 bugs fixed pre-merge) +
     selection wiring with bounded probes. pipewire-output needs system
     libpipewire (absent here). Matrix 451/451 + darwin/msvc zero.
+37. Three-way merge wave (external agents, coordinator-merged): Anvil
+    (audio follow-ups + subtitle decode + CI tails), Vulcan (Vulkan
+    upload + NVDEC/NT imports), Facade (`engine_audio_delay` + shared
+    pump delay). Matrix 485/485 + C 10/10. Post-merge run.sh link
+    failure was environmental (degraded post-reset lib dirs), fixed by
+    hardening `setup-cargo-config.sh` (out-fallback queries + runtime
+    lib dirs) — code was never at fault.
