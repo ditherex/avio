@@ -35,9 +35,11 @@
 
 ## IN PROGRESS
 
-- Tier-1 NVDEC/CUDA follow-up (decode-owned): `extract_surface_handle`
-  has no CUDA arm — `HwSurfaceHandle::Nvdec` never constructed (falls to
-  Software); needs chroma ptr + pitches + pix_fmt + cuda_ctx from decode.
+- Tier-1 NVDEC/CUDA follow-up, PART 1 MERGED (`agent/nvdec-decode-arm`):
+  CUDA extraction arm + `NvdecFrameLayout` sidecar (variant ungrown to
+  protect interop destructuring); CUDA fmt-117 software-shadow bug fixed.
+  PART 2 (decode-owned): `get_format_cuda` negotiation arm — extract is
+  reachable only once negotiation selects CUDA.
 - Tier-1 step 5 (`agent/tier1-d3d-staging`) MERGED: `readback_d3d11va_to_cpu`
   (staging texture + copy + Map + row-copy → `CpuFrame`, NV12/P010 gates,
   1088-row crop handled) + `should_stage_after_import_error` classifier +
