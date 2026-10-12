@@ -12,6 +12,11 @@ default = []
 # Also enables the ash-backed GPU Vulkan API so we can extract raw handles
 # (VkInstance, VkPhysicalDevice, VkDevice) for pl_vulkan_import.
 libplacebo = ["dep:ash", "engine-gpu-vulkan/vulkan"]
+# Link system libass at build time (build.rs adds the pkg-config search
+# path; no new crates — hand-declared FFI in src/ass.rs). Enables
+# AssSubtitleRenderer. Default builds exclude it; boxes without system
+# libass fail at the link step only (`cargo check` stays green).
+libass = []
 
 [dependencies]
 engine-core       = { path = "../core" }

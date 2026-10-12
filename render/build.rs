@@ -10,6 +10,25 @@
 // producing a silent link failure.
 
 fn main() {
+    // ── libass (subtitle rasterization) ────────────────────────────────────
+    //
+    // The `libass` feature needs no C compilation (pure-Rust FFI in
+    // `src/ass.rs`), only the link search path so the linker finds system
+    // libass (vital on Nix, where it lives outside the default path).
+    // Probe via pkg-config; when the probe misses, fall back to the default
+    // search path and let the link step fail honestly instead of failing
+    // `cargo check` (which never links).
+    if std::env::var("CARGO_FEATURE_LIBASS").is_ok() {
+        if pkg_config::probe_library("libass").is_err() {
+            println!("cargo:rustc-link-lib=ass");
+            println!(
+                "cargo:warning=engine-render `libass` feature enabled but pkg-config \
+                 found no libass; linking falls back to the default search path and \
+                 will fail if system libass is absent"
+            );
+        }
+    }
+
     if std::env::var("CARGO_FEATURE_LIBPLACEBO").is_err() {
         // Feature not enabled — nothing to do.
         return;
