@@ -6,7 +6,9 @@ D3D11/D3D12 device + DXGI swapchain. Exports `ID3D12Resource*` / `ID3D11Texture2
 
 ```sh
 cargo check -p engine-gpu-d3d   # stub on Linux (allow(unused) off-Windows); real builds on Windows CI
-# Real Windows code cross-checked FROM Linux (one-time: rustup target add x86_64-pc-windows-msvc).
+# Real Windows code cross-checked FROM Linux (one-time per toolchain:
+# rustup target add x86_64-pc-windows-msvc — re-add after any toolchain
+# reinstall, the component wipes with it).
 # Compiles device.rs/frame.rs/etc for real — not the NotBuilt stub. Execution still needs the Windows box.
 cargo check -p engine-gpu-d3d --features d3d11 --target x86_64-pc-windows-msvc
 ```

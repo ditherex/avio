@@ -35,9 +35,11 @@
 
 ## IN PROGRESS
 
-- Mode-A gaps (`agent/mode-a`, worktree `../avio-modea`): requirements
-  query → device import → sync contract → color getters, sole-writer run
-  after Part 2. Merges after review.
+- Mode-A gaps MERGED (`agent/mode-a`): requirements query (D3D11/Vulkan,
+  D3D12/Metal deferred), wrap entries (fail-closed), sync tie + rules,
+  color getters (crop/rotation deferred, no source). Matrix 341/341.
+- Tier-1 Part 2 (`agent/tier1-part2`) MERGED — see item 29. Mode-A ran
+  after it as the sole `ffi/src/lib.rs` writer.
 - Wave 2026-10-12 (4 parallel, all green at merge): FFI soundness
   (`agent/ffi-soundness`: panic contract over 65 externs + seek/EOF/Send/
   validation/union-init, C harness 10/10) + Tier-1 VAAPI arm Part 1
