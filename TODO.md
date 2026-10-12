@@ -35,6 +35,10 @@
 
 ## IN PROGRESS
 
+- Known flake (unrelated, filed 2026-10-12): full-feature `engine-ffi`
+  `--lib` stalls 60s+ in `stream_load_dispatch_reaches_the_handler`
+  (custom-protocol dispatch); outside CI's headless matrix. Investigate
+  separately from the coalesce-seeks flake.
 - Wave 2026-10-12c (negotiation + wasapi, merged locally, PUSH QUEUED):
   CUDA/VT negotiation arms + crop/rotation sources + 6 geometry getters
   (header regen, no break) + WASAPI shared+exclusive backend (msvc 0,
