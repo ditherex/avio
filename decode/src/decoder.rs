@@ -31,6 +31,8 @@ use crate::hw_frame::CpuFrame;
 use engine_core::protocols::ByteSource;
 #[cfg(feature = "ffmpeg")]
 use crate::hw_frame::color_metadata_from_av_frame;
+#[cfg(feature = "ffmpeg")]
+use crate::hw_frame::{crop_from_av_frame, orientation_from_av_frame};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -83,24 +85,47 @@ pub const AV_PIX_FMT_YUV420P_I32: i32 = 0;
 /// HWDEC_EXTRA_FRAMES`, raised to `vo_refs + HWDEC_EXTRA_INFLIGHT_FRAMES(3)`
 /// for native (non-copying) backends. avio's analog: the output queue plus
 /// embedder-held frames, plus the 1 already included — hence `+ 1`.
-pub fn d3d11_extra_frames(output_queue_depth: u32, max_embedder_held: u32) -> u32 {
+/// Generic across HW kinds (mpv uses one formula for every hwaccel);
+/// [`d3d11_extra_frames`] keeps the D3D11VA name for its existing importers.
+pub fn hw_extra_frames(output_queue_depth: u32, max_embedder_held: u32) -> u32 {
     core::cmp::max(
         D3D11_MIN_EXTRA_FRAMES,
         output_queue_depth + max_embedder_held + 1,
     )
 }
 
-/// Final `initial_pool_size` for a D3D11VA frames context.
+/// Final `initial_pool_size` for a hardware frames context.
 ///
 /// `codec_initial` is what `avcodec_get_hw_frames_parameters` computed
 /// (includes 1 in-use surface). mpv (`vd_lavc.c:997-999`): `if
 /// (initial_pool_size) initial_pool_size += extra - 1` — 0 means the hwaccel
-/// supports dynamic allocation and must be left alone.
-pub fn d3d11_pool_size(codec_initial: u32, output_queue_depth: u32, max_embedder_held: u32) -> u32 {
+/// supports dynamic allocation and must be left alone. Generic across HW
+/// kinds; [`d3d11_pool_size`] keeps the D3D11VA name for its importers.
+pub fn hw_frames_pool_size(
+    codec_initial: u32,
+    output_queue_depth: u32,
+    max_embedder_held: u32,
+) -> u32 {
     if codec_initial == 0 {
         return 0;
     }
-    codec_initial + d3d11_extra_frames(output_queue_depth, max_embedder_held) - 1
+    codec_initial + hw_extra_frames(output_queue_depth, max_embedder_held) - 1
+}
+
+/// Extra surfaces beyond libavcodec's included one, floored at mpv's default.
+///
+/// D3D11VA-named alias of [`hw_extra_frames`] (same engine queue depths feed
+/// every HW pool). Kept so existing importers keep compiling.
+pub fn d3d11_extra_frames(output_queue_depth: u32, max_embedder_held: u32) -> u32 {
+    hw_extra_frames(output_queue_depth, max_embedder_held)
+}
+
+/// Final `initial_pool_size` for a D3D11VA frames context.
+///
+/// D3D11VA-named alias of [`hw_frames_pool_size`]. Kept so existing
+/// importers (`ffi/src/playback.rs`) keep compiling.
+pub fn d3d11_pool_size(codec_initial: u32, output_queue_depth: u32, max_embedder_held: u32) -> u32 {
+    hw_frames_pool_size(codec_initial, output_queue_depth, max_embedder_held)
 }
 
 /// Refine gate (mpv `video/d3d.c:144-156`): `true` unless the frames
@@ -408,6 +433,234 @@ unsafe fn setup_d3d11_frames(avctx: *mut ffmpeg_sys_next::AVCodecContext) -> Res
     }
 }
 
+// ── Shared negotiation helpers (CUDA + VideoToolbox arms) ───────────────────
+//
+// mpv negotiates every hwaccel through one `get_format_hwdec` scan
+// (`vd_lavc.c:1052-1089`) plus one `init_generic_hwaccel`
+// (`vd_lavc.c:975-1050`). The VAAPI and D3D11VA arms above predate this
+// shape; the CUDA and VideoToolbox arms below share it exactly: pure offer
+// scan, generic frames-context setup (no per-hwctx refine — mpv registers
+// none for CUDA/VideoToolbox), loud fallback via `hwdec_failed`.
+
+/// True when `wanted` appears in the `get_format` offer list.
+///
+/// Pure walk to `AV_PIX_FMT_NONE` (mpv `vd_lavc.c:1075-1082` scan shape). A
+/// null list reads as "not offered", never as a trap. Headless-testable:
+/// every negotiation arm gates on this before touching device state.
+#[cfg(feature = "ffmpeg")]
+fn offer_contains(
+    pix_fmts: *const ffmpeg_sys_next::AVPixelFormat,
+    wanted: ffmpeg_sys_next::AVPixelFormat,
+) -> bool {
+    if pix_fmts.is_null() {
+        return false;
+    }
+    // SAFETY: FFmpeg guarantees a `AV_PIX_FMT_NONE`-terminated list; the
+    // caller guarantees it outlives this scan. Reads only.
+    unsafe {
+        let mut p = pix_fmts;
+        while *p != ffmpeg_sys_next::AVPixelFormat::AV_PIX_FMT_NONE {
+            if *p == wanted {
+                return true;
+            }
+            p = p.add(1);
+        }
+    }
+    false
+}
+
+/// Read the `hwdec_failed` flag slot through `avctx->opaque`.
+///
+/// Returns null when the context or its `GetFormatCtx` is missing; the
+/// setter below stores nothing then (the fallback path still warns).
+#[cfg(feature = "ffmpeg")]
+fn hwdec_failed_slot(
+    avctx: *mut ffmpeg_sys_next::AVCodecContext,
+) -> *const AtomicBool {
+    if avctx.is_null() {
+        return std::ptr::null();
+    }
+    // SAFETY: `opaque` is either null or a live `GetFormatCtx` (pinned by
+    // `VideoDecoder` for the codec lifetime). Reads only.
+    unsafe {
+        let opaque = (*avctx).opaque;
+        if opaque.is_null() {
+            std::ptr::null()
+        } else {
+            &(*(opaque as *const GetFormatCtx)).hwdec_failed
+        }
+    }
+}
+
+/// Record a negotiation outcome in the `hwdec_failed` slot, if reachable.
+#[cfg(feature = "ffmpeg")]
+fn set_hwdec_failed(avctx: *mut ffmpeg_sys_next::AVCodecContext, failed: bool) {
+    let slot = hwdec_failed_slot(avctx);
+    if !slot.is_null() {
+        // SAFETY: non-null means a live `AtomicBool` (see above).
+        unsafe { &*slot }.store(failed, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Set up `avctx->hw_frames_ctx` for a generic hwaccel format (CUDA,
+/// VideoToolbox): the mpv `init_generic_hwaccel` (`vd_lavc.c:975-1050`)
+/// shape with no per-hwctx refine step.
+///
+/// On success the frames context is initialised, owned by `avctx`, with the
+/// shared pool formula ([`hw_frames_pool_size`]); returns `Err` (with
+/// `frames_ctx` already released) on any failure.
+#[cfg(feature = "ffmpeg")]
+unsafe fn setup_generic_hw_frames(
+    avctx: *mut ffmpeg_sys_next::AVCodecContext,
+    hw_fmt: ffmpeg_sys_next::AVPixelFormat,
+) -> Result<(), &'static str> {
+    use ffmpeg_sys_next::*;
+
+    // SAFETY: called only from the `get_format_*` arms with FFmpeg's live
+    // `avctx`. Every pointer is null-checked before dereference.
+    unsafe {
+        if avctx.is_null() {
+            return Err("avctx is null");
+        }
+        let avctx_r = &mut *avctx;
+        if avctx_r.opaque.is_null() {
+            return Err("GetFormatCtx missing (opaque is null)");
+        }
+        let gfc = &*(avctx_r.opaque as *const GetFormatCtx);
+        if gfc.hw_device_ctx.is_null() {
+            return Err("hw device context is null");
+        }
+
+        let mut frames_ctx: *mut AVBufferRef = std::ptr::null_mut();
+        let ret = avcodec_get_hw_frames_parameters(avctx, gfc.hw_device_ctx, hw_fmt, &mut frames_ctx);
+        if ret < 0 || frames_ctx.is_null() {
+            return Err("avcodec_get_hw_frames_parameters failed");
+        }
+
+        let fctx = &mut *((*frames_ctx).data as *mut AVHWFramesContext);
+        if fctx.initial_pool_size > 0 {
+            let pool = hw_frames_pool_size(
+                fctx.initial_pool_size as u32,
+                D3D11_OUTPUT_QUEUE_DEPTH,
+                D3D11_MAX_EMBEDDER_HELD,
+            );
+            fctx.initial_pool_size = pool as i32;
+        }
+
+        let init_ret = av_hwframe_ctx_init(frames_ctx);
+        if init_ret < 0 {
+            av_buffer_unref(&mut frames_ctx);
+            return Err("av_hwframe_ctx_init failed");
+        }
+
+        // Transfer ownership to avctx (`hw_frames_ctx` starts null).
+        avctx_r.hw_frames_ctx = frames_ctx;
+        tracing::debug!(
+            pool_size = fctx.initial_pool_size,
+            "hw_frames_ctx initialised"
+        );
+        Ok(())
+    }
+}
+
+/// Called by FFmpeg when a CUDA/NVDEC decoder needs its output format.
+///
+/// Same contract as [`get_format_d3d11`] for `AV_PIX_FMT_CUDA`: scan, set
+/// up, return the HW format on success, else record `hwdec_failed` and fall
+/// back LOUD to `avcodec_default_get_format`. mpv oracle:
+/// `vd_lavc.c:get_format_hwdec` + `init_generic_hwaccel`.
+#[cfg(feature = "ffmpeg")]
+unsafe extern "C" fn get_format_cuda(
+    avctx: *mut ffmpeg_sys_next::AVCodecContext,
+    pix_fmts: *const ffmpeg_sys_next::AVPixelFormat,
+) -> ffmpeg_sys_next::AVPixelFormat {
+    use ffmpeg_sys_next::*;
+
+    // mpv resets `hwdec_failed` at each `get_format` entry (`:1071-1072`).
+    set_hwdec_failed(avctx, false);
+
+    let offered = offer_contains(pix_fmts, AVPixelFormat::AV_PIX_FMT_CUDA);
+    if offered {
+        // SAFETY: `avctx` is the live codec context FFmpeg called us with.
+        match unsafe { setup_generic_hw_frames(avctx, AVPixelFormat::AV_PIX_FMT_CUDA) } {
+            Ok(()) => return AVPixelFormat::AV_PIX_FMT_CUDA,
+            Err(msg) => {
+                tracing::warn!(
+                    msg,
+                    "CUDA frames-context setup failed; falling back to software"
+                );
+            }
+        }
+    }
+
+    set_hwdec_failed(avctx, true);
+    if offered {
+        tracing::warn!("CUDA offered but unusable; software fallback (hwdec_failed)");
+    } else {
+        tracing::warn!("AV_PIX_FMT_CUDA not offered by decoder; software fallback (hwdec_failed)");
+    }
+    unsafe { avcodec_default_get_format(avctx, pix_fmts) }
+}
+
+/// Called by FFmpeg when a VideoToolbox decoder needs its output format.
+///
+/// Same contract as [`get_format_cuda`] for `AV_PIX_FMT_VIDEOTOOLBOX`.
+#[cfg(feature = "ffmpeg")]
+unsafe extern "C" fn get_format_videotoolbox(
+    avctx: *mut ffmpeg_sys_next::AVCodecContext,
+    pix_fmts: *const ffmpeg_sys_next::AVPixelFormat,
+) -> ffmpeg_sys_next::AVPixelFormat {
+    use ffmpeg_sys_next::*;
+
+    set_hwdec_failed(avctx, false);
+
+    let offered = offer_contains(pix_fmts, AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX);
+    if offered {
+        // SAFETY: `avctx` is the live codec context FFmpeg called us with.
+        match unsafe {
+            setup_generic_hw_frames(avctx, AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX)
+        } {
+            Ok(()) => return AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX,
+            Err(msg) => {
+                tracing::warn!(
+                    msg,
+                    "VideoToolbox frames-context setup failed; falling back to software"
+                );
+            }
+        }
+    }
+
+    set_hwdec_failed(avctx, true);
+    if offered {
+        tracing::warn!("VideoToolbox offered but unusable; software fallback (hwdec_failed)");
+    } else {
+        tracing::warn!(
+            "AV_PIX_FMT_VIDEOTOOLBOX not offered by decoder; software fallback (hwdec_failed)"
+        );
+    }
+    unsafe { avcodec_default_get_format(avctx, pix_fmts) }
+}
+
+/// The `get_format` callback for an [`HwAccelKind`].
+///
+/// Headless-pinned: decoding on real hardware needs a GPU, but this mapping
+/// is pure. A new HW kind must extend this match or decode silently falls
+/// back to software (no error, no crash).
+#[cfg(feature = "ffmpeg")]
+fn get_format_callback_for(
+    hw_kind: HwAccelKind,
+) -> unsafe extern "C" fn(
+    *mut ffmpeg_sys_next::AVCodecContext,
+    *const ffmpeg_sys_next::AVPixelFormat,
+) -> ffmpeg_sys_next::AVPixelFormat {
+    match hw_kind {
+        HwAccelKind::D3d11va => get_format_d3d11,
+        HwAccelKind::Nvdec => get_format_cuda,
+        HwAccelKind::VideoToolbox => get_format_videotoolbox,
+        HwAccelKind::Vaapi | HwAccelKind::Software => get_format_vaapi,
+    }
+}
+
 // ── VideoDecoder ─────────────────────────────────────────────────────────────
 
 /// Video decoder: demuxer + hw device context + AVCodecContext.
@@ -676,17 +929,15 @@ impl VideoDecoder {
             });
 
             // Store a raw pointer to it in avctx->opaque for the callback.
-            // Blocker A: D3D11VA decoders negotiate via `get_format_d3d11`
-            // (no silent software fallthrough — failures set `hwdec_failed`);
-            // every other kind keeps the VAAPI arm, which falls back to the
-            // software default when VAAPI is not offered (existing behaviour).
+            // Negotiation arm per HW kind (mpv `get_format_hwdec` shape):
+            // D3D11VA/CUDA/VideoToolbox select their HW pixfmt or record
+            // `hwdec_failed` and fall back LOUD; VAAPI/Software keep the
+            // legacy arm, which falls back to the software default when
+            // VAAPI is not offered.
             unsafe {
                 (*codec_ctx).opaque =
                     &*get_format_ctx as *const GetFormatCtx as *mut std::ffi::c_void;
-                (*codec_ctx).get_format = Some(match hw_kind {
-                    HwAccelKind::D3d11va => get_format_d3d11,
-                    _ => get_format_vaapi,
-                });
+                (*codec_ctx).get_format = Some(get_format_callback_for(hw_kind));
             }
 
             // Use multiple threads for software decode; hw decode handles
@@ -900,6 +1151,8 @@ impl VideoDecoder {
         };
 
         let color = color_metadata_from_av_frame(frame);
+        let crop = crop_from_av_frame(frame);
+        let orientation = orientation_from_av_frame(frame);
         let width = frame.width as u32;
         let height = frame.height as u32;
         let frame_number = self.frame_number;
@@ -917,7 +1170,7 @@ impl VideoDecoder {
         unsafe { av_frame_unref(self.av_frame) };
         self.frame_number += 1;
 
-        Ok(HwFrame::new(
+        let mut hw = HwFrame::new(
             handle,
             pts_us,
             duration_us,
@@ -925,8 +1178,10 @@ impl VideoDecoder {
             height,
             frame_number,
             color,
-        )
-        .with_drop_guard(Arc::new(AvFrameGuard { frame: clone })))
+        );
+        hw.crop = crop;
+        hw.orientation = orientation;
+        Ok(hw.with_drop_guard(Arc::new(AvFrameGuard { frame: clone })))
     }
 
     /// Extract the platform-specific surface handle from a decoded `AVFrame`.
@@ -1003,6 +1258,47 @@ impl VideoDecoder {
             });
         }
 
+        // VideoToolbox: `data[3]` holds the `CVPixelBufferRef` (mpv
+        // `video/out/hwdec/hwdec_vt_pl.m:220` reads `planes[3]` and retains
+        // it). The `AvFrameGuard` clone on the `HwFrame` keeps the owning
+        // `AVFrame` alive, so the buffer outlives the handle. A null buffer
+        // fails closed. Off macOS there is no `VideoToolbox` handle variant
+        // and no consumer, so the format fails closed here too — it must
+        // never reach the software arm below (that would misread a
+        // `CVPixelBufferRef` as CPU planes).
+        if fmt == AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX as i32 {
+            #[cfg(target_os = "macos")]
+            {
+                let pixbuf = frame.data[3] as *mut std::ffi::c_void;
+                if pixbuf.is_null() {
+                    return Err(DecodeError::SurfaceExtract(
+                        "VideoToolbox frame with null pixel buffer (data[3])".into(),
+                    ));
+                }
+                return Ok(HwSurfaceHandle::VideoToolbox {
+                    cv_pixel_buffer: pixbuf,
+                });
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                return Err(DecodeError::SurfaceExtract(
+                    "VideoToolbox frame on a build without a CVPixelBuffer consumer".into(),
+                ));
+            }
+        }
+
+        // Fail closed for any other hardware format. FFmpeg marks every
+        // hwaccel format with `AV_PIX_FMT_FLAG_HWACCEL`; a flagged format
+        // that no arm above claimed means negotiation and extraction
+        // disagree, and the software arm below would misread device memory
+        // as CPU planes. This also pins CUDA/D3D11 formats on platforms
+        // whose arms are compiled out.
+        if hwaccel_format_flagged(fmt) {
+            return Err(DecodeError::SurfaceExtract(format!(
+                "hardware pixel format {fmt} has no extraction arm on this platform"
+            )));
+        }
+
         // Software / CPU frame — data[0] points to the luma plane.
         if fmt >= 0 {
             return Ok(HwSurfaceHandle::Software {
@@ -1015,6 +1311,31 @@ impl VideoDecoder {
         Err(DecodeError::SurfaceExtract(format!(
             "unknown pixel format {fmt} in decoded frame"
         )))
+    }
+}
+
+// ── Hardware-format gate ──────────────────────────────────────────────────────
+//
+// True when `fmt` carries FFmpeg's `AV_PIX_FMT_FLAG_HWACCEL` descriptor flag.
+// `extract_surface_handle` rejects flagged formats no arm claimed, so device
+// memory never reaches the software plane reader. Negative or undescribed
+// formats read as not-hardware (the tail error below names them).
+
+/// Report whether a numeric pixel format is a hardware format.
+#[cfg(feature = "ffmpeg")]
+fn hwaccel_format_flagged(fmt: i32) -> bool {
+    if fmt < 0 {
+        return false;
+    }
+    // SAFETY: `av_pix_fmt_desc_get` only reads the static descriptor table
+    // (null for unknown ids). The transmute restores the enum spelling the
+    // binding expects; out-of-range ids yield null, never a trap.
+    unsafe {
+        let desc = ffmpeg_sys_next::av_pix_fmt_desc_get(std::mem::transmute(fmt));
+        if desc.is_null() {
+            return false;
+        }
+        (*desc).flags & (ffmpeg_sys_next::AV_PIX_FMT_FLAG_HWACCEL as u64) != 0
     }
 }
 
@@ -1503,8 +1824,23 @@ mod d3d11_pool_tests {
     use crate::hw_frame::CpuFrame;
 
     #[test]
-    fn pool_formula_is_codec_plus_queue_plus_held() {
-        // Non-floor case: extra = queue + held + 1 = 4 + 2 + 1 = 7 (≥ 6).
+    fn generic_pool_matches_d3d11_name() {
+        // The shared formula feeds every HW kind; the D3D11VA name stays a
+        // thin alias for its existing importers.
+        for (codec, queue, held) in [(10, 4, 2), (10, 1, 1), (0, 4, 2), (24, 8, 2)] {
+            assert_eq!(
+                hw_frames_pool_size(codec, queue, held),
+                d3d11_pool_size(codec, queue, held)
+            );
+            assert_eq!(
+                hw_extra_frames(queue, held),
+                d3d11_extra_frames(queue, held)
+            );
+        }
+    }
+
+    #[test]
+    fn pool_formula_is_codec_plus_queue_plus_held() {        // Non-floor case: extra = queue + held + 1 = 4 + 2 + 1 = 7 (≥ 6).
         // Final = codec + extra - 1 = 10 + 7 - 1 = 16 = codec + queue + held.
         assert_eq!(d3d11_pool_size(10, 4, 2), 16);
         // Floor case: queue + held + 1 = 3 < 6 → floored to mpv's default 6.
@@ -1736,5 +2072,282 @@ mod nvdec_extract_tests {
             err.to_string().contains("drop guard"),
             "unexpected error: {err}"
         );
+    }
+}
+
+// ── Negotiation-arm tests (CUDA + VideoToolbox) ─────────────────────────────
+// Headless: offer scans, callback mapping, and gate behavior run without a
+// GPU. Only the offered-plus-working-device path needs real hardware (CUDA
+// device / VideoToolbox session) and stays a box-gated proof.
+
+/// All tests in this module need the `ffmpeg` feature (FFmpeg types).
+#[cfg(all(test, feature = "ffmpeg"))]
+mod negotiation_tests {
+    use super::*;
+    use crate::hw_frame::ColorMetadata;
+    use ffmpeg_sys_next::AVPixelFormat;
+
+    /// Offer list ending in `AV_PIX_FMT_NONE`, as FFmpeg passes it.
+    fn offered(formats: &[AVPixelFormat]) -> Vec<AVPixelFormat> {
+        let mut v = formats.to_vec();
+        v.push(AVPixelFormat::AV_PIX_FMT_NONE);
+        v
+    }
+
+    #[test]
+    fn offer_scan_matrix() {
+        let cuda_only = offered(&[AVPixelFormat::AV_PIX_FMT_CUDA]);
+        assert!(offer_contains(cuda_only.as_ptr(), AVPixelFormat::AV_PIX_FMT_CUDA));
+        assert!(!offer_contains(cuda_only.as_ptr(), AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX));
+
+        // Wanted format mid-list still matches (scan walks to NONE).
+        let mixed = offered(&[
+            AVPixelFormat::AV_PIX_FMT_YUV420P,
+            AVPixelFormat::AV_PIX_FMT_CUDA,
+            AVPixelFormat::AV_PIX_FMT_NV12,
+        ]);
+        assert!(offer_contains(mixed.as_ptr(), AVPixelFormat::AV_PIX_FMT_CUDA));
+        assert!(!offer_contains(mixed.as_ptr(), AVPixelFormat::AV_PIX_FMT_VAAPI));
+
+        // Empty list and null list never match, never trap.
+        let empty = offered(&[]);
+        assert!(!offer_contains(empty.as_ptr(), AVPixelFormat::AV_PIX_FMT_CUDA));
+        assert!(!offer_contains(
+            std::ptr::null(),
+            AVPixelFormat::AV_PIX_FMT_CUDA
+        ));
+    }
+
+    #[test]
+    fn callback_mapping_pins_each_hw_kind() {
+        // A new HW kind must extend `get_format_callback_for` or decode
+        // silently falls back to software. Function-pointer equality pins
+        // the wiring without a GPU.
+        fn addr(
+            f: unsafe extern "C" fn(
+                *mut ffmpeg_sys_next::AVCodecContext,
+                *const AVPixelFormat,
+            ) -> AVPixelFormat,
+        ) -> usize {
+            f as usize
+        }
+        assert_eq!(
+            addr(get_format_callback_for(HwAccelKind::Nvdec)),
+            addr(get_format_cuda)
+        );
+        assert_eq!(
+            addr(get_format_callback_for(HwAccelKind::VideoToolbox)),
+            addr(get_format_videotoolbox)
+        );
+        assert_eq!(
+            addr(get_format_callback_for(HwAccelKind::D3d11va)),
+            addr(get_format_d3d11)
+        );
+        assert_eq!(
+            addr(get_format_callback_for(HwAccelKind::Vaapi)),
+            addr(get_format_vaapi)
+        );
+        assert_eq!(
+            addr(get_format_callback_for(HwAccelKind::Software)),
+            addr(get_format_vaapi)
+        );
+    }
+
+    /// Live `AVCodecContext` with a pinned `GetFormatCtx` whose device is
+    /// null (no GPU on this box). Negotiation must fall back LOUD: software
+    /// default plus `hwdec_failed`. The context carries a real codec, like
+    /// production: `get_format` only ever runs inside `avcodec_open2` after
+    /// the codec is assigned, and `avcodec_default_get_format` reads the
+    /// codec when the offer list holds hardware formats.
+    struct GateHarness {
+        ctx: *mut ffmpeg_sys_next::AVCodecContext,
+        gfc: Box<GetFormatCtx>,
+    }
+
+    impl GateHarness {
+        fn new() -> Self {
+            // SAFETY: fresh context owned by this harness; freed in Drop.
+            unsafe {
+                use ffmpeg_sys_next::*;
+                let codec = avcodec_find_decoder(AVCodecID::AV_CODEC_ID_H264);
+                assert!(!codec.is_null(), "H.264 decoder missing from linked FFmpeg");
+                let ctx = avcodec_alloc_context3(codec);
+                assert!(!ctx.is_null(), "avcodec_alloc_context3 failed (OOM)");
+                let gfc = Box::new(GetFormatCtx {
+                    hw_device_ctx: std::ptr::null_mut(),
+                    hwdec_failed: AtomicBool::new(false),
+                });
+                (*ctx).opaque = &*gfc as *const GetFormatCtx as *mut std::ffi::c_void;
+                Self { ctx, gfc }
+            }
+        }
+
+        fn failed(&self) -> bool {
+            self.gfc.hwdec_failed.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for GateHarness {
+        fn drop(&mut self) {
+            // SAFETY: context owned by this harness; Drop runs once.
+            unsafe {
+                ffmpeg_sys_next::avcodec_free_context(&mut self.ctx);
+            }
+        }
+    }
+
+    #[test]
+    fn cuda_not_offered_falls_back_loud() {
+        let h = GateHarness::new();
+        let list = offered(&[AVPixelFormat::AV_PIX_FMT_NV12]);
+        // SAFETY: live context + NONE-terminated list.
+        let ret = unsafe { get_format_cuda(h.ctx, list.as_ptr()) };
+        assert!(h.failed(), "missing CUDA offer must set hwdec_failed");
+        assert_eq!(ret, AVPixelFormat::AV_PIX_FMT_NV12);
+    }
+
+    #[test]
+    fn cuda_offered_without_device_falls_back_loud() {
+        let h = GateHarness::new();
+        let list = offered(&[AVPixelFormat::AV_PIX_FMT_NV12, AVPixelFormat::AV_PIX_FMT_CUDA]);
+        // SAFETY: live context + NONE-terminated list. `avctx` is non-null
+        // so `avcodec_default_get_format` returns the first offer.
+        let ret = unsafe { get_format_cuda(h.ctx, list.as_ptr()) };
+        assert!(h.failed(), "unusable CUDA device must set hwdec_failed");
+        assert_eq!(ret, AVPixelFormat::AV_PIX_FMT_NV12);
+    }
+
+    #[test]
+    fn videotoolbox_not_offered_falls_back_loud() {
+        let h = GateHarness::new();
+        let list = offered(&[AVPixelFormat::AV_PIX_FMT_NV12]);
+        // SAFETY: live context + NONE-terminated list.
+        let ret = unsafe { get_format_videotoolbox(h.ctx, list.as_ptr()) };
+        assert!(h.failed(), "missing VideoToolbox offer must set hwdec_failed");
+        assert_eq!(ret, AVPixelFormat::AV_PIX_FMT_NV12);
+    }
+
+    #[test]
+    fn videotoolbox_offered_without_device_falls_back_loud() {
+        let h = GateHarness::new();
+        let list = offered(&[
+            AVPixelFormat::AV_PIX_FMT_NV12,
+            AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX,
+        ]);
+        // SAFETY: live context + NONE-terminated list.
+        let ret = unsafe { get_format_videotoolbox(h.ctx, list.as_ptr()) };
+        assert!(h.failed(), "unusable VideoToolbox device must set hwdec_failed");
+        assert_eq!(ret, AVPixelFormat::AV_PIX_FMT_NV12);
+    }
+
+    #[test]
+    fn failed_slot_setter_tolerates_null_ctx() {
+        // Null context records nothing and traps nothing.
+        set_hwdec_failed(std::ptr::null_mut(), true);
+        assert!(hwdec_failed_slot(std::ptr::null_mut()).is_null());
+    }
+
+    #[test]
+    fn hwaccel_flag_marks_hw_formats_only() {
+        // Claimed-by-arm formats stay flagged (the gate must not reject
+        // what the arms select).
+        assert!(hwaccel_format_flagged(AVPixelFormat::AV_PIX_FMT_CUDA as i32));
+        assert!(hwaccel_format_flagged(
+            AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX as i32
+        ));
+        assert!(hwaccel_format_flagged(AVPixelFormat::AV_PIX_FMT_VAAPI as i32));
+        // Software formats pass through to the software arm.
+        assert!(!hwaccel_format_flagged(AVPixelFormat::AV_PIX_FMT_NV12 as i32));
+        assert!(!hwaccel_format_flagged(
+            AVPixelFormat::AV_PIX_FMT_YUV420P as i32
+        ));
+        assert!(!hwaccel_format_flagged(-1));
+    }
+
+    /// Extraction gate through a real (software) decoder: unclaimed HW
+    /// formats fail closed, software formats still extract. Needs the
+    /// `ffmpeg` CLI for the fixture (same skip rule as the materialise
+    /// tests); the gate itself needs no GPU.
+    #[test]
+    fn unclaimed_hw_formats_fail_closed_on_live_decoder() {
+        use std::process::Command;
+
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target")
+            .join(format!("negot_fixtures_{}", std::process::id()));
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            eprintln!("SKIP: cannot create fixture dir {}: {e}", dir.display());
+            return;
+        }
+        let clip = dir.join("sw.mkv");
+        let gen = Command::new("ffmpeg")
+            .args(["-hide_banner", "-y", "-loglevel", "error"])
+            .args(["-f", "lavfi", "-i", "testsrc=size=64x48:rate=10:duration=1"])
+            .args(["-pix_fmt", "nv12", "-c:v", "rawvideo"])
+            .arg(&clip)
+            .status();
+        match gen {
+            Err(e) => {
+                eprintln!("SKIP: ffmpeg CLI not available: {e}");
+                return;
+            }
+            Ok(s) => assert!(s.success(), "ffmpeg fixture encode failed"),
+        }
+
+        let interrupt = Arc::new(AtomicBool::new(false));
+        let dec = match VideoDecoder::open(
+            clip.to_str().unwrap(),
+            HwAccelKind::Software,
+            None,
+            interrupt,
+        ) {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = std::fs::remove_file(&clip);
+                panic!("software decoder open failed: {e}");
+            }
+        };
+
+        // A synthetic frame header carrying an unclaimed HW format fails
+        // closed on Linux (no arm, no consumer). `data` stays null: the
+        // gate rejects before any plane is touched.
+        for (fmt, want) in [
+            (
+                AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX as i32,
+                "VideoToolbox",
+            ),
+            (AVPixelFormat::AV_PIX_FMT_D3D11 as i32, "no extraction arm"),
+        ] {
+            // SAFETY: zeroed bindgen struct, never passed to FFmpeg. Only
+            // `format` is read before the gate rejects.
+            let frame: ffmpeg_sys_next::AVFrame = unsafe { std::mem::zeroed() };
+            let mut frame = frame;
+            frame.format = fmt;
+            let err = dec
+                .extract_surface_handle(&frame, fmt)
+                .expect_err("unclaimed HW format must fail closed");
+            assert!(
+                err.to_string().contains(want),
+                "fmt={fmt}: unexpected error: {err}"
+            );
+        }
+
+        // A real software frame still extracts as software (the gate does
+        // not over-reject). Drain one frame from the live decoder.
+        let mut dec = dec;
+        let mut saw_software = false;
+        while let Ok(Some(frame)) = dec.decode_one_frame() {
+            match &frame.handle {
+                HwSurfaceHandle::Software { .. } => saw_software = true,
+                _ => panic!("expected Software handle, got {:?}", frame.handle),
+            }
+            // Geometry wiring: uncropped testsrc reports identity.
+            assert_eq!(frame.crop, crate::hw_frame::CropRect::default());
+            assert_eq!(frame.orientation, crate::hw_frame::FrameOrientation::default());
+            break;
+        }
+        assert!(saw_software, "fixture produced no frames");
+        let _ = std::fs::remove_file(&clip);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

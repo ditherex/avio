@@ -1070,6 +1070,19 @@ pub struct EngineFrame {
     color_trc: c_int,
     colorspace: c_int,
     color_range: c_int,
+    /// Visible crop insets (`AVFrame.crop_*`), cloned from the decoded frame
+    /// through the render queue. Read via the `engine_frame_crop_*` getters.
+    /// All zero means the full frame is visible.
+    crop_left: u32,
+    crop_top: u32,
+    crop_right: u32,
+    crop_bottom: u32,
+    /// Clockwise display rotation in degrees (`0..360`, from displaymatrix
+    /// side data). Read via `engine_frame_rotation_degrees`.
+    rotation_degrees: c_int,
+    /// Vertical display flip (negative displaymatrix determinant, 0/1).
+    /// Read via `engine_frame_flip_vertical`.
+    flip_vertical: c_int,
     /// Recycle plumbing: sends the backing frame back to the render thread.
     recycle: RecycleHandle,
 }
@@ -3634,6 +3647,12 @@ pub unsafe extern "C" fn engine_acquire_frame(ctx: *mut EngineCtx) -> *mut Engin
             color_trc: out.color.color_trc,
             colorspace: out.color.colorspace,
             color_range: out.color.color_range,
+            crop_left: out.crop.left,
+            crop_top: out.crop.top,
+            crop_right: out.crop.right,
+            crop_bottom: out.crop.bottom,
+            rotation_degrees: out.orientation.rotation_degrees,
+            flip_vertical: i32::from(out.orientation.flip_vertical),
             recycle: RecycleHandle {
                 tx,
                 frame: Some(out),
@@ -3776,6 +3795,87 @@ pub unsafe extern "C" fn engine_frame_color_range(frame: *const EngineFrame) -> 
             return 0;
         };
         frame.color_range
+    })
+}
+
+/// Return the left crop inset of a frame in pixels (`AVFrame.crop_left`).
+///
+/// Zero when the full frame is visible. Null-safe (returns 0), same
+/// contract as [`engine_frame_color_primaries`].
+#[no_mangle]
+pub unsafe extern "C" fn engine_frame_crop_left(frame: *const EngineFrame) -> u32 {
+    ffi_guard(std::ptr::null(), 0, || {
+        let Some(frame) = (unsafe { frame.as_ref() }) else {
+            return 0;
+        };
+        frame.crop_left
+    })
+}
+
+/// Return the top crop inset of a frame in pixels (`AVFrame.crop_top`).
+///
+/// Same source and null contract as [`engine_frame_crop_left`].
+#[no_mangle]
+pub unsafe extern "C" fn engine_frame_crop_top(frame: *const EngineFrame) -> u32 {
+    ffi_guard(std::ptr::null(), 0, || {
+        let Some(frame) = (unsafe { frame.as_ref() }) else {
+            return 0;
+        };
+        frame.crop_top
+    })
+}
+
+/// Return the right crop inset of a frame in pixels (`AVFrame.crop_right`).
+///
+/// Same source and null contract as [`engine_frame_crop_left`].
+#[no_mangle]
+pub unsafe extern "C" fn engine_frame_crop_right(frame: *const EngineFrame) -> u32 {
+    ffi_guard(std::ptr::null(), 0, || {
+        let Some(frame) = (unsafe { frame.as_ref() }) else {
+            return 0;
+        };
+        frame.crop_right
+    })
+}
+
+/// Return the bottom crop inset of a frame in pixels (`AVFrame.crop_bottom`).
+///
+/// Same source and null contract as [`engine_frame_crop_left`].
+#[no_mangle]
+pub unsafe extern "C" fn engine_frame_crop_bottom(frame: *const EngineFrame) -> u32 {
+    ffi_guard(std::ptr::null(), 0, || {
+        let Some(frame) = (unsafe { frame.as_ref() }) else {
+            return 0;
+        };
+        frame.crop_bottom
+    })
+}
+
+/// Return the clockwise display rotation of a frame in degrees (`0..360`,
+/// from displaymatrix side data, 0 when absent).
+///
+/// Null-safe (returns 0), same contract as [`engine_frame_crop_left`].
+#[no_mangle]
+pub unsafe extern "C" fn engine_frame_rotation_degrees(frame: *const EngineFrame) -> c_int {
+    ffi_guard(std::ptr::null(), 0, || {
+        let Some(frame) = (unsafe { frame.as_ref() }) else {
+            return 0;
+        };
+        frame.rotation_degrees
+    })
+}
+
+/// Return whether a frame flips vertically on display (negative
+/// displaymatrix determinant: 1 flips, 0 presents as decoded).
+///
+/// Null-safe (returns 0), same contract as [`engine_frame_crop_left`].
+#[no_mangle]
+pub unsafe extern "C" fn engine_frame_flip_vertical(frame: *const EngineFrame) -> c_int {
+    ffi_guard(std::ptr::null(), 0, || {
+        let Some(frame) = (unsafe { frame.as_ref() }) else {
+            return 0;
+        };
+        frame.flip_vertical
     })
 }
 
@@ -10284,6 +10384,12 @@ mod tests {
             color_trc: 1,
             colorspace: 1,
             color_range: 3,
+            crop_left: 0,
+            crop_top: 0,
+            crop_right: 0,
+            crop_bottom: 0,
+            rotation_degrees: 0,
+            flip_vertical: 0,
             recycle: RecycleHandle { tx, frame: None },
         };
         unsafe {
@@ -10291,6 +10397,47 @@ mod tests {
             assert_eq!(engine_frame_color_trc(&frame as *const _), 1);
             assert_eq!(engine_frame_color_space(&frame as *const _), 1);
             assert_eq!(engine_frame_color_range(&frame as *const _), 3);
+        }
+    }
+
+    #[test]
+    fn frame_geometry_getters_report_stored_values() {
+        unsafe {
+            assert_eq!(engine_frame_crop_left(std::ptr::null()), 0);
+            assert_eq!(engine_frame_crop_top(std::ptr::null()), 0);
+            assert_eq!(engine_frame_crop_right(std::ptr::null()), 0);
+            assert_eq!(engine_frame_crop_bottom(std::ptr::null()), 0);
+            assert_eq!(engine_frame_rotation_degrees(std::ptr::null()), 0);
+            assert_eq!(engine_frame_flip_vertical(std::ptr::null()), 0);
+        }
+        let (tx, _rx) = crossbeam_channel::bounded(1);
+        // H.264 coded-1088 shape: 8 cropped rows at the bottom, 90° CW.
+        let frame = EngineFrame {
+            native_handle: std::ptr::null_mut(),
+            width: 1920,
+            height: 1088,
+            pts_seconds: 0.0,
+            subresource: 0,
+            dxgi_format: 0,
+            color_primaries: 1,
+            color_trc: 1,
+            colorspace: 1,
+            color_range: 3,
+            crop_left: 0,
+            crop_top: 0,
+            crop_right: 0,
+            crop_bottom: 8,
+            rotation_degrees: 90,
+            flip_vertical: 1,
+            recycle: RecycleHandle { tx, frame: None },
+        };
+        unsafe {
+            assert_eq!(engine_frame_crop_left(&frame as *const _), 0);
+            assert_eq!(engine_frame_crop_top(&frame as *const _), 0);
+            assert_eq!(engine_frame_crop_right(&frame as *const _), 0);
+            assert_eq!(engine_frame_crop_bottom(&frame as *const _), 8);
+            assert_eq!(engine_frame_rotation_degrees(&frame as *const _), 90);
+            assert_eq!(engine_frame_flip_vertical(&frame as *const _), 1);
         }
     }
 

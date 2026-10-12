@@ -54,7 +54,10 @@ use engine_audio::AudioPump;
 use engine_core::{
     EngineError, EngineEvent, EventBus, MediaClock, PlaybackParams, PlaybackState, PropertyRegistry,
 };
-use engine_decode::{AudioDecoder, AudioFrame, ColorMetadata, DecodeError, HwFrame, VideoDecoder};
+use engine_decode::{
+    AudioDecoder, AudioFrame, ColorMetadata, CropRect, DecodeError, FrameOrientation, HwFrame,
+    VideoDecoder,
+};
 use engine_gpu_d3d::{D3dDevice, D3dFrame};
 use parking_lot::Mutex;
 
@@ -134,6 +137,14 @@ pub(crate) struct OutputFrame {
     /// decoded [`HwFrame`]. Surfaced per-frame via the `engine_frame_color_*`
     /// getters so the embedder samples the texture with confidence.
     pub(crate) color: ColorMetadata,
+    /// Visible crop insets (`AVFrame.crop_*`), cloned from the decoded
+    /// [`HwFrame`]. Surfaced per-frame via the `engine_frame_crop_*`
+    /// getters so the embedder presents the visible rect.
+    pub(crate) crop: CropRect,
+    /// Display orientation (displaymatrix side data), cloned from the
+    /// decoded [`HwFrame`]. Surfaced via `engine_frame_rotation_degrees`
+    /// and `engine_frame_flip_vertical`.
+    pub(crate) orientation: FrameOrientation,
     /// Imported D3D11 frame (texture + slice + pool-slot guard), present only
     /// on the D3D11VA path. Held here so the texture outlives the queue and
     /// is still alive when `engine_d3d11_present_frame` runs; drops (COM
@@ -448,6 +459,8 @@ impl Renderer {
                     height: out.height,
                     pts_seconds: frame.pts_seconds(),
                     color: frame.color_metadata.clone(),
+                    crop: frame.crop,
+                    orientation: frame.orientation,
                     d3d_frame: None,
                     recycle_drop: Some(Box::new(move || drop(out))),
                 });
@@ -471,6 +484,8 @@ impl Renderer {
             height: out.height,
             pts_seconds: frame.pts_seconds(),
             color: frame.color_metadata.clone(),
+            crop: frame.crop,
+            orientation: frame.orientation,
             d3d_frame: None,
             recycle_drop: Some(Box::new(move || drop(out))),
         })
@@ -543,6 +558,8 @@ impl Renderer {
             height: d3d_frame.height,
             pts_seconds: frame.pts_seconds(),
             color: frame.color_metadata.clone(),
+            crop: frame.crop,
+            orientation: frame.orientation,
             d3d_frame: Some(d3d_frame),
             // No closure needed: the `d3d_frame` field drops (COM release,
             // thread-safe) with the `OutputFrame` wherever that happens.
@@ -602,6 +619,8 @@ impl Renderer {
             height: frame.height,
             pts_seconds: frame.pts_seconds(),
             color: frame.color_metadata.clone(),
+            crop: frame.crop,
+            orientation: frame.orientation,
             d3d_frame: None,
             recycle_drop: Some(Box::new(move || {
                 drop(keep_alive);
@@ -1524,6 +1543,8 @@ mod tests {
                 height: 1,
                 pts_seconds: i as f64,
                 color: ColorMetadata::default(),
+                crop: CropRect::default(),
+                orientation: FrameOrientation::default(),
                 d3d_frame: None,
                 recycle_drop: Some(Box::new(move || {
                     drops.fetch_add(1, Ordering::Relaxed);

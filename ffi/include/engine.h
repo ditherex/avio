@@ -1373,6 +1373,51 @@ int engine_frame_color_space(const struct engine_frame *frame);
 int engine_frame_color_range(const struct engine_frame *frame);
 
 /**
+ * Return the left crop inset of a frame in pixels (`AVFrame.crop_left`).
+ *
+ * Zero when the full frame is visible. Null-safe (returns 0), same
+ * contract as [`engine_frame_color_primaries`].
+ */
+uint32_t engine_frame_crop_left(const struct engine_frame *frame);
+
+/**
+ * Return the top crop inset of a frame in pixels (`AVFrame.crop_top`).
+ *
+ * Same source and null contract as [`engine_frame_crop_left`].
+ */
+uint32_t engine_frame_crop_top(const struct engine_frame *frame);
+
+/**
+ * Return the right crop inset of a frame in pixels (`AVFrame.crop_right`).
+ *
+ * Same source and null contract as [`engine_frame_crop_left`].
+ */
+uint32_t engine_frame_crop_right(const struct engine_frame *frame);
+
+/**
+ * Return the bottom crop inset of a frame in pixels (`AVFrame.crop_bottom`).
+ *
+ * Same source and null contract as [`engine_frame_crop_left`].
+ */
+uint32_t engine_frame_crop_bottom(const struct engine_frame *frame);
+
+/**
+ * Return the clockwise display rotation of a frame in degrees (`0..360`,
+ * from displaymatrix side data, 0 when absent).
+ *
+ * Null-safe (returns 0), same contract as [`engine_frame_crop_left`].
+ */
+int engine_frame_rotation_degrees(const struct engine_frame *frame);
+
+/**
+ * Return whether a frame flips vertically on display (negative
+ * displaymatrix determinant: 1 flips, 0 presents as decoded).
+ *
+ * Null-safe (returns 0), same contract as [`engine_frame_crop_left`].
+ */
+int engine_frame_flip_vertical(const struct engine_frame *frame);
+
+/**
  * Release a frame back to the engine's pool.
  *
  * Must be called exactly once for each frame acquired via `engine_acquire_frame`.
