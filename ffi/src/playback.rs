@@ -438,11 +438,34 @@ impl Renderer {
         })
     }
 
-    /// D3D11VA → D3D11 native import (Windows + `d3d11` feature). Zero-copy:
-    /// the import `AddRef`s the decoder texture and the resulting
-    /// [`D3dFrame`] rides in the [`OutputFrame`] until release, so the pool
-    /// slot stays pinned exactly as long as the texture is reachable
+    /// D3D11VA → D3D11 (Windows + `d3d11` feature). Tier 0 is the zero-copy
+    /// native import: the import `AddRef`s the decoder texture and the
+    /// resulting [`D3dFrame`] rides in the [`OutputFrame`] until release, so
+    /// the pool slot stays pinned exactly as long as the texture is reachable
     /// (mpv `video/out/d3d11/hwdec_d3d11va.c:247-282`; docs/19 §1d).
+    ///
+    /// Tier 1 (docs/14 §7 rule 2): when the native import fails with a
+    /// stageable error (see `should_stage_after_import_error` — share,
+    /// format, and other row-scoped failures), the frame falls back
+    /// per-frame to staging readback + `UpdateSubresource` re-upload on the
+    /// same render thread (§8 — blocking calls stay here, no new threads).
+    /// Non-stageable import errors (wrong handle kind, not-compiled) return
+    /// unchanged. The fallback stays silent: `tracing::debug` only, never a
+    /// bus warning (docs/14 §10.5). Readback/upload errors propagate as `Err`
+    /// into the existing warned-once render-loop path — no new warning state.
+    ///
+    /// The re-uploaded frame flows through the SAME `OutputFrame` /
+    /// `D3dFrame` / present tail as native (single construction below — no
+    /// second present tail): the upload texture is single-slice at container
+    /// dims with the same per-plane SRVs, so the converter `blt` and the
+    /// embedder sample it identically.
+    ///
+    /// Probing note: prober selection stays VAAPI-only for now (a later
+    /// step). The trigger that future D3D prober will use is the per-codec
+    /// Tier-1 pin: repeated per-frame stage engagements on one codec (or an
+    /// explicit Tier-1 force for the Pixel-2 run) promote the codec to open
+    /// Tier-1-first; this branch stays per-frame regardless, so a pinned
+    /// Tier-1 codec and an unpinned one take the same code path here.
     #[cfg(all(target_os = "windows", feature = "d3d11"))]
     fn render_d3d11va(&mut self, frame: HwFrame) -> Result<OutputFrame, EngineError> {
         let device = self.d3d11_device.as_ref().ok_or_else(|| {
@@ -451,8 +474,30 @@ impl Renderer {
             )
         })?;
 
-        let d3d_frame = engine_interop::windows_d3d11va_d3d::import_d3d11va_to_d3d(&frame, device)
-            .map_err(EngineError::from)?;
+        let d3d_frame = match engine_interop::windows_d3d11va_d3d::import_d3d11va_to_d3d(
+            &frame, device,
+        ) {
+            Ok(native) => native,
+            Err(import_err) => {
+                if !engine_interop::windows_d3d11va_d3d::should_stage_after_import_error(
+                    &import_err,
+                ) {
+                    return Err(EngineError::from(import_err));
+                }
+                tracing::debug!(
+                    error = %import_err,
+                    "d3d11va zero-copy import failed; falling back to staging readback upload"
+                );
+                let cpu =
+                    engine_interop::windows_d3d11va_d3d::readback_d3d11va_to_cpu(&frame, device)
+                        .map_err(EngineError::from)?;
+                // `frame` (and its decoder-pool surface) releases when it
+                // drops at function end — the synchronous copy above already
+                // holds no reference, so Tier 1 pins the slot for less time
+                // than Tier 0 holds the import (docs/14 §5).
+                D3dFrame::upload_cpu_frame(device, &cpu).map_err(EngineError::from)?
+            }
+        };
 
         Ok(OutputFrame {
             native_handle: d3d_frame.resource_ptr,

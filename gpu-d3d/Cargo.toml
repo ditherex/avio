@@ -13,6 +13,9 @@ d3d12 = ["dep:windows", "dep:gpu-allocator"]
 
 [dependencies]
 engine-core   = { path = "../core" }
+# CpuFrame carrier for the Tier-1 re-upload (`D3dFrame::upload_cpu_frame`,
+# docs/14 §6). Decode never depends back on this crate, so no cycle.
+engine-decode = { path = "../decode" }
 thiserror     = { workspace = true }
 anyhow        = { workspace = true }
 tracing       = { workspace = true }
