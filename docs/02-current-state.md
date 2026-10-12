@@ -316,3 +316,12 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     `present/src/window.rs` (`BorrowedWindow` from any toolkit handle +
     3 headless tests) + example rewire (Win32→HWND match removed).
     Rule kept: library never creates windows or pumps loops.
+31. Tier-1 completion wave (coordinator): D3D wiring (fallthrough +
+    `upload_cpu_frame`, shared tail, no pool), VT lock arm (gate-before-
+    lock + RAII unlock, C-only CoreVideo decls, shadow-harness proven),
+    NVDEC copy arm (dlopen design, full feature compile without driver,
+    per-plane descriptors), present `Surface::from_window` (Mode-B path
+    complete). Findings kept honest: NVDEC handle never constructed in
+    decode (CUDA-arm follow-up filed in TODO), VT link-time + Mac compile
+    box-gated, D3D feature-msvc needs the box (ffmpeg sysroot). Matrix:
+    367/367 + C 10/10 + msvc zero (stub/feature-max).
