@@ -33,9 +33,14 @@ pub mod ffi;
 
 pub mod params;
 pub mod pipeline;
+pub mod subtitle;
 
 pub use params::RenderParams;
 pub use pipeline::{RenderOutput, RenderPipeline};
+pub use subtitle::{
+    blend_bgra_over_rgba, NullSubtitleRenderer, SubtitleBbox, SubtitleBitmap, SubtitleEvent,
+    SubtitleEventKind, SubtitleOverlay, SubtitleRenderer,
+};
 
 use thiserror::Error;
 
