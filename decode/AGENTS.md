@@ -1,6 +1,6 @@
 # `decode/` — engine-decode
 
-FFmpeg wrapper: demux, decode, HW-surface extraction only. Reuse verdict: thin wrapper, never codec internals (`docs/01-master-plan.md` §9; `docs/04-decisions.md` 2026-10 binding entry).
+FFmpeg wrapper: demux, decode, HW-surface extraction only. Reuse verdict: thin wrapper, never codec internals (`docs/01-master-plan.md` §9 and `docs/04-decisions.md` 2026-10 binding entry).
 
 ## Commands (from repo root)
 
@@ -16,12 +16,12 @@ cargo run -p engine-decode --example phase0_dump --features ffmpeg  # headless d
 ## Boundaries
 
 - One file per agent max (`docs/13-parallel-agents.md`): `src/demux.rs`, `src/decoder.rs`, `src/audio.rs`, `src/hw_accel.rs`, `src/hw_frame.rs`, `src/packet_queue.rs`.
-- `StreamInfo`/`Demuxer` are read by `ffi/src/lib.rs` (`MediaInfo` fill) — shape changes need the FFI reader updated in sequence.
-- `CpuFrame` lives in `src/hw_frame.rs` (re-exported at the crate root) — readback arms and `render/` import it; never create a second carrier.
+- `ffi/src/lib.rs` reads `StreamInfo`/`Demuxer` (`MediaInfo` fill) — shape changes need the FFI reader updated in sequence.
+- `CpuFrame` lives in `src/hw_frame.rs` (re-exported at the crate root) — readback arms and `render/` import it. Never create a second carrier.
 - `get_format` matches VAAPI only — a new HW kind must extend the match or decode silently falls back to software (no error, no crash).
-- `decode/` emits `HwFrame`; frame dispatch lives in `ffi/src/playback.rs` (`render_frame` ~275, with `render_vaapi` ~308 and `render_software` ~367 arms) — duplicate neither here. Per-frame tier fallback + probing pending per `docs/14` steps 3–4.
+- `decode/` emits `HwFrame`. Frame dispatch lives in `ffi/src/playback.rs` (`render_frame` ~275, with `render_vaapi` ~308 and `render_software` ~367 arms) — duplicate neither here. Per-frame tier fallback + probing pending per `docs/14` steps 3–4.
 
 ## Do NOT do here
 
-- Add codec implementations (`openh264`, `vpx-rs`, pure-Rust H.264) — decode stays a thin FFmpeg wrapper (root rule; `docs/04-decisions.md`).
-- Read `AVDictionaryEntry` lists directly; iterate tags with the `av_dict_get` loop (`docs/11-abi-blueprints.md` §2.5).
+- Add codec implementations (`openh264`, `vpx-rs`, pure-Rust H.264) — decode stays a thin FFmpeg wrapper (root rule and `docs/04-decisions.md`).
+- Read `AVDictionaryEntry` lists directly. Iterate tags with the `av_dict_get` loop (`docs/11-abi-blueprints.md` §2.5).

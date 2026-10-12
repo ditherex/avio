@@ -1,6 +1,6 @@
 # `xtask/` — build tooling (header gen, CI matrix)
 
-Three commands; CWD must be workspace root. Reconciliation history: `docs/archive/06-cbindgen-reconciliation.md`.
+Three commands. CWD must be workspace root. Reconciliation history: `docs/archive/06-cbindgen-reconciliation.md`.
 
 ## Commands (from repo root)
 

@@ -1,6 +1,6 @@
 # `present/` — engine-present (swapchain / surface)
 
-Native swapchain + `raw-window-handle` surface per OS. C-ABI `VkImage` handoff done + headless-verified; on-screen present is hardware-gated (`docs/05-next-steps.md` Step 4).
+Native swapchain + `raw-window-handle` surface per OS. C-ABI `VkImage` handoff done + headless-verified. On-screen present is hardware-gated (`docs/05-next-steps.md` Step 4).
 
 ## Commands (from repo root)
 
