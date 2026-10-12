@@ -47,6 +47,12 @@ pub enum GpuVulkanError {
     #[error("vkCreateDevice failed: {0}")]
     DeviceCreate(String),
 
+    /// An embedder-supplied Vulkan handle on the `wrap_external` path was
+    /// null (fail-closed before the loader is touched). No ABI impact: the
+    /// enum is `non_exhaustive` and this surfaces as a `GpuError` string.
+    #[error("invalid external Vulkan handle: {0}")]
+    InvalidExternalHandle(String),
+
     /// Swapchain creation or resize failed.
     #[error("swapchain error: {0}")]
     Swapchain(String),
