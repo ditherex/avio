@@ -2,6 +2,17 @@
 
 Recorded decisions with rationale. New entries go on top. Dates are approximate (session dates).
 
+## 2026-10-12 — D3D12 v1 is staging-upload, not native decode interop
+
+D3D12 v1 reuses the D3D11 decode path end to end: D3D11VA decode →
+D3D11 staging readback → `CpuFrame` → `CreateCommittedResource` upload
+→ present. No D3D12 readback heap. No native D3D12 decode interop. No
+D3D12 frame pool. This matches `docs/14` §4b ("D3D11VA→D3D12 readback
+goes through the D3D11 staging texture"). A readback heap or native
+interop needs its own entry with measured evidence that staging
+misses a shipped target. The baseline HD2500 box has no D3D12, so v1
+proof needs newer hardware or stays code-complete plus cross-compile.
+
 ## 2026-10-11 — License posture: audit findings, no relicense
 
 Finding: dev builds link GPLv3-effective FFmpeg dynamically. The nix
