@@ -44,7 +44,9 @@ If another pkg-config-based dependency is ever added, use the same `[env]` patte
   `~/.nix-profile/bin` is still empty (profile not yet rematerialized), it
   writes a degraded config with missing pc dirs. Re-run the script after
   the profile returns, then re-verify with `pkg-config --modversion`
-  before trusting a green check.
+  before trusting a green check. Single-output packages (`libplacebo`)
+  and bare-default outputs (`libva`, `vulkan-loader`) need the `out`
+  fallback query — there is no `dev`/`lib` output to find.
 
 ## Native dependency versions (bumped 2026-08)
 
