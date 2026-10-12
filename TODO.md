@@ -35,6 +35,12 @@
 
 ## IN PROGRESS
 
+- Native audio real (`agent/native-audio-real`) MERGED locally (push
+  queued): PipeWire real (`pipewire` 0.10, `pipewire-output`) + AUHAL
+  real (objc2-audio 0.3.2, `auhal-output`, darwin check 0) + selection
+  wiring (AUHAL→PipeWire→WASAPI→cpal→Null, bounded probes). pipewire
+  feature needs system libpipewire (absent here, recorded). Matrix
+  451/451 + darwin/msvc zero.
 - libass-real (`agent/libass-real`) MERGED locally (push queued):
   hand-declared minimal FFI (no new crate — crates.io libass-sys stale)
   + `AssSubtitleRenderer` + 17 headless tests + 3 box-gated raster tests.

@@ -351,3 +351,9 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     `AssSubtitleRenderer` (mpv draw_ass_rgba math, one documented
     premultiply deviation) + 17 headless + 3 box-gated raster tests.
     Feature link needs system libass (absent here). Matrix 436/436.
+36. Native audio real merged (coordinator, push queued): PipeWire real
+    backend (`pipewire` 0.10, SPA format map, thread-loop worker,
+    latency handshake) + AUHAL real backend (pull callback drain,
+    delay math, darwin cross-check 0 with 4 bugs fixed pre-merge) +
+    selection wiring with bounded probes. pipewire-output needs system
+    libpipewire (absent here). Matrix 451/451 + darwin/msvc zero.
