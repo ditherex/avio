@@ -44,8 +44,10 @@ const AVERROR_EAGAIN: i32 = -11;
 // ── D3D11VA pool sizing + refine gate (Blocker A, docs/22 §4 step 4) ─────────
 //
 // Pure functions over plain integers (no FFmpeg types) so the headless suite
-// pins them without a GPU or the `ffmpeg` feature. Compiled when testing or
-// when FFmpeg is linked; other stub builds skip them to stay warning-clean.
+// pins them without a GPU or the `ffmpeg` feature. Unconditional (not
+// `ffmpeg`-gated): `engine-ffi` imports the constants to tie its queue depths
+// to this formula (Mode-A sync contract, docs/24 §2.4), so gating them would
+// break every stub build of the FFI crate.
 //
 // * Pool formula: `codec_refs + queue + max_held`, floored at mpv's
 //   `HWDEC_EXTRA_FRAMES` (6); input 0 (dynamic pool) passes through.
@@ -55,26 +57,25 @@ const AVERROR_EAGAIN: i32 = -11;
 
 /// mpv `video/decode/vd_lavc.c:73`: default extra surfaces beyond the one
 /// libavcodec already includes in `initial_pool_size`.
-#[cfg(any(test, feature = "ffmpeg"))]
-pub(crate) const D3D11_MIN_EXTRA_FRAMES: u32 = 6;
+pub const D3D11_MIN_EXTRA_FRAMES: u32 = 6;
 
-/// avio output-queue depth: `ffi/src/playback.rs` builds the frame channel
-/// as `bounded(8)`. A named constant — not an inlined literal — so changing
-/// the queue forces this formula to be re-examined (docs/19 §1d).
-#[cfg(any(test, feature = "ffmpeg"))]
-pub(crate) const D3D11_OUTPUT_QUEUE_DEPTH: u32 = 8;
+/// Frames the decode→render channel may hold: must equal
+/// `engine-ffi`'s `FRAME_CHANNEL_DEPTH` (`ffi/src/playback.rs` builds the
+/// frame channel as `bounded(FRAME_CHANNEL_DEPTH)`). A named constant — not
+/// an inlined literal — on both sides, plus a headless test asserting
+/// equality, so changing the queue forces this formula to be re-examined
+/// (docs/19 §1d).
+pub const D3D11_OUTPUT_QUEUE_DEPTH: u32 = 8;
 
 /// Frames the embedder may hold past acquire: `engine_acquire_frame` hands
 /// the newest ready frame one at a time (docs/19 §6.3); 2 is headroom for one
 /// presented plus one in handoff. Mirrors mpv's `vo_get_num_frame_refs`
 /// default of 2 (`video/decode/vd_lavc.c:971`).
-#[cfg(any(test, feature = "ffmpeg"))]
-pub(crate) const D3D11_MAX_EMBEDDER_HELD: u32 = 2;
+pub const D3D11_MAX_EMBEDDER_HELD: u32 = 2;
 
 /// Numeric `AV_PIX_FMT_YUV420P` (0 — the first real format in `pixfmt.h`).
 /// Drift-pinned against the real binding by `yuv420p_const_matches_ffmpeg`.
-#[cfg(any(test, feature = "ffmpeg"))]
-pub(crate) const AV_PIX_FMT_YUV420P_I32: i32 = 0;
+pub const AV_PIX_FMT_YUV420P_I32: i32 = 0;
 
 /// Extra surfaces beyond libavcodec's included one, floored at mpv's default.
 ///
@@ -82,8 +83,7 @@ pub(crate) const AV_PIX_FMT_YUV420P_I32: i32 = 0;
 /// HWDEC_EXTRA_FRAMES`, raised to `vo_refs + HWDEC_EXTRA_INFLIGHT_FRAMES(3)`
 /// for native (non-copying) backends. avio's analog: the output queue plus
 /// embedder-held frames, plus the 1 already included — hence `+ 1`.
-#[cfg(any(test, feature = "ffmpeg"))]
-pub(crate) fn d3d11_extra_frames(output_queue_depth: u32, max_embedder_held: u32) -> u32 {
+pub fn d3d11_extra_frames(output_queue_depth: u32, max_embedder_held: u32) -> u32 {
     core::cmp::max(
         D3D11_MIN_EXTRA_FRAMES,
         output_queue_depth + max_embedder_held + 1,
@@ -96,12 +96,7 @@ pub(crate) fn d3d11_extra_frames(output_queue_depth: u32, max_embedder_held: u32
 /// (includes 1 in-use surface). mpv (`vd_lavc.c:997-999`): `if
 /// (initial_pool_size) initial_pool_size += extra - 1` — 0 means the hwaccel
 /// supports dynamic allocation and must be left alone.
-#[cfg(any(test, feature = "ffmpeg"))]
-pub(crate) fn d3d11_pool_size(
-    codec_initial: u32,
-    output_queue_depth: u32,
-    max_embedder_held: u32,
-) -> u32 {
+pub fn d3d11_pool_size(codec_initial: u32, output_queue_depth: u32, max_embedder_held: u32) -> u32 {
     if codec_initial == 0 {
         return 0;
     }
@@ -111,8 +106,7 @@ pub(crate) fn d3d11_pool_size(
 /// Refine gate (mpv `video/d3d.c:144-156`): `true` unless the frames
 /// context's `sw_format` is planar YUV420P, which maps to
 /// `DXGI_FORMAT_420_OPAQUE` with no shader support.
-#[cfg(any(test, feature = "ffmpeg"))]
-pub(crate) fn d3d11_needs_shader_resource(sw_format: i32) -> bool {
+pub fn d3d11_needs_shader_resource(sw_format: i32) -> bool {
     sw_format != AV_PIX_FMT_YUV420P_I32
 }
 

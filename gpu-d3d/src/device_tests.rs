@@ -7,9 +7,13 @@
 #![cfg(all(test, target_os = "windows", feature = "d3d11"))]
 
 use super::device::{AdapterSelector, D3dDevice};
+use super::device::{D3D11_MIN_FEATURE_LEVEL, D3D11_REQUIRED_CREATE_FLAGS, D3D11_REQUIRED_FORMATS};
 use crate::GpuD3dError;
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12,
 };
@@ -128,6 +132,41 @@ fn drop_wrapped_device_leaves_caller_ref_alive() {
     assert_eq!(second.device_ptr(), caller_ptr, "same device again");
     drop(second);
     // owner still owns its original reference and drops cleanly.
+}
+
+// ---------------------------------------------------------------------------
+// Mode-A requirements query: static facts pinned against the bindings
+// ---------------------------------------------------------------------------
+
+/// The unconditional requirement facts in `device.rs` must equal the real
+/// `windows-rs` constants. The FFI requirements query serves the plain
+/// integers on every config (including stub builds that cannot name the
+/// COM types), so this test is the only place the two spellings meet.
+#[test]
+fn requirements_facts_match_bindings() {
+    assert_eq!(
+        D3D11_REQUIRED_CREATE_FLAGS,
+        (D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0 as u32) | (D3D11_CREATE_DEVICE_BGRA_SUPPORT.0 as u32),
+        "create flags are VIDEO_SUPPORT|BGRA_SUPPORT"
+    );
+    assert_eq!(
+        D3D11_MIN_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0.0 as u32,
+        "feature-level floor is 11_0"
+    );
+    assert_eq!(
+        D3D11_REQUIRED_FORMATS.len(),
+        2,
+        "NV12 + BGRA8, no silent emptying (docs/20 §3.3)"
+    );
+    assert!(
+        D3D11_REQUIRED_FORMATS.contains(&(DXGI_FORMAT_NV12.0 as u32, "sample")),
+        "NV12 must stay shader-sampleable"
+    );
+    assert!(
+        D3D11_REQUIRED_FORMATS
+            .contains(&(DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32, "sample,render-target")),
+        "BGRA8 must stay a render target"
+    );
 }
 
 // ---------------------------------------------------------------------------

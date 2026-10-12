@@ -53,9 +53,33 @@ use crossbeam_channel::{bounded, Receiver, Sender};
 use engine_core::{
     EngineError, EngineEvent, EventBus, MediaClock, PlaybackParams, PlaybackState, PropertyRegistry,
 };
-use engine_decode::{DecodeError, HwFrame, VideoDecoder};
+use engine_decode::{ColorMetadata, DecodeError, HwFrame, VideoDecoder};
 use engine_gpu_d3d::{D3dDevice, D3dFrame};
 use parking_lot::Mutex;
+
+// ── Frames-in-flight bounds (Mode-A sync contract, docs/24 §2.4) ────────────
+//
+// Per-backend ordering rule, written down before hardware runs:
+// * D3D11: one shared device orders decode writes and embedder reads. The
+//   embedder may `Present` freely (thread-safe) but must not issue immediate-
+//   context work concurrently with engine calls. No fences (docs/22 §1f).
+// * Vulkan: semaphore plumbing (`wait`/`signal` on the frame) exists but no
+//   hardware run proves it yet.
+// * D3D12 / Metal: no rule stated. Silent gap, not an invented one.
+//
+// The D3D11VA decoder pool is sized from these bounds
+// (`engine-decode` `d3d11_pool_size`: codec refs + queue + embedder-held,
+// floored at 6): `FRAME_CHANNEL_DEPTH` feeds the formula's queue term, so the
+// two crates share the value through the decode-side constant and the
+// `pool_inputs_match_channel_bounds` test pins them together. `OutputQueue`
+// evicts the oldest frame when full, so it never pins more than its capacity.
+
+/// Depth of the decode→render frame channel. Must equal
+/// `engine_decode::decoder::D3D11_OUTPUT_QUEUE_DEPTH` (pool-formula input).
+pub(crate) const FRAME_CHANNEL_DEPTH: usize = 8;
+
+/// Capacity of the render→caller output queue (evict-oldest when full).
+pub(crate) const OUTPUT_QUEUE_DEPTH: usize = 3;
 
 // ── Command / message types ────────────────────────────────────────────────
 
@@ -105,6 +129,10 @@ pub(crate) struct OutputFrame {
     pub(crate) height: u32,
     /// Presentation timestamp in seconds.
     pub(crate) pts_seconds: f64,
+    /// Source colour metadata (`AVCOL_*` values + HDR10), cloned from the
+    /// decoded [`HwFrame`]. Surfaced per-frame via the `engine_frame_color_*`
+    /// getters so the embedder samples the texture with confidence.
+    pub(crate) color: ColorMetadata,
     /// Imported D3D11 frame (texture + slice + pool-slot guard), present only
     /// on the D3D11VA path. Held here so the texture outlives the queue and
     /// is still alive when `engine_d3d11_present_frame` runs; drops (COM
@@ -381,6 +409,7 @@ impl Renderer {
                     width: out.width,
                     height: out.height,
                     pts_seconds: frame.pts_seconds(),
+                    color: frame.color_metadata.clone(),
                     d3d_frame: None,
                     recycle_drop: Some(Box::new(move || drop(out))),
                 });
@@ -403,6 +432,7 @@ impl Renderer {
             width: out.width,
             height: out.height,
             pts_seconds: frame.pts_seconds(),
+            color: frame.color_metadata.clone(),
             d3d_frame: None,
             recycle_drop: Some(Box::new(move || drop(out))),
         })
@@ -429,6 +459,7 @@ impl Renderer {
             width: d3d_frame.width,
             height: d3d_frame.height,
             pts_seconds: frame.pts_seconds(),
+            color: frame.color_metadata.clone(),
             d3d_frame: Some(d3d_frame),
             // No closure needed: the `d3d_frame` field drops (COM release,
             // thread-safe) with the `OutputFrame` wherever that happens.
@@ -487,6 +518,7 @@ impl Renderer {
             width: frame.width,
             height: frame.height,
             pts_seconds: frame.pts_seconds(),
+            color: frame.color_metadata.clone(),
             d3d_frame: None,
             recycle_drop: Some(Box::new(move || {
                 drop(keep_alive);
@@ -1051,7 +1083,7 @@ impl PlaybackSession {
         clock: Arc<MediaClock>,
         params: Arc<Mutex<PlaybackParams>>,
     ) -> Self {
-        let (frame_tx, frame_rx) = bounded(8);
+        let (frame_tx, frame_rx) = bounded(FRAME_CHANNEL_DEPTH);
         let (ctrl_tx, ctrl_rx) = bounded(8);
         let (shutdown_tx, shutdown_rx) = bounded(1);
         let (recycle_tx, recycle_rx) = bounded(16);
@@ -1081,7 +1113,7 @@ impl PlaybackSession {
             shutdown_rx,
             recycle_tx,
             recycle_rx,
-            output: Arc::new(OutputQueue::new(3)),
+            output: Arc::new(OutputQueue::new(OUTPUT_QUEUE_DEPTH)),
             state_txs: Mutex::new(Vec::new()),
             renderer: None,
             threads: Vec::new(),
@@ -1270,7 +1302,7 @@ mod tests {
     #[test]
     fn output_queue_evicts_oldest() {
         let drops = Arc::new(AtomicUsize::new(0));
-        let q = OutputQueue::new(3);
+        let q = OutputQueue::new(OUTPUT_QUEUE_DEPTH);
 
         for i in 0..5 {
             let drops = Arc::clone(&drops);
@@ -1279,6 +1311,7 @@ mod tests {
                 width: i as u32,
                 height: 1,
                 pts_seconds: i as f64,
+                color: ColorMetadata::default(),
                 d3d_frame: None,
                 recycle_drop: Some(Box::new(move || {
                     drops.fetch_add(1, Ordering::Relaxed);
@@ -1287,8 +1320,8 @@ mod tests {
             q.push(frame);
         }
 
-        // Capacity 3 → the two oldest (0, 1) were evicted and their drop
-        // closures ran synchronously on push.
+        // Capacity OUTPUT_QUEUE_DEPTH → the two oldest (0, 1) were evicted
+        // and their drop closures ran synchronously on push.
         assert_eq!(q.len(), 3);
         assert_eq!(drops.load(Ordering::Relaxed), 2);
 
@@ -1300,6 +1333,26 @@ mod tests {
         let third = q.pop().unwrap();
         assert_eq!(third.pts_seconds, 4.0);
         assert!(q.pop().is_none());
+    }
+
+    /// The frame-channel bound feeds the D3D11VA pool formula: changing one
+    /// without the other starves or wastes decoder surfaces (docs/24 §2.4).
+    /// The formula itself is pinned in `engine-decode`; this test pins the
+    /// tie between the two crates.
+    #[test]
+    fn pool_inputs_match_channel_bounds() {
+        use engine_decode::decoder::{
+            d3d11_pool_size, D3D11_MAX_EMBEDDER_HELD, D3D11_OUTPUT_QUEUE_DEPTH,
+        };
+        assert_eq!(
+            FRAME_CHANNEL_DEPTH, D3D11_OUTPUT_QUEUE_DEPTH as usize,
+            "pool queue term tracks the frame channel"
+        );
+        // Non-floor case: pool = codec + queue + held.
+        assert_eq!(
+            d3d11_pool_size(10, FRAME_CHANNEL_DEPTH as u32, D3D11_MAX_EMBEDDER_HELD),
+            10 + FRAME_CHANNEL_DEPTH as u32 + D3D11_MAX_EMBEDDER_HELD
+        );
     }
 
     /// A D3D11VA frame on a Windows build without the `d3d11` feature must
@@ -2233,7 +2286,7 @@ mod tests {
             recycle_rx,
             shutdown_rx,
             state_rx,
-            output: Arc::new(OutputQueue::new(3)),
+            output: Arc::new(OutputQueue::new(OUTPUT_QUEUE_DEPTH)),
             shared,
             renderer: Renderer::new(),
             awaiting_seek: false,

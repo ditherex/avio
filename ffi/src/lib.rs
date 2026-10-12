@@ -1063,6 +1063,13 @@ pub struct EngineFrame {
     subresource: u32,
     /// `DXGI_FORMAT` read from `GetDesc` at import, 0 unless D3D11.
     dxgi_format: u32,
+    /// Source colour metadata (`AVCOL_*` values from the bitstream, cloned
+    /// from the decoded frame). Read via the `engine_frame_color_*` getters.
+    /// `AVCOL_*_UNSPECIFIED` (2) when the bitstream named no value.
+    color_primaries: c_int,
+    color_trc: c_int,
+    colorspace: c_int,
+    color_range: c_int,
     /// Recycle plumbing: sends the backing frame back to the render thread.
     recycle: RecycleHandle,
 }
@@ -3574,6 +3581,10 @@ pub unsafe extern "C" fn engine_acquire_frame(ctx: *mut EngineCtx) -> *mut Engin
             pts_seconds: out.pts_seconds,
             subresource: out.d3d_frame.as_ref().map(|f| f.subresource).unwrap_or(0),
             dxgi_format: out.d3d_frame.as_ref().map(|f| f.dxgi_format).unwrap_or(0),
+            color_primaries: out.color.color_primaries,
+            color_trc: out.color.color_trc,
+            colorspace: out.color.colorspace,
+            color_range: out.color.color_range,
             recycle: RecycleHandle {
                 tx,
                 frame: Some(out),
@@ -3662,6 +3673,60 @@ pub unsafe extern "C" fn engine_frame_dxgi_format(frame: *const EngineFrame) -> 
             return 0;
         };
         frame.dxgi_format
+    })
+}
+
+/// Return the colour primaries of a frame (`AVCOL_PRI_*` from the bitstream).
+///
+/// Rendered Vulkan output carries its source's colour. `AVCOL_PRI_UNSPECIFIED`
+/// (2) when the bitstream named no value. Null-safe (returns 0), same
+/// contract as [`engine_frame_subresource`].
+#[no_mangle]
+pub unsafe extern "C" fn engine_frame_color_primaries(frame: *const EngineFrame) -> c_int {
+    ffi_guard(std::ptr::null(), 0, || {
+        let Some(frame) = (unsafe { frame.as_ref() }) else {
+            return 0;
+        };
+        frame.color_primaries
+    })
+}
+
+/// Return the transfer characteristic of a frame (`AVCOL_TRC_*`).
+///
+/// Same source and null contract as [`engine_frame_color_primaries`].
+#[no_mangle]
+pub unsafe extern "C" fn engine_frame_color_trc(frame: *const EngineFrame) -> c_int {
+    ffi_guard(std::ptr::null(), 0, || {
+        let Some(frame) = (unsafe { frame.as_ref() }) else {
+            return 0;
+        };
+        frame.color_trc
+    })
+}
+
+/// Return the YCbCr matrix coefficients of a frame (`AVCOL_SPC_*`).
+///
+/// Same source and null contract as [`engine_frame_color_primaries`].
+#[no_mangle]
+pub unsafe extern "C" fn engine_frame_color_space(frame: *const EngineFrame) -> c_int {
+    ffi_guard(std::ptr::null(), 0, || {
+        let Some(frame) = (unsafe { frame.as_ref() }) else {
+            return 0;
+        };
+        frame.colorspace
+    })
+}
+
+/// Return the luma/chroma range of a frame (`AVCOL_RANGE_*`).
+///
+/// Same source and null contract as [`engine_frame_color_primaries`].
+#[no_mangle]
+pub unsafe extern "C" fn engine_frame_color_range(frame: *const EngineFrame) -> c_int {
+    ffi_guard(std::ptr::null(), 0, || {
+        let Some(frame) = (unsafe { frame.as_ref() }) else {
+            return 0;
+        };
+        frame.color_range
     })
 }
 
@@ -3795,6 +3860,265 @@ pub unsafe extern "C" fn engine_d3d11_present_frame(
             });
             -1
         }
+    })
+}
+
+// ── Mode-A requirements queries + device wrap (docs/24 §2.2–2.3) ───────────
+//
+// The engine tells the embedder what it needs *before* device creation, so a
+// caller-supplied device arrives correct instead of failing late in
+// `engine_create`. D3D11 wraps at `engine_create` already; Vulkan, D3D12, and
+// Metal wrap through the entries below. D3D12 and Metal publish no
+// requirements yet (no format/flag tables exist in-tree; both device paths
+// are stubs), so no query entry exists for them — deferred, never guessed.
+// D3D11 needs no wrap entry (it wraps at create).
+
+/// D3D11 device requirements for an embedder-created device.
+///
+/// All values are static facts, probed nowhere: the same device the engine
+/// would create carries `VIDEO_SUPPORT|BGRA_SUPPORT`, the feature-level floor
+/// is 11_0, and `CheckFormatSupport` must pass for every listed format.
+#[repr(C)]
+pub struct EngineD3d11Requirements {
+    /// Creation flags (`D3D11_CREATE_DEVICE_VIDEO_SUPPORT |
+    /// D3D11_CREATE_DEVICE_BGRA_SUPPORT`).
+    pub create_flags: u32,
+    /// Feature-level floor as the packed `D3D_FEATURE_LEVEL` integer
+    /// (`0xB000` = 11_0).
+    pub min_feature_level: u32,
+    /// Entries used in `formats`.
+    pub format_count: u32,
+    /// `DXGI_FORMAT` values the engine gates (NV12, BGRA8). Extra slots stay
+    /// 0; read only the first `format_count`.
+    pub formats: [u32; 4],
+}
+
+/// Vulkan device requirements for an embedder-created device.
+///
+/// Extension pointers reference static storage. Keep them, never free them.
+/// Counts tell how many entries of each array are valid.
+#[repr(C)]
+pub struct EngineVulkanRequirements {
+    /// Vulkan API version the engine requests (spec packing; 1.1).
+    pub api_version: u32,
+    /// Entries used in `instance_exts`.
+    pub instance_ext_count: u32,
+    /// Instance extensions the engine always enables (decode/import path).
+    pub instance_exts: [*const c_char; 1],
+    /// Entries used in `wsi_instance_exts`.
+    pub wsi_instance_ext_count: u32,
+    /// Instance extensions for the present path only (`VK_KHR_surface` plus
+    /// one per Linux display protocol). Unused for pure decode/import.
+    pub wsi_instance_exts: [*const c_char; 4],
+    /// Entries used in `device_exts`.
+    pub device_ext_count: u32,
+    /// Device extensions the engine always enables (decode/import path).
+    pub device_exts: [*const c_char; 8],
+    /// Entries used in `swapchain_device_exts`.
+    pub swapchain_device_ext_count: u32,
+    /// Device extensions for the present path only. Unused for pure
+    /// decode/import.
+    pub swapchain_device_exts: [*const c_char; 1],
+}
+
+/// Static extension-name storage for [`engine_vulkan_requirements`].
+///
+/// NUL-terminated literals (plain `&str` tables cannot serve as `const char*`).
+/// The `vulkan_requirements_names_match_tables` test pins every entry against
+/// the canonical `engine-gpu-vulkan` tables.
+static VULKAN_REQ_INSTANCE_EXTS: &[&CStr] = &[c"VK_KHR_get_physical_device_properties2"];
+static VULKAN_REQ_WSI_INSTANCE_EXTS: &[&CStr] = &[
+    c"VK_KHR_surface",
+    c"VK_KHR_xcb_surface",
+    c"VK_KHR_xlib_surface",
+    c"VK_KHR_wayland_surface",
+];
+static VULKAN_REQ_DEVICE_EXTS: &[&CStr] = &[
+    c"VK_KHR_external_memory",
+    c"VK_KHR_external_memory_fd",
+    c"VK_EXT_external_memory_dma_buf",
+    c"VK_EXT_image_drm_format_modifier",
+    c"VK_KHR_bind_memory2",
+    c"VK_KHR_get_memory_requirements2",
+    c"VK_KHR_image_format_list",
+    c"VK_KHR_sampler_ycbcr_conversion",
+];
+static VULKAN_REQ_SWAPCHAIN_DEVICE_EXTS: &[&CStr] = &[c"VK_KHR_swapchain"];
+
+/// Report the D3D11 device requirements (docs/24 §2.2).
+///
+/// Runs before device creation on any config, including stub builds: the
+/// facts are static, probed nowhere. Returns 0 on success, `-100` on null
+/// `out`.
+#[no_mangle]
+pub unsafe extern "C" fn engine_d3d11_requirements(out: *mut EngineD3d11Requirements) -> c_int {
+    ffi_guard(std::ptr::null(), -100, || {
+        let Some(out) = (unsafe { out.as_mut() }) else {
+            return -100;
+        };
+        out.create_flags = engine_gpu_d3d::device::D3D11_REQUIRED_CREATE_FLAGS;
+        out.min_feature_level = engine_gpu_d3d::device::D3D11_MIN_FEATURE_LEVEL;
+        let table = engine_gpu_d3d::device::D3D11_REQUIRED_FORMATS;
+        out.format_count = table.len() as u32;
+        out.formats = [0; 4];
+        for (i, (fmt, _)) in table.iter().enumerate() {
+            out.formats[i] = *fmt;
+        }
+        0
+    })
+}
+
+/// Report the Vulkan device requirements (docs/24 §2.2).
+///
+/// Same pre-creation contract as [`engine_d3d11_requirements`]. Extension
+/// pointers stay valid forever (static storage). Returns 0 on success,
+/// `-100` on null `out`.
+#[no_mangle]
+pub unsafe extern "C" fn engine_vulkan_requirements(out: *mut EngineVulkanRequirements) -> c_int {
+    ffi_guard(std::ptr::null(), -100, || {
+        let Some(out) = (unsafe { out.as_mut() }) else {
+            return -100;
+        };
+        out.api_version = engine_gpu_vulkan::device::VULKAN_REQUIRED_API_VERSION;
+        out.instance_ext_count = VULKAN_REQ_INSTANCE_EXTS.len() as u32;
+        for (i, s) in VULKAN_REQ_INSTANCE_EXTS.iter().enumerate() {
+            out.instance_exts[i] = s.as_ptr();
+        }
+        out.wsi_instance_ext_count = VULKAN_REQ_WSI_INSTANCE_EXTS.len() as u32;
+        for (i, s) in VULKAN_REQ_WSI_INSTANCE_EXTS.iter().enumerate() {
+            out.wsi_instance_exts[i] = s.as_ptr();
+        }
+        out.device_ext_count = VULKAN_REQ_DEVICE_EXTS.len() as u32;
+        for (i, s) in VULKAN_REQ_DEVICE_EXTS.iter().enumerate() {
+            out.device_exts[i] = s.as_ptr();
+        }
+        out.swapchain_device_ext_count = VULKAN_REQ_SWAPCHAIN_DEVICE_EXTS.len() as u32;
+        for (i, s) in VULKAN_REQ_SWAPCHAIN_DEVICE_EXTS.iter().enumerate() {
+            out.swapchain_device_exts[i] = s.as_ptr();
+        }
+        0
+    })
+}
+
+/// Adopt a caller-created `VkDevice` into this context (docs/24 §2.3).
+///
+/// Reject-early shape: null ctx or null device reports `-100`; a context
+/// created for another backend reports `-1` with a diagnostic. Wrap itself
+/// is Phase 2 work (`VulkanDevice::create` ignores a caller device today),
+/// so a well-formed call still reports `-1` with a `NotBuilt`-style
+/// diagnostic through `engine_last_error`. Never a silent success.
+///
+/// # Safety
+///
+/// `vk_device`, when non-null, must be a live `VkDevice` (forwarded to the
+/// wrap contract when wrap lands).
+#[no_mangle]
+pub unsafe extern "C" fn engine_vulkan_wrap_device(
+    ctx: *mut EngineCtx,
+    vk_device: *mut c_void,
+) -> c_int {
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+            return -100;
+        };
+        if vk_device.is_null() {
+            ctx.set_error(&EngineError::InvalidState(
+                "engine_vulkan_wrap_device: vk_device was null".into(),
+            ));
+            return -100;
+        }
+        if ctx.backend != EngineBackend::Vulkan {
+            ctx.set_error(&EngineError::InvalidState(
+                "engine_vulkan_wrap_device: context backend is not Vulkan".into(),
+            ));
+            return -1;
+        }
+        let _ = vk_device;
+        ctx.set_error(&EngineError::GpuError {
+            backend: "vulkan".into(),
+            msg: "Vulkan device wrap is not built yet. The engine ignores a caller VkDevice."
+                .into(),
+        });
+        -1
+    })
+}
+
+/// Adopt a caller-created `ID3D12Device` into this context (docs/24 §2.3).
+///
+/// Same reject-early shape as [`engine_vulkan_wrap_device`]. D3D12 stays a
+/// `docs/19` non-goal (`D3dDevice::create_d3d12` reports `NotBuilt`), so a
+/// well-formed call reports `-1` with a diagnostic. Never a silent success.
+///
+/// # Safety
+///
+/// `d3d12_device`, when non-null, must be a live `ID3D12Device *`.
+#[no_mangle]
+pub unsafe extern "C" fn engine_d3d12_wrap_device(
+    ctx: *mut EngineCtx,
+    d3d12_device: *mut c_void,
+) -> c_int {
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+            return -100;
+        };
+        if d3d12_device.is_null() {
+            ctx.set_error(&EngineError::InvalidState(
+                "engine_d3d12_wrap_device: d3d12_device was null".into(),
+            ));
+            return -100;
+        }
+        if ctx.backend != EngineBackend::D3D12 {
+            ctx.set_error(&EngineError::InvalidState(
+                "engine_d3d12_wrap_device: context backend is not D3D12".into(),
+            ));
+            return -1;
+        }
+        let _ = d3d12_device;
+        ctx.set_error(&EngineError::GpuError {
+            backend: "d3d".into(),
+            msg: "D3D12 device wrap is not built. D3D12 stays a non-goal.".into(),
+        });
+        -1
+    })
+}
+
+/// Adopt a caller-created `MTLDevice` into this context (docs/24 §2.3).
+///
+/// Same reject-early shape as [`engine_vulkan_wrap_device`]. The Metal
+/// backend is a Phase 3 stub (`MetalDevice::create` reports `NotBuilt`), so
+/// a well-formed call reports `-1` with a diagnostic. Never a silent
+/// success.
+///
+/// # Safety
+///
+/// `mtl_device`, when non-null, must be a live `id<MTLDevice>`.
+#[no_mangle]
+pub unsafe extern "C" fn engine_metal_wrap_device(
+    ctx: *mut EngineCtx,
+    mtl_device: *mut c_void,
+) -> c_int {
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+            return -100;
+        };
+        if mtl_device.is_null() {
+            ctx.set_error(&EngineError::InvalidState(
+                "engine_metal_wrap_device: mtl_device was null".into(),
+            ));
+            return -100;
+        }
+        if ctx.backend != EngineBackend::Metal {
+            ctx.set_error(&EngineError::InvalidState(
+                "engine_metal_wrap_device: context backend is not Metal".into(),
+            ));
+            return -1;
+        }
+        let _ = mtl_device;
+        ctx.set_error(&EngineError::GpuError {
+            backend: "metal".into(),
+            msg: "Metal device wrap is not built yet. The Metal backend is a Phase 3 stub.".into(),
+        });
+        -1
     })
 }
 
@@ -9751,6 +10075,174 @@ mod tests {
             ctx.last_error.lock().is_some(),
             "failures must leave a diagnostic for engine_last_error"
         );
+    }
+
+    #[test]
+    fn mode_a_requirements_report_static_facts() {
+        unsafe {
+            assert_eq!(engine_d3d11_requirements(std::ptr::null_mut()), -100);
+            assert_eq!(engine_vulkan_requirements(std::ptr::null_mut()), -100);
+        }
+        let mut d3d11 = std::mem::MaybeUninit::<EngineD3d11Requirements>::zeroed();
+        let mut vk = std::mem::MaybeUninit::<EngineVulkanRequirements>::zeroed();
+        unsafe {
+            assert_eq!(engine_d3d11_requirements(d3d11.as_mut_ptr()), 0);
+            assert_eq!(engine_vulkan_requirements(vk.as_mut_ptr()), 0);
+            let d3d11 = d3d11.assume_init();
+            assert_eq!(d3d11.create_flags, 0x820, "VIDEO_SUPPORT|BGRA_SUPPORT");
+            assert_eq!(d3d11.min_feature_level, 0xB000, "FL 11_0 floor");
+            assert_eq!(d3d11.format_count, 2);
+            assert_eq!([d3d11.formats[0], d3d11.formats[1]], [103, 87]);
+            let vk = vk.assume_init();
+            assert_eq!(vk.api_version, 0x401000, "Vulkan 1.1 packing");
+            assert_eq!(vk.instance_ext_count, 1);
+            assert_eq!(vk.wsi_instance_ext_count, 4);
+            assert_eq!(vk.device_ext_count, 8);
+            assert_eq!(vk.swapchain_device_ext_count, 1);
+            let name =
+                |p: *const c_char| CStr::from_ptr(p).to_str().expect("valid UTF-8").to_owned();
+            assert_eq!(
+                name(vk.instance_exts[0]),
+                "VK_KHR_get_physical_device_properties2"
+            );
+            assert_eq!(name(vk.wsi_instance_exts[0]), "VK_KHR_surface");
+            assert_eq!(name(vk.device_exts[0]), "VK_KHR_external_memory");
+            assert_eq!(name(vk.device_exts[7]), "VK_KHR_sampler_ycbcr_conversion");
+            assert_eq!(name(vk.swapchain_device_exts[0]), "VK_KHR_swapchain");
+        }
+    }
+
+    /// The query's static name storage must spell exactly what the
+    /// `engine-gpu-vulkan` tables list, or the embedder enables the wrong set.
+    #[test]
+    fn vulkan_requirements_names_match_tables() {
+        use engine_gpu_vulkan::device::{
+            VULKAN_REQUIRED_API_VERSION, VULKAN_REQUIRED_DEVICE_EXTENSIONS,
+            VULKAN_REQUIRED_INSTANCE_EXTENSIONS,
+        };
+        use engine_gpu_vulkan::swapchain::{
+            VULKAN_SWAPCHAIN_DEVICE_EXTENSIONS, VULKAN_WSI_INSTANCE_EXTENSIONS,
+        };
+        assert_eq!(
+            VULKAN_REQ_INSTANCE_EXTS.len(),
+            VULKAN_REQUIRED_INSTANCE_EXTENSIONS.len()
+        );
+        assert_eq!(
+            VULKAN_REQ_WSI_INSTANCE_EXTS.len(),
+            VULKAN_WSI_INSTANCE_EXTENSIONS.len()
+        );
+        assert_eq!(
+            VULKAN_REQ_DEVICE_EXTS.len(),
+            VULKAN_REQUIRED_DEVICE_EXTENSIONS.len()
+        );
+        assert_eq!(
+            VULKAN_REQ_SWAPCHAIN_DEVICE_EXTS.len(),
+            VULKAN_SWAPCHAIN_DEVICE_EXTENSIONS.len()
+        );
+        let pairs = [
+            (
+                VULKAN_REQ_INSTANCE_EXTS,
+                VULKAN_REQUIRED_INSTANCE_EXTENSIONS,
+            ),
+            (VULKAN_REQ_WSI_INSTANCE_EXTS, VULKAN_WSI_INSTANCE_EXTENSIONS),
+            (VULKAN_REQ_DEVICE_EXTS, VULKAN_REQUIRED_DEVICE_EXTENSIONS),
+            (
+                VULKAN_REQ_SWAPCHAIN_DEVICE_EXTS,
+                VULKAN_SWAPCHAIN_DEVICE_EXTENSIONS,
+            ),
+        ];
+        for (statics, table) in pairs {
+            for (s, t) in statics.iter().zip(table.iter()) {
+                assert_eq!(s.to_str().expect("valid UTF-8"), *t);
+            }
+        }
+        let _ = VULKAN_REQUIRED_API_VERSION;
+    }
+
+    #[test]
+    fn wrap_entries_reject_early() {
+        unsafe {
+            // Null ctx: silent -100 on every entry.
+            assert_eq!(
+                engine_vulkan_wrap_device(std::ptr::null_mut(), 0x1 as *mut c_void),
+                -100
+            );
+            assert_eq!(
+                engine_d3d12_wrap_device(std::ptr::null_mut(), 0x1 as *mut c_void),
+                -100
+            );
+            assert_eq!(
+                engine_metal_wrap_device(std::ptr::null_mut(), 0x1 as *mut c_void),
+                -100
+            );
+        }
+        // Null device with a live ctx: -100 plus a diagnostic.
+        let mut ctx = EngineCtx::new(EngineBackend::Vulkan);
+        let ctxp: *mut EngineCtx = &mut ctx;
+        unsafe {
+            assert_eq!(engine_vulkan_wrap_device(ctxp, std::ptr::null_mut()), -100);
+        }
+        assert!(ctx.last_error.lock().is_some());
+        // Wrong backend: -1 plus a diagnostic.
+        unsafe {
+            assert_eq!(engine_d3d12_wrap_device(ctxp, 0x1 as *mut c_void), -1);
+        }
+        // Right backend, well-formed pointer: wrap is not built yet, so -1
+        // with a NotBuilt-style diagnostic — never a silent success.
+        unsafe {
+            assert_eq!(engine_vulkan_wrap_device(ctxp, 0x1 as *mut c_void), -1);
+        }
+        let msg = ctx
+            .last_error
+            .lock()
+            .as_ref()
+            .expect("failed wrap leaves a diagnostic")
+            .to_string_lossy()
+            .into_owned();
+        assert!(msg.contains("not built"), "diagnostic is honest: {msg}");
+        // D3D12 + Metal entries follow the same shape on their own backends.
+        let mut d3d12_ctx = EngineCtx::new(EngineBackend::D3D12);
+        let d3d12p: *mut EngineCtx = &mut d3d12_ctx;
+        unsafe {
+            assert_eq!(engine_d3d12_wrap_device(d3d12p, 0x1 as *mut c_void), -1);
+        }
+        assert!(d3d12_ctx.last_error.lock().is_some());
+        let mut metal_ctx = EngineCtx::new(EngineBackend::Metal);
+        let metalp: *mut EngineCtx = &mut metal_ctx;
+        unsafe {
+            assert_eq!(engine_metal_wrap_device(metalp, 0x1 as *mut c_void), -1);
+        }
+        assert!(metal_ctx.last_error.lock().is_some());
+    }
+
+    #[test]
+    fn frame_color_getters_report_stored_values() {
+        unsafe {
+            assert_eq!(engine_frame_color_primaries(std::ptr::null()), 0);
+            assert_eq!(engine_frame_color_trc(std::ptr::null()), 0);
+            assert_eq!(engine_frame_color_space(std::ptr::null()), 0);
+            assert_eq!(engine_frame_color_range(std::ptr::null()), 0);
+        }
+        let (tx, _rx) = crossbeam_channel::bounded(1);
+        let frame = EngineFrame {
+            native_handle: std::ptr::null_mut(),
+            width: 64,
+            height: 48,
+            pts_seconds: 0.0,
+            subresource: 0,
+            dxgi_format: 0,
+            color_primaries: 1,
+            color_trc: 1,
+            colorspace: 1,
+            color_range: 3,
+            recycle: RecycleHandle { tx, frame: None },
+        };
+        unsafe {
+            assert_eq!(engine_frame_color_primaries(&frame as *const _), 1);
+            assert_eq!(engine_frame_color_trc(&frame as *const _), 1);
+            assert_eq!(engine_frame_color_space(&frame as *const _), 1);
+            assert_eq!(engine_frame_color_range(&frame as *const _), 3);
+        }
     }
 
     /// A panic inside an extern body must become an error, never cross the
