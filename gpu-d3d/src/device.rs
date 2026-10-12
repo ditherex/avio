@@ -45,6 +45,33 @@ pub const REQUIRED_FORMATS: &[DXGI_FORMAT] = &[
     DXGI_FORMAT_B8G8R8A8_UNORM,
 ];
 
+// ── Static requirement facts (Mode-A requirements query, docs/24 §2.2) ──────
+//
+// Unconditional (plain integers, no `windows-rs` types) so the FFI
+// requirements query serves them on every config, including stub builds.
+// Values verified against windows-rs 0.62.2
+// (`Win32/Graphics/Dxgi/Common/mod.rs`, `Direct3D11`, `Direct3D/mod.rs`):
+// `DXGI_FORMAT_NV12 = 103`, `DXGI_FORMAT_B8G8R8A8_UNORM = 87`,
+// `D3D11_CREATE_DEVICE_VIDEO_SUPPORT = 2048 (0x800)`,
+// `D3D11_CREATE_DEVICE_BGRA_SUPPORT = 32 (0x20)`,
+// `D3D_FEATURE_LEVEL_11_0 = 45056 (0xB000)`.
+// The Windows-gated `requirements_facts_match_bindings` test in
+// `device_tests.rs` pins every value against the real constants.
+
+/// Creation flags the engine puts on every device it creates
+/// (`VIDEO_SUPPORT | BGRA_SUPPORT`, docs/22 §4 step 1). An embedder that
+/// creates the device itself must pass the same pair.
+pub const D3D11_REQUIRED_CREATE_FLAGS: u32 = 0x820;
+
+/// Feature-level floor, as the packed `D3D_FEATURE_LEVEL` integer.
+/// Devices below this are rejected at wrap/create time.
+pub const D3D11_MIN_FEATURE_LEVEL: u32 = 0xB000;
+
+/// `(DXGI_FORMAT value, capability)` pairs the engine gates via
+/// `CheckFormatSupport` at create time (see `check_formats`).
+/// Capability is `sample` (shader-readable) or `sample,render-target`.
+pub const D3D11_REQUIRED_FORMATS: &[(u32, &str)] = &[(103, "sample"), (87, "sample,render-target")];
+
 #[cfg(feature = "d3d11")]
 #[derive(Clone)]
 pub struct D3dDevice {

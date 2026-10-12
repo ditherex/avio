@@ -36,6 +36,25 @@ use std::ffi::CStr;
 
 use crate::GpuVulkanError;
 
+// ── Static requirement facts (Mode-A requirements query, docs/24 §2.2) ─────
+//
+// Unconditional tables mirroring the module docs above, so the FFI
+// requirements query serves them on stub builds too. Needed only when the
+// embedder presents through an engine `VkSurfaceKHR` (the `create_with_window`
+// path); pure decode/import never touches WSI.
+
+/// Instance extensions for the present path (`VK_KHR_surface` plus one per
+/// supported Linux display protocol).
+pub const VULKAN_WSI_INSTANCE_EXTENSIONS: &[&str] = &[
+    "VK_KHR_surface",
+    "VK_KHR_xcb_surface",
+    "VK_KHR_xlib_surface",
+    "VK_KHR_wayland_surface",
+];
+
+/// Device extension for the present path.
+pub const VULKAN_SWAPCHAIN_DEVICE_EXTENSIONS: &[&str] = &["VK_KHR_swapchain"];
+
 // ── VulkanSwapchain ───────────────────────────────────────────────────────────
 
 /// A Vulkan swapchain bound to a native OS window.
@@ -502,4 +521,23 @@ fn build_swapchain(
         width: extent.width,
         height: extent.height,
     })
+}
+
+// ── Requirement-table tests ───────────────────────────────────────────────────
+
+#[cfg(test)]
+mod requirement_tests {
+    use super::*;
+
+    /// WSI tables stay non-empty so the present-path query never reports an
+    /// empty set. Runs on every config.
+    #[test]
+    fn wsi_tables_are_complete() {
+        assert!(VULKAN_WSI_INSTANCE_EXTENSIONS.contains(&"VK_KHR_surface"));
+        assert!(VULKAN_WSI_INSTANCE_EXTENSIONS.contains(&"VK_KHR_xcb_surface"));
+        assert!(VULKAN_WSI_INSTANCE_EXTENSIONS.contains(&"VK_KHR_xlib_surface"));
+        assert!(VULKAN_WSI_INSTANCE_EXTENSIONS.contains(&"VK_KHR_wayland_surface"));
+        assert_eq!(VULKAN_SWAPCHAIN_DEVICE_EXTENSIONS.len(), 1);
+        assert!(VULKAN_SWAPCHAIN_DEVICE_EXTENSIONS.contains(&"VK_KHR_swapchain"));
+    }
 }

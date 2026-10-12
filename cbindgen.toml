@@ -65,6 +65,8 @@ include = [
     "engine_backend_t",
     "EngineFormat",
     "engine_format_t",
+    "EngineD3d11Requirements",
+    "EngineVulkanRequirements",
     "engine_ctx",
     "engine_frame",
     "engine_event_t",

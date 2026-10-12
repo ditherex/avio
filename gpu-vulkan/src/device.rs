@@ -23,6 +23,35 @@
 
 use crate::GpuVulkanError;
 
+// ── Static requirement facts (Mode-A requirements query, docs/24 §2.2) ─────
+//
+// Unconditional `&str` tables mirroring the `ext_names` lists below, so the
+// FFI requirements query can serve them on every config (including stub
+// builds without `ash`). The feature-gated `required_extension_tables_match`
+// test pins the two spellings together; the unconditional
+// `requirement_tables_are_complete` test keeps the tables non-empty on
+// headless CI.
+
+/// Vulkan API version the engine requests (`1.1`, spec `VK_MAKE_API_VERSION`
+/// packing: `(1 << 22) | (1 << 12)`).
+pub const VULKAN_REQUIRED_API_VERSION: u32 = (1 << 22) | (1 << 12);
+
+/// Instance extensions the engine always enables (decode/import path).
+pub const VULKAN_REQUIRED_INSTANCE_EXTENSIONS: &[&str] =
+    &["VK_KHR_get_physical_device_properties2"];
+
+/// Device extensions the engine always enables (decode/import path).
+pub const VULKAN_REQUIRED_DEVICE_EXTENSIONS: &[&str] = &[
+    "VK_KHR_external_memory",
+    "VK_KHR_external_memory_fd",
+    "VK_EXT_external_memory_dma_buf",
+    "VK_EXT_image_drm_format_modifier",
+    "VK_KHR_bind_memory2",
+    "VK_KHR_get_memory_requirements2",
+    "VK_KHR_image_format_list",
+    "VK_KHR_sampler_ycbcr_conversion",
+];
+
 // ── Raw extension name constants ──────────────────────────────────────────────
 
 #[cfg(feature = "vulkan")]
@@ -485,4 +514,74 @@ fn find_queue_families(
         .unwrap_or(graphics as usize) as u32;
 
     Some(QueueFamilies { graphics, compute, transfer })
+}
+
+// ── Requirement-table tests ───────────────────────────────────────────────────
+
+#[cfg(test)]
+mod requirement_tests {
+    use super::*;
+
+    /// The tables must never silently empty out (docs/20 §3.3 rule: pin the
+    /// positive side). Runs on every config, including stub builds.
+    #[test]
+    fn requirement_tables_are_complete() {
+        assert_eq!(
+            VULKAN_REQUIRED_API_VERSION,
+            (1 << 22) | (1 << 12),
+            "API version is Vulkan 1.1"
+        );
+        assert_eq!(VULKAN_REQUIRED_INSTANCE_EXTENSIONS.len(), 1);
+        assert!(
+            VULKAN_REQUIRED_INSTANCE_EXTENSIONS.contains(&"VK_KHR_get_physical_device_properties2")
+        );
+        assert_eq!(VULKAN_REQUIRED_DEVICE_EXTENSIONS.len(), 8);
+        for ext in [
+            "VK_KHR_external_memory",
+            "VK_KHR_external_memory_fd",
+            "VK_EXT_external_memory_dma_buf",
+            "VK_EXT_image_drm_format_modifier",
+            "VK_KHR_bind_memory2",
+            "VK_KHR_get_memory_requirements2",
+            "VK_KHR_image_format_list",
+            "VK_KHR_sampler_ycbcr_conversion",
+        ] {
+            assert!(
+                VULKAN_REQUIRED_DEVICE_EXTENSIONS.contains(&ext),
+                "device table must list {ext}"
+            );
+        }
+    }
+
+    /// The `&str` tables must spell exactly what the loader requests.
+    /// Compiles only with the `vulkan` feature (needs `ash` + `ext_names`).
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn required_tables_match_loader_names() {
+        assert_eq!(
+            VULKAN_REQUIRED_API_VERSION,
+            ash::vk::API_VERSION_1_1,
+            "requested api_version is Vulkan 1.1"
+        );
+        fn spells(c: &std::ffi::CStr) -> &str {
+            c.to_str().expect("valid UTF-8")
+        }
+        assert_eq!(
+            VULKAN_REQUIRED_INSTANCE_EXTENSIONS.to_vec(),
+            vec![spells(ext_names::KHR_GET_PHYSICAL_DEVICE_PROPERTIES2)],
+        );
+        assert_eq!(
+            VULKAN_REQUIRED_DEVICE_EXTENSIONS.to_vec(),
+            vec![
+                spells(ext_names::KHR_EXTERNAL_MEMORY),
+                spells(ext_names::KHR_EXTERNAL_MEMORY_FD),
+                spells(ext_names::EXT_EXTERNAL_MEMORY_DMA_BUF),
+                spells(ext_names::EXT_IMAGE_DRM_FORMAT_MODIFIER),
+                spells(ext_names::KHR_BIND_MEMORY2),
+                spells(ext_names::KHR_GET_MEMORY_REQUIREMENTS2),
+                spells(ext_names::KHR_IMAGE_FORMAT_LIST),
+                spells(ext_names::KHR_SAMPLER_YCBCR_CONVERSION),
+            ],
+        );
+    }
 }

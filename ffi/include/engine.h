@@ -354,6 +354,82 @@ typedef struct EngineNodeC {
 } EngineNodeC;
 
 /**
+ * D3D11 device requirements for an embedder-created device.
+ *
+ * All values are static facts, probed nowhere: the same device the engine
+ * would create carries `VIDEO_SUPPORT|BGRA_SUPPORT`, the feature-level floor
+ * is 11_0, and `CheckFormatSupport` must pass for every listed format.
+ */
+typedef struct EngineD3d11Requirements {
+  /**
+   * Creation flags (`D3D11_CREATE_DEVICE_VIDEO_SUPPORT |
+   * D3D11_CREATE_DEVICE_BGRA_SUPPORT`).
+   */
+  uint32_t create_flags;
+  /**
+   * Feature-level floor as the packed `D3D_FEATURE_LEVEL` integer
+   * (`0xB000` = 11_0).
+   */
+  uint32_t min_feature_level;
+  /**
+   * Entries used in `formats`.
+   */
+  uint32_t format_count;
+  /**
+   * `DXGI_FORMAT` values the engine gates (NV12, BGRA8). Extra slots stay
+   * 0; read only the first `format_count`.
+   */
+  uint32_t formats[4];
+} EngineD3d11Requirements;
+
+/**
+ * Vulkan device requirements for an embedder-created device.
+ *
+ * Extension pointers reference static storage. Keep them, never free them.
+ * Counts tell how many entries of each array are valid.
+ */
+typedef struct EngineVulkanRequirements {
+  /**
+   * Vulkan API version the engine requests (spec packing; 1.1).
+   */
+  uint32_t api_version;
+  /**
+   * Entries used in `instance_exts`.
+   */
+  uint32_t instance_ext_count;
+  /**
+   * Instance extensions the engine always enables (decode/import path).
+   */
+  const char *instance_exts[1];
+  /**
+   * Entries used in `wsi_instance_exts`.
+   */
+  uint32_t wsi_instance_ext_count;
+  /**
+   * Instance extensions for the present path only (`VK_KHR_surface` plus
+   * one per Linux display protocol). Unused for pure decode/import.
+   */
+  const char *wsi_instance_exts[4];
+  /**
+   * Entries used in `device_exts`.
+   */
+  uint32_t device_ext_count;
+  /**
+   * Device extensions the engine always enables (decode/import path).
+   */
+  const char *device_exts[8];
+  /**
+   * Entries used in `swapchain_device_exts`.
+   */
+  uint32_t swapchain_device_ext_count;
+  /**
+   * Device extensions for the present path only. Unused for pure
+   * decode/import.
+   */
+  const char *swapchain_device_exts[1];
+} EngineVulkanRequirements;
+
+/**
  * Payload for `ENGINE_EVENT_FILE_LOADED` (S6 addition, additive).
  *
  * First field `duration_seconds` sits at offset 0, so C consumers that read
@@ -1267,6 +1343,36 @@ uint32_t engine_frame_subresource(const struct engine_frame *frame);
 uint32_t engine_frame_dxgi_format(const struct engine_frame *frame);
 
 /**
+ * Return the colour primaries of a frame (`AVCOL_PRI_*` from the bitstream).
+ *
+ * Rendered Vulkan output carries its source's colour. `AVCOL_PRI_UNSPECIFIED`
+ * (2) when the bitstream named no value. Null-safe (returns 0), same
+ * contract as [`engine_frame_subresource`].
+ */
+int engine_frame_color_primaries(const struct engine_frame *frame);
+
+/**
+ * Return the transfer characteristic of a frame (`AVCOL_TRC_*`).
+ *
+ * Same source and null contract as [`engine_frame_color_primaries`].
+ */
+int engine_frame_color_trc(const struct engine_frame *frame);
+
+/**
+ * Return the YCbCr matrix coefficients of a frame (`AVCOL_SPC_*`).
+ *
+ * Same source and null contract as [`engine_frame_color_primaries`].
+ */
+int engine_frame_color_space(const struct engine_frame *frame);
+
+/**
+ * Return the luma/chroma range of a frame (`AVCOL_RANGE_*`).
+ *
+ * Same source and null contract as [`engine_frame_color_primaries`].
+ */
+int engine_frame_color_range(const struct engine_frame *frame);
+
+/**
  * Release a frame back to the engine's pool.
  *
  * Must be called exactly once for each frame acquired via `engine_acquire_frame`.
@@ -1319,6 +1425,67 @@ int engine_d3d11_attach_window(struct engine_ctx *ctx, void *hwnd, uint32_t widt
  * `frame` must be live (acquired, not yet released).
  */
 int engine_d3d11_present_frame(struct engine_ctx *ctx, const struct engine_frame *frame);
+
+/**
+ * Report the D3D11 device requirements (docs/24 §2.2).
+ *
+ * Runs before device creation on any config, including stub builds: the
+ * facts are static, probed nowhere. Returns 0 on success, `-100` on null
+ * `out`.
+ */
+int engine_d3d11_requirements(struct EngineD3d11Requirements *out);
+
+/**
+ * Report the Vulkan device requirements (docs/24 §2.2).
+ *
+ * Same pre-creation contract as [`engine_d3d11_requirements`]. Extension
+ * pointers stay valid forever (static storage). Returns 0 on success,
+ * `-100` on null `out`.
+ */
+int engine_vulkan_requirements(struct EngineVulkanRequirements *out);
+
+/**
+ * Adopt a caller-created `VkDevice` into this context (docs/24 §2.3).
+ *
+ * Reject-early shape: null ctx or null device reports `-100`; a context
+ * created for another backend reports `-1` with a diagnostic. Wrap itself
+ * is Phase 2 work (`VulkanDevice::create` ignores a caller device today),
+ * so a well-formed call still reports `-1` with a `NotBuilt`-style
+ * diagnostic through `engine_last_error`. Never a silent success.
+ *
+ * # Safety
+ *
+ * `vk_device`, when non-null, must be a live `VkDevice` (forwarded to the
+ * wrap contract when wrap lands).
+ */
+int engine_vulkan_wrap_device(struct engine_ctx *ctx, void *vk_device);
+
+/**
+ * Adopt a caller-created `ID3D12Device` into this context (docs/24 §2.3).
+ *
+ * Same reject-early shape as [`engine_vulkan_wrap_device`]. D3D12 stays a
+ * `docs/19` non-goal (`D3dDevice::create_d3d12` reports `NotBuilt`), so a
+ * well-formed call reports `-1` with a diagnostic. Never a silent success.
+ *
+ * # Safety
+ *
+ * `d3d12_device`, when non-null, must be a live `ID3D12Device *`.
+ */
+int engine_d3d12_wrap_device(struct engine_ctx *ctx, void *d3d12_device);
+
+/**
+ * Adopt a caller-created `MTLDevice` into this context (docs/24 §2.3).
+ *
+ * Same reject-early shape as [`engine_vulkan_wrap_device`]. The Metal
+ * backend is a Phase 3 stub (`MetalDevice::create` reports `NotBuilt`), so
+ * a well-formed call reports `-1` with a diagnostic. Never a silent
+ * success.
+ *
+ * # Safety
+ *
+ * `mtl_device`, when non-null, must be a live `id<MTLDevice>`.
+ */
+int engine_metal_wrap_device(struct engine_ctx *ctx, void *mtl_device);
 
 /**
  * Wait for an event, blocking for at most `timeout_seconds`.
