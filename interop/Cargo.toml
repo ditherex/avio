@@ -30,6 +30,7 @@ linux-nvdec-vulkan = [
 windows-d3d11va-d3d = [
     "engine-gpu-d3d/d3d11",
     "engine-decode/ffmpeg",
+    "windows",
 ]
 
 # Windows: D3D11VA decode surface → Vulkan (NT shared handle → VK_KHR_external_memory_win32)
@@ -59,6 +60,12 @@ tracing          = { workspace = true }
 # ash is used directly in vulkan interop modules; declared optional so it is
 # only pulled in for features that involve a Vulkan backend.
 ash              = { workspace = true, optional = true }
+
+# windows-rs is used directly by the D3D11VA staging readback arm
+# (`windows_d3d11va_d3d.rs`: staging texture + Map); declared optional so it
+# is only pulled in for the D3D11VA→D3D feature. The workspace feature set
+# (Direct3D11 + Dxgi_Common) covers everything the arm names.
+windows          = { workspace = true, optional = true }
 
 [build-dependencies]
 pkg-config = "0.3"
