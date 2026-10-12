@@ -66,6 +66,34 @@ pub enum HwSurfaceHandle {
 unsafe impl Send for HwSurfaceHandle {}
 unsafe impl Sync for HwSurfaceHandle {}
 
+// ── NvdecFrameLayout ─────────────────────────────────────────────────────────
+
+/// Decode-owned NVDEC readback inputs beyond the handle.
+///
+/// `HwSurfaceHandle::Nvdec` carries the luma `CUdeviceptr` only. The
+/// interop row documents four more decode-owned inputs in its
+/// `NvdecReadbackLayout` (`interop/src/linux_nvdec_vulkan.rs`). This struct
+/// names them with the same field names and units so the render-thread
+/// caller maps them across one by one. Field sources: `AVFrame.data[1]`,
+/// `AVFrame.linesize[0..2]`, the frames-context `sw_format`, and
+/// `AVCUDADeviceContext.cuda_ctx` through the frame's `hw_frames_ctx`
+/// chain. Built by [`HwFrame::nvdec_layout`] while the frame's
+/// drop guard keeps the `AVFrame` alive.
+#[derive(Debug, Clone, Copy)]
+pub struct NvdecFrameLayout {
+    /// `AV_PIX_FMT_*` value of the CUDA planes (v1: NV12 or P010).
+    /// Read from the frames-context `sw_format` when the device chain is
+    /// reachable, else the frame format.
+    pub pix_fmt: i32,
+    /// `CUdeviceptr` for the chroma plane (`AVFrame.data[1]`). Never zero.
+    pub chroma_device_ptr: u64,
+    /// Device row stride in bytes per plane (`AVFrame.linesize[0..2]`).
+    pub src_pitches: [usize; 2],
+    /// Decode CUDA context (`AVCUDADeviceContext.cuda_ctx`) as `u64`.
+    /// `None` when the device chain is unreachable. The copy refuses `None`.
+    pub cuda_context: Option<u64>,
+}
+
 // ── ColorMetadata ────────────────────────────────────────────────────────────
 
 /// Colour space metadata extracted from the bitstream, passed to the render
