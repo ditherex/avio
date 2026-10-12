@@ -51,8 +51,7 @@ use std::time::Duration;
 
 use crossbeam_channel::{bounded, Receiver, Sender};
 use engine_core::{
-    EngineError, EngineEvent, EventBus, MediaClock, PlaybackParams, PlaybackState,
-    PropertyRegistry,
+    EngineError, EngineEvent, EventBus, MediaClock, PlaybackParams, PlaybackState, PropertyRegistry,
 };
 use engine_decode::{DecodeError, HwFrame, VideoDecoder};
 use engine_gpu_d3d::{D3dDevice, D3dFrame};
@@ -116,9 +115,15 @@ pub(crate) struct OutputFrame {
     pub(crate) recycle_drop: Option<Box<dyn FnOnce() + Send>>,
 }
 
-// SAFETY: `native_handle` is only read by the consumer as an opaque value; the
-// resources it refers to are freed inside `recycle_drop`, which always runs on
-// the render thread. Moving the struct between threads is safe.
+// SAFETY: every field is safe to move across threads. `native_handle` is an
+// opaque value the consumer never dereferences (its backing texture is freed
+// only inside `recycle_drop`); `d3d_frame` is itself `Send` (its COM handles
+// are free-threaded `AddRef`/`Release` wrappers and `source_guard` is
+// `Send + Sync`); `recycle_drop` is a `Send` closure. The closure normally
+// runs on the render thread (`recycle`, queue eviction, shutdown drain); when
+// the session is already gone it is dropped unrun on whatever thread owns the
+// frame — dropping a `Send` closure is safe (only the GPU backing is lost,
+// never safety).
 unsafe impl Send for OutputFrame {}
 
 // ── Output queue (bounded, evict-oldest) ────────────────────────────────────
@@ -302,10 +307,7 @@ impl Renderer {
         // `D3d11va` exists only on Windows (per-OS handle gating in
         // `decode/src/hw_frame.rs`, same as `Vaapi` on Linux).
         #[cfg(target_os = "windows")]
-        if matches!(
-            frame.handle,
-            engine_decode::HwSurfaceHandle::D3d11va { .. }
-        ) {
+        if matches!(frame.handle, engine_decode::HwSurfaceHandle::D3d11va { .. }) {
             return self.render_d3d11va(frame);
         }
         #[cfg(all(
@@ -339,11 +341,9 @@ impl Renderer {
             )
         })?;
 
-        let vk_frame = engine_interop::linux_vaapi_vulkan::import_vaapi_to_vulkan(
-            &frame,
-            &pipeline.device,
-        )
-        .map_err(EngineError::from)?;
+        let vk_frame =
+            engine_interop::linux_vaapi_vulkan::import_vaapi_to_vulkan(&frame, &pipeline.device)
+                .map_err(EngineError::from)?;
 
         let params = engine_render::RenderParams {
             output_width: frame.width,
@@ -356,12 +356,14 @@ impl Renderer {
 
         // `vk_frame` drops here, before `frame` returns its surface to the
         // decoder pool — the DMA-BUF fd chain must outlive the import.
-        let out = pipeline.pipeline.render(&vk_frame, &params).map_err(|e| {
-            EngineError::GpuError {
-                backend: "render".into(),
-                msg: e.to_string(),
-            }
-        })?;
+        let out =
+            pipeline
+                .pipeline
+                .render(&vk_frame, &params)
+                .map_err(|e| EngineError::GpuError {
+                    backend: "render".into(),
+                    msg: e.to_string(),
+                })?;
 
         Ok(OutputFrame {
             native_handle: out.vk_image as *mut c_void,
@@ -386,9 +388,8 @@ impl Renderer {
             )
         })?;
 
-        let d3d_frame =
-            engine_interop::windows_d3d11va_d3d::import_d3d11va_to_d3d(&frame, device)
-                .map_err(EngineError::from)?;
+        let d3d_frame = engine_interop::windows_d3d11va_d3d::import_d3d11va_to_d3d(&frame, device)
+            .map_err(EngineError::from)?;
 
         Ok(OutputFrame {
             native_handle: d3d_frame.resource_ptr,
@@ -561,7 +562,9 @@ impl DecodeThread {
                         tracing::debug!("decode interrupted by shutdown");
                         return;
                     }
-                    self.shared.event_bus.push(EngineEvent::Error(e.to_string()));
+                    self.shared
+                        .event_bus
+                        .push(EngineEvent::Error(e.to_string()));
                     *self.shared.state.lock() = PlaybackState::Error;
                     tracing::error!("decode error: {e}");
                     self.wait_for_shutdown();
@@ -772,14 +775,15 @@ impl RenderThread {
                     let target_us = self.shared.seek_target_us.load(Ordering::Acquire);
                     let position = Duration::from_micros(target_us.max(0) as u64);
                     let resumed = self.shared.playing.load(Ordering::Acquire);
-                    *self.shared.state.lock() =
-                        if resumed { PlaybackState::Playing } else { PlaybackState::Paused };
+                    *self.shared.state.lock() = if resumed {
+                        PlaybackState::Playing
+                    } else {
+                        PlaybackState::Paused
+                    };
                     // S8: playback reinitialized by the seek (mpv
                     // `MPV_EVENT_PLAYBACK_RESTART`) — ahead of the completion
                     // so clients can detect the restart without polling.
-                    self.shared
-                        .event_bus
-                        .push(EngineEvent::PlaybackRestart);
+                    self.shared.event_bus.push(EngineEvent::PlaybackRestart);
                     self.shared
                         .event_bus
                         .push(EngineEvent::SeekComplete { position });
@@ -828,18 +832,14 @@ impl RenderThread {
         // queue is control-plane-only state and media snapshots refill only
         // at the FFI layer, so playlist/list observers are left untouched
         // (no emit, no `last` update) rather than fabricating values.
-        let changes = self
-            .shared
-            .properties
-            .lock()
-            .pump(
-                &self.clock,
-                &state,
-                self.shared.duration_us,
-                &params,
-                None,
-                None,
-            );
+        let changes = self.shared.properties.lock().pump(
+            &self.clock,
+            &state,
+            self.shared.duration_us,
+            &params,
+            None,
+            None,
+        );
         for change in changes {
             self.shared.event_bus.push(EngineEvent::PropertyChanged {
                 id: change.id,
@@ -894,9 +894,7 @@ impl RenderThread {
                 return;
             }
             // Slice the sleep so pause/shutdown stays responsive.
-            std::thread::sleep(Duration::from_micros(
-                ((pts_us - now) as u64).min(10_000),
-            ));
+            std::thread::sleep(Duration::from_micros(((pts_us - now) as u64).min(10_000)));
         }
     }
 
@@ -910,13 +908,30 @@ impl RenderThread {
     /// the first post-seek frame can be displayed. All drops run here on the
     /// render thread, so GPU teardown happens on the owning thread.
     fn handle_seek_flush(&mut self) {
-        while let Ok(_msg) = self.frame_rx.try_recv() {}
+        // The channel behind the flush marker holds post-seek messages only
+        // (single producer, FIFO: everything ahead of the marker is already
+        // consumed). Drop early post-seek frames here — later ones still
+        // complete the seek — but never swallow markers: a newer `SeekFlush`
+        // just re-arms below, while an `EndOfStream` ends the new segment
+        // (a seek to/past EOF yields no post-seek frame, so swallowing it
+        // would park the state machine in `Seeking` with the decode thread
+        // parked post-EOF and nothing left to complete the seek).
+        let mut saw_eos = false;
+        while let Ok(msg) = self.frame_rx.try_recv() {
+            if matches!(msg, FrameMsg::EndOfStream) {
+                self.handle_eof_marker();
+                saw_eos = true;
+            }
+        }
         self.output.clear_and_drop();
         // The seek's flush marker has been processed: pre-seek frames can no
         // longer be confused with post-seek ones, so pacing may resume (the
         // first post-seek frame re-anchors the clock to its own PTS below).
         self.shared.seek_in_flight.store(false, Ordering::Release);
-        self.awaiting_seek = true;
+        // An EOS in the drain ended the segment instead of starting one: the
+        // seek never completes, so leave `awaiting_seek` cleared (the next
+        // seek re-arms it).
+        self.awaiting_seek = !saw_eos;
         // The first post-seek frame re-anchors the clock to its own PTS so the
         // new segment starts immediately (the clock was already re-based to the
         // seek target by `engine_seek`; this covers segments whose keyframe is
@@ -935,6 +950,8 @@ impl RenderThread {
     /// a seek after EOF resumes decoding (the decode thread is parked in
     /// `wait_for_seek_or_shutdown`).
     fn handle_eof_marker(&mut self) {
+        // The segment ended: no post-seek frame will complete an armed seek.
+        self.awaiting_seek = false;
         *self.shared.state.lock() = PlaybackState::Ended;
         self.shared.event_bus.push(EngineEvent::EndOfFile);
         // Freeze the position at the end of the stream (mpv stops the video
@@ -1053,7 +1070,9 @@ impl PlaybackSession {
     }
 
     pub(crate) fn set_seek_target(&self, target_us: i64) {
-        self.shared.seek_target_us.store(target_us, Ordering::Release);
+        self.shared
+            .seek_target_us
+            .store(target_us, Ordering::Release);
     }
 
     /// Signal the render thread that a seek is in flight (`engine_seek`):
@@ -1128,7 +1147,9 @@ impl PlaybackSession {
 
         let (decode_wake_tx, decode_wake_rx) = bounded(1);
         let (render_wake_tx, render_wake_rx) = bounded(1);
-        self.state_txs.lock().extend([decode_wake_tx, render_wake_tx]);
+        self.state_txs
+            .lock()
+            .extend([decode_wake_tx, render_wake_tx]);
 
         let decode = DecodeThread {
             source,
@@ -1321,7 +1342,11 @@ mod tests {
         while session.output_len() < 3 && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(session.output_len(), 3, "all frames should reach the output queue");
+        assert_eq!(
+            session.output_len(),
+            3,
+            "all frames should reach the output queue"
+        );
 
         // "Acquire" each frame and check its metadata (mirrors engine_acquire_frame).
         let mut frames = Vec::new();
@@ -1438,10 +1463,7 @@ mod tests {
             Arc::clone(&stop),
         );
         let landed = seek_rx.recv_timeout(Duration::from_secs(120));
-        assert!(
-            landed.is_ok(),
-            "seek never reached the decode source"
-        );
+        assert!(landed.is_ok(), "seek never reached the decode source");
         assert_eq!(seek_count.load(Ordering::Relaxed), 1, "exactly one seek");
 
         // Exactly one SeekComplete with the requested position.
@@ -1569,7 +1591,10 @@ mod tests {
         }
         assert_eq!(session.output_len(), 1, "paced frame B should now be up");
         let second = session.pop_output().unwrap();
-        assert!((second.pts_seconds - 1.12).abs() < 1e-6, "second frame is B");
+        assert!(
+            (second.pts_seconds - 1.12).abs() < 1e-6,
+            "second frame is B"
+        );
         assert!(
             second.pts_seconds > first.pts_seconds,
             "frames must present in PTS order"
@@ -1658,11 +1683,7 @@ mod tests {
         // main thread rendezvous on the seek notification below.
         let next_n = Arc::new(AtomicU64::new(250));
         let stop = Arc::new(AtomicBool::new(false));
-        let pump = spawn_pump(
-            src_tx.clone(),
-            Arc::clone(&next_n),
-            Arc::clone(&stop),
-        );
+        let pump = spawn_pump(src_tx.clone(), Arc::clone(&next_n), Arc::clone(&stop));
         let coalesced = seek_rx.recv_timeout(Duration::from_secs(120));
         assert!(
             coalesced.is_ok(),
@@ -1807,7 +1828,10 @@ mod tests {
                 None => std::thread::sleep(Duration::from_millis(2)),
             }
         }
-        assert!(saw, "seek must complete despite a pre-seek frame past the target");
+        assert!(
+            saw,
+            "seek must complete despite a pre-seek frame past the target"
+        );
 
         drop(src_tx);
         session.shutdown();
@@ -1865,7 +1889,10 @@ mod tests {
                 eof_yet = true;
             }
         }
-        assert!(!eof_yet, "EOF must not fire before the final frame is presented");
+        assert!(
+            !eof_yet,
+            "EOF must not fire before the final frame is presented"
+        );
         assert_eq!(session.output_len(), 1, "frame B must still be pacing");
         let first = session.pop_output().unwrap();
         assert!((first.pts_seconds - 0.20).abs() < 1e-6, "first frame is A");
@@ -1886,8 +1913,16 @@ mod tests {
         };
         assert!(eof, "EndOfFile must fire after the last frame is presented");
 
-        assert_eq!(session.output_len(), 1, "both frames must have been presented");
-        assert_eq!(*state.lock(), PlaybackState::Ended, "state must be Ended at EOF");
+        assert_eq!(
+            session.output_len(),
+            1,
+            "both frames must have been presented"
+        );
+        assert_eq!(
+            *state.lock(),
+            PlaybackState::Ended,
+            "state must be Ended at EOF"
+        );
         let last = session.pop_output().unwrap();
         assert!((last.pts_seconds - 0.60).abs() < 1e-6, "final frame is B");
         assert!(session.pop_output().is_none(), "queue fully drained");
@@ -2131,6 +2166,64 @@ mod tests {
         fn seek(&mut self, _target_us: i64) -> Result<(), DecodeError> {
             self.seek_count.fetch_add(1, Ordering::Relaxed);
             Ok(())
+        }
+    }
+
+    /// A seek to/past EOF queues `EndOfStream` behind the `SeekFlush` marker.
+    /// The flush drain must surface that marker (state `Ended` + `EndOfFile`),
+    /// not swallow it: a swallowed EOS leaves the state machine in `Seeking`
+    /// with the decode thread parked post-EOF and no frame left to complete
+    /// the seek (review finding TODO NEXT-1).
+    #[test]
+    fn seek_flush_preserves_eos_marker() {
+        let (frame_tx, frame_rx) = bounded::<FrameMsg>(8);
+        let (_recycle_tx, recycle_rx) = bounded::<OutputFrame>(16);
+        let (_shutdown_tx, shutdown_rx) = bounded::<()>(1);
+        let (_state_tx, state_rx) = bounded::<()>(1);
+        let event_bus = Arc::new(EventBus::new(64));
+        let state = Arc::new(Mutex::new(PlaybackState::Seeking));
+        let clock = Arc::new(MediaClock::new());
+        let shared = Arc::new(Shared {
+            playing: AtomicBool::new(true),
+            shutdown: AtomicBool::new(false),
+            state: Arc::clone(&state),
+            event_bus: Arc::clone(&event_bus),
+            seek_target_us: AtomicI64::new(1_000_000),
+            seek_in_flight: AtomicBool::new(true),
+            clock: Arc::clone(&clock),
+            properties: Arc::new(Mutex::new(PropertyRegistry::new())),
+            duration_us: Some(1_000_000),
+            params: Arc::new(Mutex::new(PlaybackParams::default())),
+        });
+        let mut render = RenderThread {
+            frame_rx,
+            recycle_rx,
+            shutdown_rx,
+            state_rx,
+            output: Arc::new(OutputQueue::new(3)),
+            shared,
+            renderer: Renderer::new(),
+            awaiting_seek: false,
+            anchor_pending: false,
+            warned_error: false,
+            recycled: Arc::new(AtomicUsize::new(0)),
+            clock,
+        };
+
+        // One early post-seek frame plus the segment's EOS, queued behind the
+        // (already consumed) flush marker — the exact seek-to-EOF interleaving.
+        frame_tx.send(FrameMsg::Frame(synth_frame(7))).unwrap();
+        frame_tx.send(FrameMsg::EndOfStream).unwrap();
+        render.handle_seek_flush();
+
+        assert_eq!(*state.lock(), PlaybackState::Ended);
+        assert!(
+            !render.awaiting_seek,
+            "EOS ends the segment: no seek is armed"
+        );
+        match event_bus.try_recv() {
+            Some(EngineEvent::EndOfFile) => {}
+            other => panic!("expected EndOfFile, got {other:?}"),
         }
     }
 }

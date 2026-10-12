@@ -774,6 +774,12 @@ extern const uint32_t ENGINE_API_VERSION;
  * protection mutates a borrowed device — disclosed here, not silent
  * (docs/19 §1a device-mutation rule).
  *
+ * Audit (TODO NEXT-1 — the Phase-0 "args ignored" note is closed): only the
+ * Windows + `d3d11` path consumes these args today. Every other backend
+ * stores `backend` on the ctx and ignores `native_device` here; Vulkan
+ * device setup (including a caller-supplied `VkDevice`) lives in
+ * `engine_init_renderer`, and D3D12/Metal have no device path yet. Unknown
+ * backend discriminants are stored, not rejected.
  * Returns a pointer to the newly created context, or NULL on failure.
  * Call `engine_last_error(NULL)` to retrieve a diagnostic string on NULL return.
  */
@@ -895,6 +901,8 @@ int engine_pause(struct engine_ctx *ctx);
  * Returns immediately; the engine enters the `Seeking` state and emits
  * `ENGINE_EVENT_SEEK_DONE` with the target position once the first post-seek
  * frame is rendered. Pre-seek frames still in the pipeline are discarded.
+ * Non-finite targets (NaN or infinite) report `-5` without touching state;
+ * negative targets clamp to 0.
  */
 int engine_seek(struct engine_ctx *ctx, double seconds);
 
@@ -1245,9 +1253,8 @@ uint32_t engine_frame_height(const struct engine_frame *frame);
 /**
  * Return the D3D11VA array slice (texture-array index) of a frame.
  *
- * Non-D3D11 frames report 0. Null-safe (returns 0): new getters must not
- * repeat the legacy `.expect` getters' abort-on-null contract (FFI
- * soundness hardening, TODO NEXT-1).
+ * Non-D3D11 frames report 0. Null-safe (returns 0), like the other frame
+ * getters.
  */
 uint32_t engine_frame_subresource(const struct engine_frame *frame);
 
@@ -1318,6 +1325,9 @@ int engine_d3d11_present_frame(struct engine_ctx *ctx, const struct engine_frame
  *
  * Writes the event into `*out`. Returns 1 if an event was available, 0 on
  * timeout, negative on error (-100 on null ctx/out).
+ *
+ * Timeout mapping: NaN and negative values poll (zero wait); infinite or
+ * overflowing values wait without bound. No input panics.
  *
  * EOF auto-advance (ABI 0.7): the call that dequeues an `EndOfFile` also
  * performs the playlist advance — when the state is still `Ended` (the

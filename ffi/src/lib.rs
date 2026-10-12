@@ -19,27 +19,27 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_double, c_int, c_void};
-use std::sync::{Condvar, Mutex as StdMutex};
 use std::sync::atomic::AtomicBool;
 #[cfg(feature = "libplacebo")]
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::{Condvar, Mutex as StdMutex};
 use std::time::Duration;
 
 use crossbeam_channel::Sender;
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 
+use engine_core::protocols::{
+    split_scheme, ByteSource, ProtocolError, ProtocolHandler, ProtocolRegistry,
+};
 use engine_core::{
     chapters_to_node, tracks_to_node, ChapterInfo as CoreChapterInfo, EngineError,
     EngineNode as CoreNode, EventBus, LogLevel, LogRegistry, MediaInfo, PlaybackParams,
     PlaybackState, PlaylistQueue, PropertyFormat, PropertyKind, PropertyRegistry, PropertyValue,
     TrackInfo as CoreTrackInfo, TrackKind as CoreTrackKind,
 };
-use engine_core::{AsyncOp, AsyncRequest, AsyncRequestTable, unavailable_placeholder};
-use engine_core::protocols::{
-    ByteSource, ProtocolError, ProtocolHandler, ProtocolRegistry, split_scheme,
-};
+use engine_core::{unavailable_placeholder, AsyncOp, AsyncRequest, AsyncRequestTable};
 
 mod playback;
 
@@ -313,8 +313,7 @@ impl EngineCtx {
         if kind.format() == PropertyFormat::String {
             return None;
         }
-        if matches!(kind, PropertyKind::Position | PropertyKind::Duration)
-            && self.session.is_none()
+        if matches!(kind, PropertyKind::Position | PropertyKind::Duration) && self.session.is_none()
         {
             return None;
         }
@@ -335,8 +334,7 @@ impl EngineCtx {
     /// loaded [`MediaInfo`] / absent backing value for string properties).
     fn property_typed(&self, name: &str) -> Option<PropertyValue> {
         let kind = PropertyKind::from_name(name)?;
-        if matches!(kind, PropertyKind::Position | PropertyKind::Duration)
-            && self.session.is_none()
+        if matches!(kind, PropertyKind::Position | PropertyKind::Duration) && self.session.is_none()
         {
             return None;
         }
@@ -426,8 +424,7 @@ impl EngineCtx {
     ///   value for string properties).
     fn property_osd_string(&self, name: &str) -> Option<String> {
         let kind = PropertyKind::from_name(name)?;
-        if matches!(kind, PropertyKind::Position | PropertyKind::Duration)
-            && self.session.is_none()
+        if matches!(kind, PropertyKind::Position | PropertyKind::Duration) && self.session.is_none()
         {
             return None;
         }
@@ -562,8 +559,7 @@ impl EngineCtx {
                 }
             },
             PropertyFormat::String | PropertyFormat::Node => {
-                let e =
-                    EngineError::NotFound(format!("property '{name}' is read-only"));
+                let e = EngineError::NotFound(format!("property '{name}' is read-only"));
                 self.set_error(&e);
                 e.c_code()
             }
@@ -667,6 +663,11 @@ impl EngineCtx {
 
     /// Body of `engine_seek`. `&self` is enough (locks internally).
     fn do_seek(&self, seconds: f64) -> c_int {
+        if !seconds.is_finite() {
+            let err = EngineError::InvalidState("seek target must be a finite number".into());
+            self.set_error(&err);
+            return err.c_code();
+        }
         let state = *self.state.lock();
         if !state.can_seek() {
             let err = EngineError::InvalidState(format!("cannot seek in state {state}"));
@@ -688,7 +689,8 @@ impl EngineCtx {
         // it once the first post-seek frame is displayed (`get_playback_time`,
         // `playloop.c:550-552`); without the freeze the runaway clock would report
         // a position past the target by the time the seek completes.
-        self.clock.seek(Duration::from_micros(target_us.max(0) as u64));
+        self.clock
+            .seek(Duration::from_micros(target_us.max(0) as u64));
         self.clock.pause();
         session.set_seek_target(target_us);
         *self.state.lock() = PlaybackState::Seeking;
@@ -699,8 +701,7 @@ impl EngineCtx {
         session.send_seek(target_us);
         // S8: seek-start edge (mpv `MPV_EVENT_SEEK`; completion keeps
         // `SEEK_DONE` + `PLAYBACK_RESTART` from the render thread).
-        self.event_bus
-            .push(engine_core::EngineEvent::SeekStart);
+        self.event_bus.push(engine_core::EngineEvent::SeekStart);
         self.flush_properties();
         0
     }
@@ -754,8 +755,7 @@ impl EngineCtx {
             }
             _ => {
                 // Read-only or unknown.
-                let e =
-                    EngineError::NotFound(format!("property '{name}' is read-only or unknown"));
+                let e = EngineError::NotFound(format!("property '{name}' is read-only or unknown"));
                 self.set_error(&e);
                 e.c_code()
             }
@@ -790,9 +790,7 @@ impl EngineCtx {
                 0
             }
             _ => {
-                let e = EngineError::NotFound(format!(
-                    "property '{name}' is read-only or unknown"
-                ));
+                let e = EngineError::NotFound(format!("property '{name}' is read-only or unknown"));
                 self.set_error(&e);
                 e.c_code()
             }
@@ -837,9 +835,8 @@ impl EngineCtx {
                 other => {
                     // mpv's numeric `cycle` uses per-property cycle ranges
                     // (min/step/max, `m_option.c`); not defined in our ABI yet.
-                    let e = EngineError::NotFound(format!(
-                        "cycle: '{other}' is not a flag property"
-                    ));
+                    let e =
+                        EngineError::NotFound(format!("cycle: '{other}' is not a flag property"));
                     self.set_error(&e);
                     e.c_code()
                 }
@@ -874,10 +871,8 @@ impl EngineCtx {
                 };
                 // Read current → add delta → write back (mpv `cmd_add`).
                 let Some(cur) = self.property(tokens[1]) else {
-                    let e = EngineError::NotFound(format!(
-                        "add: property '{}' unavailable",
-                        tokens[1]
-                    ));
+                    let e =
+                        EngineError::NotFound(format!("add: property '{}' unavailable", tokens[1]));
                     self.set_error(&e);
                     return e.c_code();
                 };
@@ -1155,19 +1150,19 @@ pub const ENGINE_PROPERTY_STATE: i32 = 3;
 pub const ENGINE_PROPERTY_VOLUME: i32 = 4; // mpv `volume`
 pub const ENGINE_PROPERTY_SPEED: i32 = 5; // mpv `speed` / `playback-speed`
 pub const ENGINE_PROPERTY_MUTE: i32 = 6; // mpv `mute`
-// --- new in ABI 0.6 (string properties; `PropertyKind::Filename..AudioCodec`) ---
+                                         // --- new in ABI 0.6 (string properties; `PropertyKind::Filename..AudioCodec`) ---
 pub const ENGINE_PROPERTY_FILENAME: i32 = 7; // mpv `filename`
 pub const ENGINE_PROPERTY_PATH: i32 = 8; // mpv `path`
 pub const ENGINE_PROPERTY_MEDIA_TITLE: i32 = 9; // mpv `media-title`
 pub const ENGINE_PROPERTY_FORMAT: i32 = 10; // container format name
 pub const ENGINE_PROPERTY_VIDEO_CODEC: i32 = 11; // mpv `video-codec`
 pub const ENGINE_PROPERTY_AUDIO_CODEC: i32 = 12; // mpv `audio-codec`
-// --- new in ABI 0.7 (playlist scalars; `PropertyKind::PlaylistPos/PlaylistCount`) ---
+                                                 // --- new in ABI 0.7 (playlist scalars; `PropertyKind::PlaylistPos/PlaylistCount`) ---
 pub const ENGINE_PROPERTY_PLAYLIST_POS: i32 = 13; // mpv `playlist-pos`
 pub const ENGINE_PROPERTY_PLAYLIST_COUNT: i32 = 14; // mpv `playlist-count`
-// --- 0.8-candidate (chapter/track lists; `PropertyKind::ChapterList/TrackList/TrackCount`) ---
-// Additive only: no struct breaks, no version bump (`ENGINE_API_VERSION` stays
-// 0.7 until the 0.8 cut — a coordinator decision, not this slice).
+                                                    // --- 0.8-candidate (chapter/track lists; `PropertyKind::ChapterList/TrackList/TrackCount`) ---
+                                                    // Additive only: no struct breaks, no version bump (`ENGINE_API_VERSION` stays
+                                                    // 0.7 until the 0.8 cut — a coordinator decision, not this slice).
 pub const ENGINE_PROPERTY_CHAPTER_LIST: i32 = 15; // mpv `chapter-list` (NODE)
 pub const ENGINE_PROPERTY_TRACK_LIST: i32 = 16; // mpv `track-list` (NODE)
 pub const ENGINE_PROPERTY_TRACK_COUNT: i32 = 17; // mpv `track-list/count` (DOUBLE)
@@ -1481,6 +1476,39 @@ struct PendingHook {
 /// of `engine_last_error`; overwritten by the next failed create.
 static CREATE_ERROR: Lazy<Mutex<Option<CString>>> = Lazy::new(|| Mutex::new(None));
 
+// ── FFI panic contract ───────────────────────────────────────────────────────
+// Since Rust 1.81 a panic that escapes an `extern "C"` frame aborts the host,
+// so every extern fn below runs its body inside [`ffi_guard`]. A caught panic
+// maps to the fn's documented error fallback plus a diagnostic readable via
+// `engine_last_error` (or `engine_last_error(NULL)` when no ctx exists, e.g.
+// `engine_create`). Never set `panic = "abort"`: abort would void this
+// contract (review finding TODO NEXT-1).
+
+/// Diagnostic recorded when a panic reaches the FFI boundary.
+const FFI_PANIC_MSG: &str = "internal engine fault aborted the call";
+
+/// Run an extern-fn body with panics caught at the boundary. `ctx` reports
+/// the fault (`engine_last_error`); null `ctx` reports through
+/// `engine_last_error(NULL)` instead. Returns `fallback` after a panic.
+fn ffi_guard<R>(ctx: *const EngineCtx, fallback: R, body: impl FnOnce() -> R) -> R {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        Ok(v) => v,
+        Err(_) => {
+            let msg = CString::new(FFI_PANIC_MSG).unwrap_or_default();
+            if ctx.is_null() {
+                *CREATE_ERROR.lock() = Some(msg);
+            } else {
+                // SAFETY: `ctx` is non-null; the caller upholds the live-ctx
+                // contract, and only the message slot is touched.
+                if let Some(c) = unsafe { ctx.as_ref() } {
+                    *c.last_error.lock() = Some(msg);
+                }
+            }
+            fallback
+        }
+    }
+}
+
 /// Create a new engine context using `backend`.
 ///
 /// `native_device` is an optional pre-created GPU device handle:
@@ -1502,6 +1530,12 @@ static CREATE_ERROR: Lazy<Mutex<Option<CString>>> = Lazy::new(|| Mutex::new(None
 /// protection mutates a borrowed device — disclosed here, not silent
 /// (docs/19 §1a device-mutation rule).
 ///
+/// Audit (TODO NEXT-1 — the Phase-0 "args ignored" note is closed): only the
+/// Windows + `d3d11` path consumes these args today. Every other backend
+/// stores `backend` on the ctx and ignores `native_device` here; Vulkan
+/// device setup (including a caller-supplied `VkDevice`) lives in
+/// `engine_init_renderer`, and D3D12/Metal have no device path yet. Unknown
+/// backend discriminants are stored, not rejected.
 /// Returns a pointer to the newly created context, or NULL on failure.
 /// Call `engine_last_error(NULL)` to retrieve a diagnostic string on NULL return.
 #[no_mangle]
@@ -1515,23 +1549,24 @@ pub unsafe extern "C" fn engine_create(
     )]
     native_device: *mut c_void,
 ) -> *mut EngineCtx {
-    let ctx = Box::new(EngineCtx::new(backend));
-    // 1e wiring: route D3D11 at the real device. Every other backend, and
-    // D3D11 without the feature / off Windows, keeps the stub context.
-    #[cfg(all(target_os = "windows", feature = "d3d11"))]
-    if backend == EngineBackend::D3D11 {
-        // SAFETY: `native_device` contract is `engine_create`'s own documented
-        // contract (null or a live `ID3D11Device *`); forwarded unchanged.
-        match unsafe { d3d11_device_for_create(native_device) } {
-            Ok(dev) => *ctx.d3d11_device.lock() = Some(dev),
-            Err(msg) => {
-                *CREATE_ERROR.lock() =
-                    Some(CString::new(msg).unwrap_or_default());
-                return std::ptr::null_mut();
+    ffi_guard(std::ptr::null(), std::ptr::null_mut(), || {
+        let ctx = Box::new(EngineCtx::new(backend));
+        // 1e wiring: route D3D11 at the real device. Every other backend, and
+        // D3D11 without the feature / off Windows, keeps the stub context.
+        #[cfg(all(target_os = "windows", feature = "d3d11"))]
+        if backend == EngineBackend::D3D11 {
+            // SAFETY: `native_device` contract is `engine_create`'s own documented
+            // contract (null or a live `ID3D11Device *`); forwarded unchanged.
+            match unsafe { d3d11_device_for_create(native_device) } {
+                Ok(dev) => *ctx.d3d11_device.lock() = Some(dev),
+                Err(msg) => {
+                    *CREATE_ERROR.lock() = Some(CString::new(msg).unwrap_or_default());
+                    return std::ptr::null_mut();
+                }
             }
         }
-    }
-    Box::into_raw(ctx)
+        Box::into_raw(ctx)
+    })
 }
 
 /// Create-or-wrap the shared D3D11 device for `engine_create`.
@@ -1633,15 +1668,17 @@ impl EngineCtx {
 /// pipeline is torn down on the render thread, before the context is freed.
 #[no_mangle]
 pub unsafe extern "C" fn engine_destroy(ctx: *mut EngineCtx) {
-    if ctx.is_null() {
-        return;
-    }
-    // SAFETY: we own the allocation from engine_create.
-    let mut ctx = unsafe { Box::from_raw(ctx) };
-    if let Some(mut session) = ctx.session.take() {
-        session.shutdown();
-    }
-    drop(ctx);
+    ffi_guard(ctx as *const EngineCtx, (), || {
+        if ctx.is_null() {
+            return;
+        }
+        // SAFETY: we own the allocation from engine_create.
+        let mut ctx = unsafe { Box::from_raw(ctx) };
+        if let Some(mut session) = ctx.session.take() {
+            session.shutdown();
+        }
+        drop(ctx);
+    })
 }
 
 // ── Renderer setup (Phase 1) ─────────────────────────────────────────────────
@@ -1662,29 +1699,33 @@ pub unsafe extern "C" fn engine_init_renderer(
     ctx: *mut EngineCtx,
     native_vk_device: *mut c_void,
 ) -> c_int {
-    let ctx = unsafe { ctx.as_ref() }.expect("engine_init_renderer: null ctx");
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+            return -100;
+        };
 
-    #[cfg(feature = "libplacebo")]
-    {
-        match init_renderer_placebo(ctx, native_vk_device) {
-            Ok(()) => 0,
-            Err(e) => {
-                ctx.set_error(&e);
-                e.c_code()
+        #[cfg(feature = "libplacebo")]
+        {
+            match init_renderer_placebo(ctx, native_vk_device) {
+                Ok(()) => 0,
+                Err(e) => {
+                    ctx.set_error(&e);
+                    e.c_code()
+                }
             }
         }
-    }
 
-    #[cfg(not(feature = "libplacebo"))]
-    {
-        let _ = native_vk_device;
-        let err = EngineError::GpuError {
-            backend: "render".into(),
-            msg: "engine-ffi compiled without the 'libplacebo' feature".into(),
-        };
-        ctx.set_error(&err);
-        err.c_code()
-    }
+        #[cfg(not(feature = "libplacebo"))]
+        {
+            let _ = native_vk_device;
+            let err = EngineError::GpuError {
+                backend: "render".into(),
+                msg: "engine-ffi compiled without the 'libplacebo' feature".into(),
+            };
+            ctx.set_error(&err);
+            err.c_code()
+        }
+    })
 }
 
 #[cfg(feature = "libplacebo")]
@@ -1716,24 +1757,26 @@ fn init_renderer_placebo(
 /// @return 1 if ready, 0 otherwise.
 #[no_mangle]
 pub unsafe extern "C" fn engine_renderer_ready(ctx: *const EngineCtx) -> c_int {
-    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
-        return 0;
-    };
+    ffi_guard(ctx, 0, || {
+        let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+            return 0;
+        };
 
-    #[cfg(feature = "libplacebo")]
-    {
-        if ctx.render_initialized.load(Ordering::Acquire) {
-            1
-        } else {
+        #[cfg(feature = "libplacebo")]
+        {
+            if ctx.render_initialized.load(Ordering::Acquire) {
+                1
+            } else {
+                0
+            }
+        }
+
+        #[cfg(not(feature = "libplacebo"))]
+        {
+            let _ = ctx;
             0
         }
-    }
-
-    #[cfg(not(feature = "libplacebo"))]
-    {
-        let _ = ctx;
-        0
-    }
+    })
 }
 
 // ── Playback control ─────────────────────────────────────────────────────────
@@ -1745,8 +1788,14 @@ fn open_video_decoder(
     path: &str,
     interrupt: Arc<AtomicBool>,
     protocols: &ProtocolRegistry,
-) -> Result<(engine_decode::VideoDecoder, engine_decode::HwAccelKind, Option<String>), EngineError>
-{
+) -> Result<
+    (
+        engine_decode::VideoDecoder,
+        engine_decode::HwAccelKind,
+        Option<String>,
+    ),
+    EngineError,
+> {
     use engine_decode::{HwAccelKind, VideoDecoder};
 
     // S12b: a registered custom scheme routes through the handler's bytes
@@ -1796,17 +1845,16 @@ fn open_video_decoder(
                     }
                 }
             }
-            let dec = open_source()
-                .and_then(|source| {
-                    VideoDecoder::open_custom(
-                        &display,
-                        source,
-                        HwAccelKind::Software,
-                        None,
-                        Arc::clone(&interrupt),
-                    )
-                    .map_err(EngineError::from)
-                })?;
+            let dec = open_source().and_then(|source| {
+                VideoDecoder::open_custom(
+                    &display,
+                    source,
+                    HwAccelKind::Software,
+                    None,
+                    Arc::clone(&interrupt),
+                )
+                .map_err(EngineError::from)
+            })?;
             let warning = if cfg!(all(
                 feature = "linux-vaapi-vulkan",
                 feature = "libplacebo",
@@ -1836,13 +1884,8 @@ fn open_video_decoder(
         }
     }
 
-    let dec = VideoDecoder::open(
-        path,
-        HwAccelKind::Software,
-        None,
-        Arc::clone(&interrupt),
-    )
-    .map_err(EngineError::from)?;
+    let dec = VideoDecoder::open(path, HwAccelKind::Software, None, Arc::clone(&interrupt))
+        .map_err(EngineError::from)?;
     let warning = if cfg!(all(
         feature = "linux-vaapi-vulkan",
         feature = "libplacebo",
@@ -1924,11 +1967,8 @@ impl EngineCtx {
     /// needs (plan-11 Step 6½ rule) — while parked, no ctx state is touched.
     fn fire_hooks(&mut self, hook_name: &str) {
         let mut ordered: Vec<u64> = {
-            let mut matched: Vec<&HookRegistration> = self
-                .hooks
-                .iter()
-                .filter(|h| h.name == hook_name)
-                .collect();
+            let mut matched: Vec<&HookRegistration> =
+                self.hooks.iter().filter(|h| h.name == hook_name).collect();
             matched.sort_by_key(|h| (h.priority, h.seq));
             matched.iter().map(|h| h.userdata).collect()
         };
@@ -1980,9 +2020,8 @@ impl EngineCtx {
                 // so the stall is visible, and log it for tap subscribers
                 // (S12a producer — same text on both channels).
                 self.pending_hooks.remove(&id);
-                let stall = format!(
-                    "hook '{hook_name}' id {id} timed out after 5 s — auto-continued"
-                );
+                let stall =
+                    format!("hook '{hook_name}' id {id} timed out after 5 s — auto-continued");
                 self.push_log("hook", LogLevel::Warn, &stall);
                 self.event_bus
                     .push(engine_core::EngineEvent::Warning(stall));
@@ -2096,8 +2135,7 @@ impl EngineCtx {
         // A failed open still sent it (the error travels via the return code
         // + `last_error`); there is no END_FILE-reason envelope (Q5 decision:
         // EOF means EOF — see `engine_wait_event` docs).
-        self.event_bus
-            .push(engine_core::EngineEvent::StartFile);
+        self.event_bus.push(engine_core::EngineEvent::StartFile);
 
         // Cancellation flag shared by the session (shutdown) and the demuxer
         // (FFmpeg `AVIOInterruptCB`), so `engine_destroy` can never hang on a
@@ -2106,17 +2144,21 @@ impl EngineCtx {
 
         let (decoder, hw_kind, fallback_warning) =
             match open_video_decoder(path, Arc::clone(&interrupt), &self.protocols) {
-            Ok(x) => x,
-            Err(e) => {
-                // S12a producer: load failures are log-visible (the tap only
-                // adds visibility — `last_error` + the return code are
-                // unchanged). Paths redact to scheme+host when they are URLs
-                // (S12b rule: never log userinfo/query credentials).
-                self.push_log("demux", LogLevel::Error, &format!("open failed: {}", redact_url(path)));
-                self.set_error(&e);
-                return e.c_code();
-            }
-        };
+                Ok(x) => x,
+                Err(e) => {
+                    // S12a producer: load failures are log-visible (the tap only
+                    // adds visibility — `last_error` + the return code are
+                    // unchanged). Paths redact to scheme+host when they are URLs
+                    // (S12b rule: never log userinfo/query credentials).
+                    self.push_log(
+                        "demux",
+                        LogLevel::Error,
+                        &format!("open failed: {}", redact_url(path)),
+                    );
+                    self.set_error(&e);
+                    return e.c_code();
+                }
+            };
 
         // Replace any previous session (stops and joins its threads first).
         if let Some(mut old) = self.session.take() {
@@ -2215,12 +2257,11 @@ impl EngineCtx {
         }
 
         *self.state.lock() = PlaybackState::Paused;
-        self.event_bus
-            .push(engine_core::EngineEvent::FileLoaded {
-                duration: duration_us.map(|us| Duration::from_micros(us as u64)),
-                video_streams,
-                audio_streams,
-            });
+        self.event_bus.push(engine_core::EngineEvent::FileLoaded {
+            duration: duration_us.map(|us| Duration::from_micros(us as u64)),
+            video_streams,
+            audio_streams,
+        });
         if video_streams > 0 {
             // S8: mpv reconfigures the VO on every video load and sends
             // VIDEO_RECONFIG "sporadically" (consumers must check whether
@@ -2378,25 +2419,34 @@ fn should_auto_advance(state: PlaybackState, has_next: bool) -> bool {
 /// Returns 0 on success, a negative error code on failure.
 #[no_mangle]
 pub unsafe extern "C" fn engine_load_file(ctx: *mut EngineCtx, path: *const c_char) -> c_int {
-    let ctx = unsafe { ctx.as_mut() }.expect("engine_load_file: null ctx");
-
-    let path = match unsafe { CStr::from_ptr(path) }.to_str() {
-        Ok(p) => p.to_owned(),
-        Err(_) => {
-            let err = EngineError::InvalidState("path is not valid UTF-8".into());
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+            return -100;
+        };
+        if path.is_null() {
+            let err = EngineError::InvalidState("null path".into());
             ctx.set_error(&err);
             return err.c_code();
         }
-    };
 
-    if ctx.playlist.is_empty() {
-        ctx.playlist.append(path.clone());
-    } else if ctx.playlist.replace_current(path.clone()).is_none() {
-        // Unreachable (non-empty implies pos is Some), but never panic on
-        // an FFI path — fall back to append.
-        ctx.playlist.append(path.clone());
-    }
-    ctx.load_path(&path, false)
+        let path = match unsafe { CStr::from_ptr(path) }.to_str() {
+            Ok(p) => p.to_owned(),
+            Err(_) => {
+                let err = EngineError::InvalidState("path is not valid UTF-8".into());
+                ctx.set_error(&err);
+                return err.c_code();
+            }
+        };
+
+        if ctx.playlist.is_empty() {
+            ctx.playlist.append(path.clone());
+        } else if ctx.playlist.replace_current(path.clone()).is_none() {
+            // Unreachable (non-empty implies pos is Some), but never panic on
+            // an FFI path — fall back to append.
+            ctx.playlist.append(path.clone());
+        }
+        ctx.load_path(&path, false)
+    })
 }
 
 // ── Playlist (ABI 0.7) ───────────────────────────────────────────────────────
@@ -2407,34 +2457,33 @@ pub unsafe extern "C" fn engine_load_file(ctx: *mut EngineCtx, path: *const c_ch
 /// negative error code: `-100` on null ctx / null path, `-5` on non-UTF-8 or
 /// empty path (an entry that can never open is queue poison — rejected here).
 #[no_mangle]
-pub unsafe extern "C" fn engine_playlist_append(
-    ctx: *mut EngineCtx,
-    path: *const c_char,
-) -> c_int {
-    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
-        return -100;
-    };
-    if path.is_null() {
-        let e = EngineError::Other(anyhow::anyhow!("null path"));
-        ctx.set_error(&e);
-        return e.c_code();
-    }
-    let path = match unsafe { CStr::from_ptr(path) }.to_str() {
-        Ok(p) => p,
-        Err(_) => {
-            let err = EngineError::InvalidState("path is not valid UTF-8".into());
+pub unsafe extern "C" fn engine_playlist_append(ctx: *mut EngineCtx, path: *const c_char) -> c_int {
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+            return -100;
+        };
+        if path.is_null() {
+            let e = EngineError::Other(anyhow::anyhow!("null path"));
+            ctx.set_error(&e);
+            return e.c_code();
+        }
+        let path = match unsafe { CStr::from_ptr(path) }.to_str() {
+            Ok(p) => p,
+            Err(_) => {
+                let err = EngineError::InvalidState("path is not valid UTF-8".into());
+                ctx.set_error(&err);
+                return err.c_code();
+            }
+        };
+        if path.is_empty() {
+            let err = EngineError::InvalidState("cannot append an empty path".into());
             ctx.set_error(&err);
             return err.c_code();
         }
-    };
-    if path.is_empty() {
-        let err = EngineError::InvalidState("cannot append an empty path".into());
-        ctx.set_error(&err);
-        return err.c_code();
-    }
-    let idx = ctx.playlist.append(path.to_owned());
-    ctx.flush_properties();
-    idx as c_int
+        let idx = ctx.playlist.append(path.to_owned());
+        ctx.flush_properties();
+        idx as c_int
+    })
 }
 
 /// Load + auto-play the next entry relative to the current position
@@ -2448,20 +2497,24 @@ pub unsafe extern "C" fn engine_playlist_append(
 /// `prev`, not retry).
 #[no_mangle]
 pub unsafe extern "C" fn engine_playlist_next(ctx: *mut EngineCtx) -> c_int {
-    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
-        return -100;
-    };
-    ctx.playlist_next_internal()
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+            return -100;
+        };
+        ctx.playlist_next_internal()
+    })
 }
 
 /// Load + auto-play the previous entry relative to the current position
 /// (mpv `playlist-prev`). Error codes mirror [`engine_playlist_next`].
 #[no_mangle]
 pub unsafe extern "C" fn engine_playlist_prev(ctx: *mut EngineCtx) -> c_int {
-    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
-        return -100;
-    };
-    ctx.playlist_prev_internal()
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+            return -100;
+        };
+        ctx.playlist_prev_internal()
+    })
 }
 
 /// Stop playback, drop the session, empty the queue (mpv `playlist-clear`).
@@ -2470,10 +2523,12 @@ pub unsafe extern "C" fn engine_playlist_prev(ctx: *mut EngineCtx) -> c_int {
 /// Observed `playlist-pos`/`playlist-count` flush to `-1`/`0`.
 #[no_mangle]
 pub unsafe extern "C" fn engine_playlist_clear(ctx: *mut EngineCtx) -> c_int {
-    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
-        return -100;
-    };
-    ctx.playlist_clear_internal()
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+            return -100;
+        };
+        ctx.playlist_clear_internal()
+    })
 }
 
 /// Path of entry `index` as a malloc'd NUL-terminated string (the 0.6 getter
@@ -2488,31 +2543,35 @@ pub unsafe extern "C" fn engine_playlist_get(
     index: c_int,
     out: *mut *mut c_char,
 ) -> c_int {
-    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
-        return -100;
-    };
-    if out.is_null() {
-        let e = EngineError::InvalidState("null out pointer".into());
-        ctx.set_error(&e);
-        return e.c_code();
-    }
-    let Some(entry) = (index >= 0).then(|| index as usize).and_then(|i| ctx.playlist.get(i))
-    else {
-        let e = EngineError::NotFound(format!("playlist index {index} out of bounds"));
-        ctx.set_error(&e);
-        return e.c_code();
-    };
-    let ptr = malloc_cstring(&entry.path);
-    if ptr.is_null() {
-        let e = EngineError::Other(anyhow::anyhow!("out of memory duplicating playlist path"));
-        ctx.set_error(&e);
-        return e.c_code();
-    }
-    // SAFETY: `out` was null-checked above; storing the malloc'd pointer.
-    unsafe {
-        *out = ptr;
-    }
-    0
+    ffi_guard(ctx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+            return -100;
+        };
+        if out.is_null() {
+            let e = EngineError::InvalidState("null out pointer".into());
+            ctx.set_error(&e);
+            return e.c_code();
+        }
+        let Some(entry) = (index >= 0)
+            .then(|| index as usize)
+            .and_then(|i| ctx.playlist.get(i))
+        else {
+            let e = EngineError::NotFound(format!("playlist index {index} out of bounds"));
+            ctx.set_error(&e);
+            return e.c_code();
+        };
+        let ptr = malloc_cstring(&entry.path);
+        if ptr.is_null() {
+            let e = EngineError::Other(anyhow::anyhow!("out of memory duplicating playlist path"));
+            ctx.set_error(&e);
+            return e.c_code();
+        }
+        // SAFETY: `out` was null-checked above; storing the malloc'd pointer.
+        unsafe {
+            *out = ptr;
+        }
+        0
+    })
 }
 
 /// Start or resume playback.
@@ -2521,19 +2580,23 @@ pub unsafe extern "C" fn engine_playlist_get(
 /// across pause/resume. Playing from `Ended` restarts from the beginning.
 #[no_mangle]
 pub unsafe extern "C" fn engine_play(ctx: *mut EngineCtx) -> c_int {
-    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
-        return -100;
-    };
-    ctx.do_play()
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+            return -100;
+        };
+        ctx.do_play()
+    })
 }
 
 /// Pause playback. A no-op if already paused.
 #[no_mangle]
 pub unsafe extern "C" fn engine_pause(ctx: *mut EngineCtx) -> c_int {
-    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
-        return -100;
-    };
-    ctx.do_pause()
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+            return -100;
+        };
+        ctx.do_pause()
+    })
 }
 
 /// Seek to `seconds` from the beginning of the file.
@@ -2541,12 +2604,16 @@ pub unsafe extern "C" fn engine_pause(ctx: *mut EngineCtx) -> c_int {
 /// Returns immediately; the engine enters the `Seeking` state and emits
 /// `ENGINE_EVENT_SEEK_DONE` with the target position once the first post-seek
 /// frame is rendered. Pre-seek frames still in the pipeline are discarded.
+/// Non-finite targets (NaN or infinite) report `-5` without touching state;
+/// negative targets clamp to 0.
 #[no_mangle]
 pub unsafe extern "C" fn engine_seek(ctx: *mut EngineCtx, seconds: c_double) -> c_int {
-    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
-        return -100;
-    };
-    ctx.do_seek(seconds)
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+            return -100;
+        };
+        ctx.do_seek(seconds)
+    })
 }
 
 // ── Property queries ─────────────────────────────────────────────────────────
@@ -2559,42 +2626,46 @@ pub unsafe extern "C" fn engine_seek(ctx: *mut EngineCtx, seconds: c_double) -> 
 /// A loaded-but-never-played file reports 0.0.
 #[no_mangle]
 pub unsafe extern "C" fn engine_position(ctx: *const EngineCtx) -> c_double {
-    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
-        return -1.0;
-    };
-    let Some(session) = &ctx.session else {
-        return -1.0;
-    };
-    engine_core::value_for(
-        PropertyKind::Position,
-        &ctx.clock,
-        &ctx.state.lock(),
-        session.duration_us,
-        &ctx.params.lock(),
-        &ctx.playlist,
-        ctx.media.as_ref(),
-    )
+    ffi_guard(ctx, -1.0, || {
+        let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+            return -1.0;
+        };
+        let Some(session) = &ctx.session else {
+            return -1.0;
+        };
+        engine_core::value_for(
+            PropertyKind::Position,
+            &ctx.clock,
+            &ctx.state.lock(),
+            session.duration_us,
+            &ctx.params.lock(),
+            &ctx.playlist,
+            ctx.media.as_ref(),
+        )
+    })
 }
 
 /// Duration of the loaded file in seconds, or -1.0 if no file is loaded or the
 /// duration is unknown (mpv's `duration` property / `get_time_length`).
 #[no_mangle]
 pub unsafe extern "C" fn engine_duration(ctx: *const EngineCtx) -> c_double {
-    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
-        return -1.0;
-    };
-    let Some(session) = &ctx.session else {
-        return -1.0;
-    };
-    engine_core::value_for(
-        PropertyKind::Duration,
-        &ctx.clock,
-        &ctx.state.lock(),
-        session.duration_us,
-        &ctx.params.lock(),
-        &ctx.playlist,
-        ctx.media.as_ref(),
-    )
+    ffi_guard(ctx, -1.0, || {
+        let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+            return -1.0;
+        };
+        let Some(session) = &ctx.session else {
+            return -1.0;
+        };
+        engine_core::value_for(
+            PropertyKind::Duration,
+            &ctx.clock,
+            &ctx.state.lock(),
+            session.duration_us,
+            &ctx.params.lock(),
+            &ctx.playlist,
+            ctx.media.as_ref(),
+        )
+    })
 }
 
 /// Current [`PlaybackState`] as a stable C code (`ENGINE_STATE_*`), or -1 if
@@ -2602,18 +2673,20 @@ pub unsafe extern "C" fn engine_duration(ctx: *const EngineCtx) -> c_double {
 /// `pause`/`core-idle` properties.
 #[no_mangle]
 pub unsafe extern "C" fn engine_state(ctx: *const EngineCtx) -> c_int {
-    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
-        return -1;
-    };
-    engine_core::value_for(
-        PropertyKind::State,
-        &ctx.clock,
-        &ctx.state.lock(),
-        None,
-        &ctx.params.lock(),
-        &ctx.playlist,
-        ctx.media.as_ref(),
-    ) as c_int
+    ffi_guard(ctx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+            return -1;
+        };
+        engine_core::value_for(
+            PropertyKind::State,
+            &ctx.clock,
+            &ctx.state.lock(),
+            None,
+            &ctx.params.lock(),
+            &ctx.playlist,
+            ctx.media.as_ref(),
+        ) as c_int
+    })
 }
 
 /// Read a property by name.
@@ -2645,20 +2718,22 @@ pub unsafe extern "C" fn engine_get_property(
     ctx: *const EngineCtx,
     property_name: *const c_char,
 ) -> c_double {
-    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
-        return -1.0;
-    };
-    if property_name.is_null() {
-        return -1.0;
-    }
+    ffi_guard(ctx, -1.0, || {
+        let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+            return -1.0;
+        };
+        if property_name.is_null() {
+            return -1.0;
+        }
 
-    let name = match unsafe { CStr::from_ptr(property_name) }.to_str() {
-        Ok(n) => n,
-        Err(_) => return -1.0,
-    };
+        let name = match unsafe { CStr::from_ptr(property_name) }.to_str() {
+            Ok(n) => n,
+            Err(_) => return -1.0,
+        };
 
-    // Delegate to the internal, non-FFI reader (Step 6½ uses it too).
-    ctx.property(name).unwrap_or(-1.0)
+        // Delegate to the internal, non-FFI reader (Step 6½ uses it too).
+        ctx.property(name).unwrap_or(-1.0)
+    })
 }
 
 /// Register an observer for a property (mpv `mpv_observe_property` analog).
@@ -2688,33 +2763,44 @@ pub unsafe extern "C" fn engine_observe_property(
     id: u64,
     property_name: *const c_char,
 ) -> c_int {
-    let ctx = unsafe { ctx.as_mut() }.expect("engine_observe_property: null ctx");
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+            return -100;
+        };
+        if property_name.is_null() {
+            // No ctx-independent channel exists for this error, but ctx is live
+            // here so the diagnostic is recorded.
+            let err = EngineError::InvalidState("null property name".into());
+            ctx.set_error(&err);
+            return err.c_code();
+        };
 
-    let name = match unsafe { CStr::from_ptr(property_name) }.to_str() {
-        Ok(n) => n.to_owned(),
-        Err(_) => {
-            let err = EngineError::InvalidState("property name is not valid UTF-8".into());
+        let name = match unsafe { CStr::from_ptr(property_name) }.to_str() {
+            Ok(n) => n.to_owned(),
+            Err(_) => {
+                let err = EngineError::InvalidState("property name is not valid UTF-8".into());
+                ctx.set_error(&err);
+                return err.c_code();
+            }
+        };
+        let Some(kind) = PropertyKind::from_name(&name) else {
+            let err = EngineError::NotFound(format!("unknown property '{name}'"));
+            ctx.set_error(&err);
+            return err.c_code();
+        };
+
+        if !ctx.properties.lock().observe(id, kind) {
+            let err = EngineError::InvalidState(format!("observer id {id} already in use"));
             ctx.set_error(&err);
             return err.c_code();
         }
-    };
-    let Some(kind) = PropertyKind::from_name(&name) else {
-        let err = EngineError::NotFound(format!("unknown property '{name}'"));
-        ctx.set_error(&err);
-        return err.c_code();
-    };
 
-    if !ctx.properties.lock().observe(id, kind) {
-        let err = EngineError::InvalidState(format!("observer id {id} already in use"));
-        ctx.set_error(&err);
-        return err.c_code();
-    }
-
-    // Force the initial event (mpv sets `change_ts = 1 // force initial event`,
-    // `client.c:1560`) so a consumer that observes then waits never hangs on
-    // the current value.
-    ctx.flush_properties();
-    0
+        // Force the initial event (mpv sets `change_ts = 1 // force initial event`,
+        // `client.c:1560`) so a consumer that observes then waits never hangs on
+        // the current value.
+        ctx.flush_properties();
+        0
+    })
 }
 
 /// Remove every observer registered with `id` (mpv `mpv_unobserve_property`
@@ -2724,10 +2810,12 @@ pub unsafe extern "C" fn engine_observe_property(
 /// `ctx` is NULL.
 #[no_mangle]
 pub unsafe extern "C" fn engine_unobserve_property(ctx: *mut EngineCtx, id: u64) -> c_int {
-    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
-        return EngineError::InvalidState("null ctx".into()).c_code();
-    };
-    ctx.properties.lock().unobserve(id) as c_int
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+            return EngineError::InvalidState("null ctx".into()).c_code();
+        };
+        ctx.properties.lock().unobserve(id) as c_int
+    })
 }
 
 /// Set a property by name.
@@ -2751,26 +2839,28 @@ pub unsafe extern "C" fn engine_set_property(
     property_name: *const c_char,
     value: c_double,
 ) -> c_int {
-    // A null ctx cannot be reported through `set_error`; return the code.
-    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
-        return -100;
-    };
-    if property_name.is_null() {
-        let e = EngineError::Other(anyhow::anyhow!("null property name"));
-        ctx.set_error(&e);
-        return e.c_code();
-    }
-
-    let name = match unsafe { CStr::from_ptr(property_name) }.to_str() {
-        Ok(n) => n.to_owned(),
-        Err(_) => {
-            let e = EngineError::InvalidState("property name not UTF-8".into());
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        // A null ctx cannot be reported through `set_error`; return the code.
+        let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+            return -100;
+        };
+        if property_name.is_null() {
+            let e = EngineError::Other(anyhow::anyhow!("null property name"));
             ctx.set_error(&e);
             return e.c_code();
         }
-    };
 
-    ctx.set_property(&name, value)
+        let name = match unsafe { CStr::from_ptr(property_name) }.to_str() {
+            Ok(n) => n.to_owned(),
+            Err(_) => {
+                let e = EngineError::InvalidState("property name not UTF-8".into());
+                ctx.set_error(&e);
+                return e.c_code();
+            }
+        };
+
+        ctx.set_property(&name, value)
+    })
 }
 
 /// Reset a writable property to its default (mpv `mpv_del_property`,
@@ -2788,26 +2878,28 @@ pub unsafe extern "C" fn engine_del_property(
     ctx: *mut EngineCtx,
     property_name: *const c_char,
 ) -> c_int {
-    // A null ctx cannot be reported through `set_error`; return the code.
-    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
-        return -100;
-    };
-    if property_name.is_null() {
-        let e = EngineError::Other(anyhow::anyhow!("null property name"));
-        ctx.set_error(&e);
-        return e.c_code();
-    }
-
-    let name = match unsafe { CStr::from_ptr(property_name) }.to_str() {
-        Ok(n) => n.to_owned(),
-        Err(_) => {
-            let e = EngineError::InvalidState("property name not UTF-8".into());
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        // A null ctx cannot be reported through `set_error`; return the code.
+        let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+            return -100;
+        };
+        if property_name.is_null() {
+            let e = EngineError::Other(anyhow::anyhow!("null property name"));
             ctx.set_error(&e);
             return e.c_code();
         }
-    };
 
-    ctx.del_property(&name)
+        let name = match unsafe { CStr::from_ptr(property_name) }.to_str() {
+            Ok(n) => n.to_owned(),
+            Err(_) => {
+                let e = EngineError::InvalidState("property name not UTF-8".into());
+                ctx.set_error(&e);
+                return e.c_code();
+            }
+        };
+
+        ctx.del_property(&name)
+    })
 }
 
 /// Execute a command from a string (mpv `mpv_command_string` analog).
@@ -2839,25 +2931,27 @@ pub unsafe extern "C" fn engine_del_property(
 /// `run_command`; command table at `command.c:7485`.
 #[no_mangle]
 pub unsafe extern "C" fn engine_command(ctx: *mut EngineCtx, command: *const c_char) -> c_int {
-    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
-        return -100;
-    };
-    if command.is_null() {
-        let e = EngineError::Other(anyhow::anyhow!("null command string"));
-        ctx.set_error(&e);
-        return e.c_code();
-    }
-
-    let cmd_str = match unsafe { CStr::from_ptr(command) }.to_str() {
-        Ok(s) => s.to_owned(),
-        Err(_) => {
-            let e = EngineError::InvalidState("command string not UTF-8".into());
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+            return -100;
+        };
+        if command.is_null() {
+            let e = EngineError::Other(anyhow::anyhow!("null command string"));
             ctx.set_error(&e);
             return e.c_code();
         }
-    };
 
-    ctx.command(&cmd_str)
+        let cmd_str = match unsafe { CStr::from_ptr(command) }.to_str() {
+            Ok(s) => s.to_owned(),
+            Err(_) => {
+                let e = EngineError::InvalidState("command string not UTF-8".into());
+                ctx.set_error(&e);
+                return e.c_code();
+            }
+        };
+
+        ctx.command(&cmd_str)
+    })
 }
 
 /// Execute a command from an argv array (mpv `mpv_command`, `client.h:908`
@@ -2885,20 +2979,22 @@ pub unsafe extern "C" fn engine_command_argv(
     argv: *const *const c_char,
     argc: c_int,
 ) -> c_int {
-    // A null ctx cannot be reported through `set_error`; return the code.
-    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
-        return -100;
-    };
-    let args = match read_c_argv(argv, argc) {
-        Ok(args) => args,
-        Err(e) => {
-            let code = e.c_code();
-            ctx.set_error(&e);
-            return code;
-        }
-    };
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    ctx.command_argv(&refs)
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        // A null ctx cannot be reported through `set_error`; return the code.
+        let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+            return -100;
+        };
+        let args = match read_c_argv(argv, argc) {
+            Ok(args) => args,
+            Err(e) => {
+                let code = e.c_code();
+                ctx.set_error(&e);
+                return code;
+            }
+        };
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        ctx.command_argv(&refs)
+    })
 }
 
 /// Read `argv[0..argc]` into owned strings (no FFI after this).
@@ -2951,20 +3047,22 @@ pub unsafe extern "C" fn engine_get_property_format(
     ctx: *const EngineCtx,
     property_name: *const c_char,
 ) -> c_int {
-    if ctx.is_null() {
-        return -100;
-    }
-    if property_name.is_null() {
-        return -1;
-    }
-    let name = match unsafe { CStr::from_ptr(property_name) }.to_str() {
-        Ok(n) => n,
-        Err(_) => return -1,
-    };
-    match PropertyKind::from_name(name) {
-        Some(kind) => format_to_c(kind.format()) as c_int,
-        None => -1,
-    }
+    ffi_guard(ctx, -100, || {
+        if ctx.is_null() {
+            return -100;
+        }
+        if property_name.is_null() {
+            return -1;
+        }
+        let name = match unsafe { CStr::from_ptr(property_name) }.to_str() {
+            Ok(n) => n,
+            Err(_) => return -1,
+        };
+        match PropertyKind::from_name(name) {
+            Some(kind) => format_to_c(kind.format()) as c_int,
+            None => -1,
+        }
+    })
 }
 
 /// String value of any property (mpv `mpv_get_property_string`,
@@ -2990,46 +3088,51 @@ pub unsafe extern "C" fn engine_get_property_string(
     property_name: *const c_char,
     out: *mut *mut c_char,
 ) -> c_int {
-    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
-        return -100;
-    };
-    if property_name.is_null() || out.is_null() {
-        let e = EngineError::InvalidState("null property name or out pointer".into());
-        ctx.set_error(&e);
-        return e.c_code();
-    }
-    let name = match unsafe { CStr::from_ptr(property_name) }.to_str() {
-        Ok(n) => n,
-        Err(_) => {
-            let e = EngineError::InvalidState("property name not UTF-8".into());
+    ffi_guard(ctx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+            return -100;
+        };
+        if property_name.is_null() || out.is_null() {
+            let e = EngineError::InvalidState("null property name or out pointer".into());
             ctx.set_error(&e);
             return e.c_code();
         }
-    };
-    let Some(value) = ctx.property_string(name) else {
-        let e = match PropertyKind::from_name(name) {
-            None => EngineError::NotFound(format!("unknown property '{name}'")),
-            Some(kind) if kind.format() == PropertyFormat::Node => EngineError::InvalidState(
-                format!("property '{name}' is NODE-typed (read it with engine_get_property_node)"),
-            ),
-            Some(_) => EngineError::InvalidState(format!(
-                "property '{name}' unavailable (no file loaded)"
-            )),
+        let name = match unsafe { CStr::from_ptr(property_name) }.to_str() {
+            Ok(n) => n,
+            Err(_) => {
+                let e = EngineError::InvalidState("property name not UTF-8".into());
+                ctx.set_error(&e);
+                return e.c_code();
+            }
         };
-        ctx.set_error(&e);
-        return e.c_code();
-    };
-    let ptr = malloc_cstring(&value);
-    if ptr.is_null() {
-        let e = EngineError::Other(anyhow::anyhow!("out of memory duplicating property string"));
-        ctx.set_error(&e);
-        return e.c_code();
-    }
-    // SAFETY: `out` was null-checked above; storing the malloc'd pointer.
-    unsafe {
-        *out = ptr;
-    }
-    0
+        let Some(value) = ctx.property_string(name) else {
+            let e = match PropertyKind::from_name(name) {
+                None => EngineError::NotFound(format!("unknown property '{name}'")),
+                Some(kind) if kind.format() == PropertyFormat::Node => {
+                    EngineError::InvalidState(format!(
+                        "property '{name}' is NODE-typed (read it with engine_get_property_node)"
+                    ))
+                }
+                Some(_) => EngineError::InvalidState(format!(
+                    "property '{name}' unavailable (no file loaded)"
+                )),
+            };
+            ctx.set_error(&e);
+            return e.c_code();
+        };
+        let ptr = malloc_cstring(&value);
+        if ptr.is_null() {
+            let e =
+                EngineError::Other(anyhow::anyhow!("out of memory duplicating property string"));
+            ctx.set_error(&e);
+            return e.c_code();
+        }
+        // SAFETY: `out` was null-checked above; storing the malloc'd pointer.
+        unsafe {
+            *out = ptr;
+        }
+        0
+    })
 }
 
 /// Display-prettified string value of any property (mpv
@@ -3073,46 +3176,50 @@ pub unsafe extern "C" fn engine_get_property_osd_string(
     property_name: *const c_char,
     out: *mut *mut c_char,
 ) -> c_int {
-    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
-        return -100;
-    };
-    if property_name.is_null() || out.is_null() {
-        let e = EngineError::InvalidState("null property name or out pointer".into());
-        ctx.set_error(&e);
-        return e.c_code();
-    }
-    let name = match unsafe { CStr::from_ptr(property_name) }.to_str() {
-        Ok(n) => n,
-        Err(_) => {
-            let e = EngineError::InvalidState("property name not UTF-8".into());
+    ffi_guard(ctx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+            return -100;
+        };
+        if property_name.is_null() || out.is_null() {
+            let e = EngineError::InvalidState("null property name or out pointer".into());
             ctx.set_error(&e);
             return e.c_code();
         }
-    };
-    let Some(value) = ctx.property_osd_string(name) else {
-        let e = match PropertyKind::from_name(name) {
-            None => EngineError::NotFound(format!("unknown property '{name}'")),
-            Some(kind) if kind.format() == PropertyFormat::Node => EngineError::InvalidState(
-                format!("property '{name}' is NODE-typed (read it with engine_get_property_node)"),
-            ),
-            Some(_) => EngineError::InvalidState(format!(
-                "property '{name}' unavailable (no file loaded)"
-            )),
+        let name = match unsafe { CStr::from_ptr(property_name) }.to_str() {
+            Ok(n) => n,
+            Err(_) => {
+                let e = EngineError::InvalidState("property name not UTF-8".into());
+                ctx.set_error(&e);
+                return e.c_code();
+            }
         };
-        ctx.set_error(&e);
-        return e.c_code();
-    };
-    let ptr = malloc_cstring(&value);
-    if ptr.is_null() {
-        let e = EngineError::Other(anyhow::anyhow!("out of memory duplicating OSD string"));
-        ctx.set_error(&e);
-        return e.c_code();
-    }
-    // SAFETY: `out` was null-checked above; storing the malloc'd pointer.
-    unsafe {
-        *out = ptr;
-    }
-    0
+        let Some(value) = ctx.property_osd_string(name) else {
+            let e = match PropertyKind::from_name(name) {
+                None => EngineError::NotFound(format!("unknown property '{name}'")),
+                Some(kind) if kind.format() == PropertyFormat::Node => {
+                    EngineError::InvalidState(format!(
+                        "property '{name}' is NODE-typed (read it with engine_get_property_node)"
+                    ))
+                }
+                Some(_) => EngineError::InvalidState(format!(
+                    "property '{name}' unavailable (no file loaded)"
+                )),
+            };
+            ctx.set_error(&e);
+            return e.c_code();
+        };
+        let ptr = malloc_cstring(&value);
+        if ptr.is_null() {
+            let e = EngineError::Other(anyhow::anyhow!("out of memory duplicating OSD string"));
+            ctx.set_error(&e);
+            return e.c_code();
+        }
+        // SAFETY: `out` was null-checked above; storing the malloc'd pointer.
+        unsafe {
+            *out = ptr;
+        }
+        0
+    })
 }
 
 /// NODE value of any property (mpv `mpv_get_property` with `MPV_FORMAT_NODE`,
@@ -3143,36 +3250,38 @@ pub unsafe extern "C" fn engine_get_property_node(
     property_name: *const c_char,
     out: *mut EngineNodeC,
 ) -> c_int {
-    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
-        return -100;
-    };
-    if property_name.is_null() || out.is_null() {
-        let e = EngineError::InvalidState("null property name or out pointer".into());
-        ctx.set_error(&e);
-        return e.c_code();
-    }
-    let name = match unsafe { CStr::from_ptr(property_name) }.to_str() {
-        Ok(n) => n,
-        Err(_) => {
-            let e = EngineError::InvalidState("property name not UTF-8".into());
+    ffi_guard(ctx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+            return -100;
+        };
+        if property_name.is_null() || out.is_null() {
+            let e = EngineError::InvalidState("null property name or out pointer".into());
             ctx.set_error(&e);
             return e.c_code();
         }
-    };
-    // Snapshot first (owned tree, cloned off calling-thread-owned state —
-    // one threading model, no new threads), then malloc-fill the out-node.
-    let Some(node) = ctx.property_node(name) else {
-        let e = if PropertyKind::from_name(name).is_none() {
-            EngineError::NotFound(format!("unknown property '{name}'"))
-        } else {
-            EngineError::InvalidState(format!("property '{name}' unavailable (no file loaded)"))
+        let name = match unsafe { CStr::from_ptr(property_name) }.to_str() {
+            Ok(n) => n,
+            Err(_) => {
+                let e = EngineError::InvalidState("property name not UTF-8".into());
+                ctx.set_error(&e);
+                return e.c_code();
+            }
         };
-        ctx.set_error(&e);
-        return e.c_code();
-    };
-    // SAFETY: `out` was null-checked above; `alloc_node_into` overwrites
-    // without reading and resets to NONE on OOM.
-    alloc_node_into(out, &node, 0)
+        // Snapshot first (owned tree, cloned off calling-thread-owned state —
+        // one threading model, no new threads), then malloc-fill the out-node.
+        let Some(node) = ctx.property_node(name) else {
+            let e = if PropertyKind::from_name(name).is_none() {
+                EngineError::NotFound(format!("unknown property '{name}'"))
+            } else {
+                EngineError::InvalidState(format!("property '{name}' unavailable (no file loaded)"))
+            };
+            ctx.set_error(&e);
+            return e.c_code();
+        };
+        // SAFETY: `out` was null-checked above; `alloc_node_into` overwrites
+        // without reading and resets to NONE on OOM.
+        alloc_node_into(out, &node, 0)
+    })
 }
 
 /// Parse `value` per the property's format and set it (mpv
@@ -3193,31 +3302,33 @@ pub unsafe extern "C" fn engine_set_property_string(
     property_name: *const c_char,
     value: *const c_char,
 ) -> c_int {
-    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
-        return -100;
-    };
-    if property_name.is_null() || value.is_null() {
-        let e = EngineError::InvalidState("null property name or value".into());
-        ctx.set_error(&e);
-        return e.c_code();
-    }
-    let name = match unsafe { CStr::from_ptr(property_name) }.to_str() {
-        Ok(n) => n.to_owned(),
-        Err(_) => {
-            let e = EngineError::InvalidState("property name not UTF-8".into());
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+            return -100;
+        };
+        if property_name.is_null() || value.is_null() {
+            let e = EngineError::InvalidState("null property name or value".into());
             ctx.set_error(&e);
             return e.c_code();
         }
-    };
-    let val = match unsafe { CStr::from_ptr(value) }.to_str() {
-        Ok(v) => v.to_owned(),
-        Err(_) => {
-            let e = EngineError::InvalidState("property value not UTF-8".into());
-            ctx.set_error(&e);
-            return e.c_code();
-        }
-    };
-    ctx.set_property_str(&name, &val)
+        let name = match unsafe { CStr::from_ptr(property_name) }.to_str() {
+            Ok(n) => n.to_owned(),
+            Err(_) => {
+                let e = EngineError::InvalidState("property name not UTF-8".into());
+                ctx.set_error(&e);
+                return e.c_code();
+            }
+        };
+        let val = match unsafe { CStr::from_ptr(value) }.to_str() {
+            Ok(v) => v.to_owned(),
+            Err(_) => {
+                let e = EngineError::InvalidState("property value not UTF-8".into());
+                ctx.set_error(&e);
+                return e.c_code();
+            }
+        };
+        ctx.set_property_str(&name, &val)
+    })
 }
 
 /// Free memory returned by the ABI — the strings from
@@ -3226,14 +3337,16 @@ pub unsafe extern "C" fn engine_set_property_string(
 /// string; anything else is a caller bug (double-free / foreign pointer).
 #[no_mangle]
 pub unsafe extern "C" fn engine_free(ptr: *mut c_void) {
-    if ptr.is_null() {
-        return;
-    }
-    // SAFETY: `ptr` came from `malloc_cstring` (`libc::malloc`) and, by
-    // contract, is freed exactly once here.
-    unsafe {
-        libc::free(ptr);
-    }
+    ffi_guard(std::ptr::null(), (), || {
+        if ptr.is_null() {
+            return;
+        }
+        // SAFETY: `ptr` came from `malloc_cstring` (`libc::malloc`) and, by
+        // contract, is freed exactly once here.
+        unsafe {
+            libc::free(ptr);
+        }
+    })
 }
 
 // ── Frame acquisition ────────────────────────────────────────────────────────
@@ -3247,30 +3360,32 @@ pub unsafe extern "C" fn engine_free(ptr: *mut c_void) {
 /// Returns NULL if no frame is ready (non-blocking).
 #[no_mangle]
 pub unsafe extern "C" fn engine_acquire_frame(ctx: *mut EngineCtx) -> *mut EngineFrame {
-    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
-        return std::ptr::null_mut();
-    };
-    let Some(session) = &ctx.session else {
-        return std::ptr::null_mut();
-    };
-    let Some(out) = session.pop_output() else {
-        return std::ptr::null_mut();
-    };
+    ffi_guard(ctx as *const EngineCtx, std::ptr::null_mut(), || {
+        let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+            return std::ptr::null_mut();
+        };
+        let Some(session) = &ctx.session else {
+            return std::ptr::null_mut();
+        };
+        let Some(out) = session.pop_output() else {
+            return std::ptr::null_mut();
+        };
 
-    let tx = session.recycle_sender();
-    let frame = Box::new(EngineFrame {
-        native_handle: out.native_handle,
-        width: out.width,
-        height: out.height,
-        pts_seconds: out.pts_seconds,
-        subresource: out.d3d_frame.as_ref().map(|f| f.subresource).unwrap_or(0),
-        dxgi_format: out.d3d_frame.as_ref().map(|f| f.dxgi_format).unwrap_or(0),
-        recycle: RecycleHandle {
-            tx,
-            frame: Some(out),
-        },
-    });
-    Box::into_raw(frame)
+        let tx = session.recycle_sender();
+        let frame = Box::new(EngineFrame {
+            native_handle: out.native_handle,
+            width: out.width,
+            height: out.height,
+            pts_seconds: out.pts_seconds,
+            subresource: out.d3d_frame.as_ref().map(|f| f.subresource).unwrap_or(0),
+            dxgi_format: out.d3d_frame.as_ref().map(|f| f.dxgi_format).unwrap_or(0),
+            recycle: RecycleHandle {
+                tx,
+                frame: Some(out),
+            },
+        });
+        Box::into_raw(frame)
+    })
 }
 
 /// Return the native GPU texture handle for `frame`.
@@ -3286,42 +3401,59 @@ pub unsafe extern "C" fn engine_acquire_frame(ctx: *mut EngineCtx) -> *mut Engin
 /// path lands.
 #[no_mangle]
 pub unsafe extern "C" fn engine_frame_native_handle(frame: *const EngineFrame) -> *mut c_void {
-    let frame = unsafe { frame.as_ref() }.expect("engine_frame_native_handle: null frame");
-    frame.native_handle
+    ffi_guard(std::ptr::null(), std::ptr::null_mut(), || {
+        let Some(frame) = (unsafe { frame.as_ref() }) else {
+            return std::ptr::null_mut();
+        };
+        frame.native_handle
+    })
 }
 
 /// Return the presentation timestamp (PTS) of a frame in seconds.
 #[no_mangle]
 pub unsafe extern "C" fn engine_frame_pts(frame: *const EngineFrame) -> c_double {
-    let frame = unsafe { frame.as_ref() }.expect("engine_frame_pts: null frame");
-    frame.pts_seconds
+    ffi_guard(std::ptr::null(), -1.0, || {
+        let Some(frame) = (unsafe { frame.as_ref() }) else {
+            return -1.0;
+        };
+        frame.pts_seconds
+    })
 }
 
 /// Return the width of a frame in pixels.
 #[no_mangle]
 pub unsafe extern "C" fn engine_frame_width(frame: *const EngineFrame) -> u32 {
-    let frame = unsafe { frame.as_ref() }.expect("engine_frame_width: null frame");
-    frame.width
+    ffi_guard(std::ptr::null(), 0, || {
+        let Some(frame) = (unsafe { frame.as_ref() }) else {
+            return 0;
+        };
+        frame.width
+    })
 }
 
 /// Return the height of a frame in pixels.
 #[no_mangle]
 pub unsafe extern "C" fn engine_frame_height(frame: *const EngineFrame) -> u32 {
-    let frame = unsafe { frame.as_ref() }.expect("engine_frame_height: null frame");
-    frame.height
+    ffi_guard(std::ptr::null(), 0, || {
+        let Some(frame) = (unsafe { frame.as_ref() }) else {
+            return 0;
+        };
+        frame.height
+    })
 }
 
 /// Return the D3D11VA array slice (texture-array index) of a frame.
 ///
-/// Non-D3D11 frames report 0. Null-safe (returns 0): new getters must not
-/// repeat the legacy `.expect` getters' abort-on-null contract (FFI
-/// soundness hardening, TODO NEXT-1).
+/// Non-D3D11 frames report 0. Null-safe (returns 0), like the other frame
+/// getters.
 #[no_mangle]
 pub unsafe extern "C" fn engine_frame_subresource(frame: *const EngineFrame) -> u32 {
-    let Some(frame) = (unsafe { frame.as_ref() }) else {
-        return 0;
-    };
-    frame.subresource
+    ffi_guard(std::ptr::null(), 0, || {
+        let Some(frame) = (unsafe { frame.as_ref() }) else {
+            return 0;
+        };
+        frame.subresource
+    })
 }
 
 /// Return the `DXGI_FORMAT` of a frame (read from `GetDesc` at import).
@@ -3330,10 +3462,12 @@ pub unsafe extern "C" fn engine_frame_subresource(frame: *const EngineFrame) -> 
 /// [`engine_frame_subresource`].
 #[no_mangle]
 pub unsafe extern "C" fn engine_frame_dxgi_format(frame: *const EngineFrame) -> u32 {
-    let Some(frame) = (unsafe { frame.as_ref() }) else {
-        return 0;
-    };
-    frame.dxgi_format
+    ffi_guard(std::ptr::null(), 0, || {
+        let Some(frame) = (unsafe { frame.as_ref() }) else {
+            return 0;
+        };
+        frame.dxgi_format
+    })
 }
 
 /// Release a frame back to the engine's pool.
@@ -3342,13 +3476,14 @@ pub unsafe extern "C" fn engine_frame_dxgi_format(frame: *const EngineFrame) -> 
 /// The frame's GPU resources are freed on the render thread, not on the caller's.
 #[no_mangle]
 pub unsafe extern "C" fn engine_release_frame(ctx: *mut EngineCtx, frame: *mut EngineFrame) {
-    let _ctx = unsafe { ctx.as_ref() }.expect("engine_release_frame: null ctx");
-    if frame.is_null() {
-        return;
-    }
-    // SAFETY: we own the allocation from engine_acquire_frame. Dropping the box
-    // sends the backing frame over the recycle channel to the render thread.
-    drop(unsafe { Box::from_raw(frame) });
+    ffi_guard(ctx as *const EngineCtx, (), || {
+        if ctx.is_null() || frame.is_null() {
+            return;
+        }
+        // SAFETY: we own the allocation from engine_acquire_frame. Dropping the box
+        // sends the backing frame over the recycle channel to the render thread.
+        drop(unsafe { Box::from_raw(frame) });
+    })
 }
 
 /// Attach a Win32 window to the D3D11 session (Pixel-2 present tail).
@@ -3376,46 +3511,48 @@ pub unsafe extern "C" fn engine_d3d11_attach_window(
     width: u32,
     height: u32,
 ) -> c_int {
-    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
-        return -100;
-    };
-    if hwnd.is_null() {
-        ctx.set_error(&EngineError::InvalidState(
-            "engine_d3d11_attach_window: hwnd was null".into(),
-        ));
-        return -100;
-    }
-    #[cfg(all(target_os = "windows", feature = "d3d11"))]
-    {
-        let device_guard = ctx.d3d11_device.lock();
-        let Some(device) = device_guard.as_ref() else {
-            ctx.set_error(&EngineError::InvalidState(
-                "engine_d3d11_attach_window: no shared device — engine_create(D3D11) was not used"
-                    .into(),
-            ));
-            return -1;
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+            return -100;
         };
-        match DxgiSwapchain::create_or_resize(device, hwnd, width, height) {
-            Ok(swapchain) => {
-                *ctx.d3d11_swapchain.lock() = Some(swapchain);
-                *ctx.d3d11_converter.lock() = None;
-                0
-            }
-            Err(e) => {
-                ctx.set_error(&e.into());
-                -1
+        if hwnd.is_null() {
+            ctx.set_error(&EngineError::InvalidState(
+                "engine_d3d11_attach_window: hwnd was null".into(),
+            ));
+            return -100;
+        }
+        #[cfg(all(target_os = "windows", feature = "d3d11"))]
+        {
+            let device_guard = ctx.d3d11_device.lock();
+            let Some(device) = device_guard.as_ref() else {
+                ctx.set_error(&EngineError::InvalidState(
+                    "engine_d3d11_attach_window: no shared device — engine_create(D3D11) was not used"
+                        .into(),
+                ));
+                return -1;
+            };
+            match DxgiSwapchain::create_or_resize(device, hwnd, width, height) {
+                Ok(swapchain) => {
+                    *ctx.d3d11_swapchain.lock() = Some(swapchain);
+                    *ctx.d3d11_converter.lock() = None;
+                    0
+                }
+                Err(e) => {
+                    ctx.set_error(&e.into());
+                    -1
+                }
             }
         }
-    }
-    #[cfg(not(all(target_os = "windows", feature = "d3d11")))]
-    {
-        let _ = (hwnd, width, height);
-        ctx.set_error(&EngineError::GpuError {
-            backend: "d3d".into(),
-            msg: "D3D11 swapchain requires Windows + the 'd3d11' feature".into(),
-        });
-        -1
-    }
+        #[cfg(not(all(target_os = "windows", feature = "d3d11")))]
+        {
+            let _ = (hwnd, width, height);
+            ctx.set_error(&EngineError::GpuError {
+                backend: "d3d".into(),
+                msg: "D3D11 swapchain requires Windows + the 'd3d11' feature".into(),
+            });
+            -1
+        }
+    })
 }
 
 /// Present an acquired D3D11 frame to the attached window (Pixel-2 tail).
@@ -3443,25 +3580,27 @@ pub unsafe extern "C" fn engine_d3d11_present_frame(
     ctx: *mut EngineCtx,
     frame: *const EngineFrame,
 ) -> c_int {
-    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
-        return -100;
-    };
-    let Some(frame) = (unsafe { frame.as_ref() }) else {
-        return -100;
-    };
-    #[cfg(all(target_os = "windows", feature = "d3d11"))]
-    {
-        return ctx.present_d3d11_frame_internal(frame);
-    }
-    #[cfg(not(all(target_os = "windows", feature = "d3d11")))]
-    {
-        let _ = frame;
-        ctx.set_error(&EngineError::GpuError {
-            backend: "d3d".into(),
-            msg: "D3D11 present requires Windows + the 'd3d11' feature".into(),
-        });
-        -1
-    }
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+            return -100;
+        };
+        let Some(frame) = (unsafe { frame.as_ref() }) else {
+            return -100;
+        };
+        #[cfg(all(target_os = "windows", feature = "d3d11"))]
+        {
+            return ctx.present_d3d11_frame_internal(frame);
+        }
+        #[cfg(not(all(target_os = "windows", feature = "d3d11")))]
+        {
+            let _ = frame;
+            ctx.set_error(&EngineError::GpuError {
+                backend: "d3d".into(),
+                msg: "D3D11 present requires Windows + the 'd3d11' feature".into(),
+            });
+            -1
+        }
+    })
 }
 
 // ── Event system ─────────────────────────────────────────────────────────────
@@ -3470,6 +3609,9 @@ pub unsafe extern "C" fn engine_d3d11_present_frame(
 ///
 /// Writes the event into `*out`. Returns 1 if an event was available, 0 on
 /// timeout, negative on error (-100 on null ctx/out).
+///
+/// Timeout mapping: NaN and negative values poll (zero wait); infinite or
+/// overflowing values wait without bound. No input panics.
 ///
 /// EOF auto-advance (ABI 0.7): the call that dequeues an `EndOfFile` also
 /// performs the playlist advance — when the state is still `Ended` (the
@@ -3498,240 +3640,252 @@ pub unsafe extern "C" fn engine_wait_event(
     out: *mut EngineEvent,
     timeout_seconds: c_double,
 ) -> c_int {
-    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
-        return -100;
-    };
-    let Some(out) = (unsafe { out.as_mut() }) else {
-        let e = EngineError::Other(anyhow::anyhow!("engine_wait_event: null out"));
-        ctx.set_error(&e);
-        return e.c_code();
-    };
-    // S12a: drain the log tap first so subscribed messages surface on this
-    // call, ahead of whatever the bus wait returns (queued bus events still
-    // win per-event — pumped messages append behind them). S10: then execute
-    // pending async requests the same way (replies append behind log events
-    // and queued bus events — sync stays the fast path, async rides along).
-    ctx.pump_logs();
-    ctx.pump_async();
-    let timeout = std::time::Duration::from_secs_f64(timeout_seconds.max(0.0));
-    match ctx.event_bus.wait(timeout) {
-        None => 0, // timeout
-        Some(ev) => {
-            // EOF auto-advance (§4b): only the current session's EOF advances
-            // (stale-EOF guard — see `should_auto_advance`).
-            if matches!(ev, engine_core::EngineEvent::EndOfFile)
-                && should_auto_advance(*ctx.state.lock(), ctx.playlist.next_index().is_some())
-            {
-                // `next_index` was `Some` above; `move_to` cannot fail.
-                if let Some(path) = ctx
-                    .playlist
-                    .next_index()
-                    .and_then(|idx| ctx.playlist.move_to(idx))
-                    .map(|e| e.path.clone())
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+            return -100;
+        };
+        let Some(out) = (unsafe { out.as_mut() }) else {
+            let e = EngineError::Other(anyhow::anyhow!("engine_wait_event: null out"));
+            ctx.set_error(&e);
+            return e.c_code();
+        };
+        // S12a: drain the log tap first so subscribed messages surface on this
+        // call, ahead of whatever the bus wait returns (queued bus events still
+        // win per-event — pumped messages append behind them). S10: then execute
+        // pending async requests the same way (replies append behind log events
+        // and queued bus events — sync stays the fast path, async rides along).
+        ctx.pump_logs();
+        ctx.pump_async();
+        // `from_secs_f64` panics on NaN, negative, infinite, and overflowing
+        // input, and a panic must never cross this boundary. Saturate instead:
+        // NaN and negative poll (zero wait, the historical `.max(0.0)` mapping),
+        // infinite and overflowing wait without bound.
+        let timeout = Duration::try_from_secs_f64(timeout_seconds).unwrap_or_else(|_| {
+            if timeout_seconds.is_nan() || timeout_seconds < 0.0 {
+                Duration::ZERO
+            } else {
+                Duration::MAX
+            }
+        });
+        match ctx.event_bus.wait(timeout) {
+            None => 0, // timeout
+            Some(ev) => {
+                // EOF auto-advance (§4b): only the current session's EOF advances
+                // (stale-EOF guard — see `should_auto_advance`).
+                if matches!(ev, engine_core::EngineEvent::EndOfFile)
+                    && should_auto_advance(*ctx.state.lock(), ctx.playlist.next_index().is_some())
                 {
-                    let rc = ctx.load_path(&path, /* autoplay */ true);
-                    if rc != 0 {
-                        *ctx.state.lock() = PlaybackState::Error;
-                        let msg = ctx
-                            .last_error
-                            .lock()
-                            .as_ref()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "playlist auto-advance failed".to_owned());
-                        ctx.event_bus.push(engine_core::EngineEvent::Error(msg));
+                    // `next_index` was `Some` above; `move_to` cannot fail.
+                    if let Some(path) = ctx
+                        .playlist
+                        .next_index()
+                        .and_then(|idx| ctx.playlist.move_to(idx))
+                        .map(|e| e.path.clone())
+                    {
+                        let rc = ctx.load_path(&path, /* autoplay */ true);
+                        if rc != 0 {
+                            *ctx.state.lock() = PlaybackState::Error;
+                            let msg = ctx
+                                .last_error
+                                .lock()
+                                .as_ref()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "playlist auto-advance failed".to_owned());
+                            ctx.event_bus.push(engine_core::EngineEvent::Error(msg));
+                        }
                     }
                 }
-            }
-            out._pad = 0;
-            // Map internal event to C struct.
-            match ev {
-                engine_core::EngineEvent::EndOfFile => {
-                    out.event_type = ENGINE_EVENT_END_OF_FILE;
-                    out.data = EngineEventData { none: 0 };
-                }
-                engine_core::EngineEvent::Shutdown => {
-                    out.event_type = ENGINE_EVENT_SHUTDOWN;
-                    out.data = EngineEventData { none: 0 };
-                }
-                engine_core::EngineEvent::FileLoaded {
-                    duration,
-                    video_streams,
-                    audio_streams,
-                } => {
-                    out.event_type = ENGINE_EVENT_FILE_LOADED;
-                    out.data = EngineEventData {
-                        file_loaded: FileLoadedData {
-                            duration_seconds: duration.map(|d| d.as_secs_f64()).unwrap_or(-1.0),
-                            video_streams,
-                            audio_streams,
-                        },
-                    };
-                }
-                engine_core::EngineEvent::SeekComplete { position } => {
-                    out.event_type = ENGINE_EVENT_SEEK_DONE;
-                    out.data = EngineEventData {
-                        seek_position_seconds: position.as_secs_f64(),
-                    };
-                }
-                engine_core::EngineEvent::Warning(message) => {
-                    out.event_type = ENGINE_EVENT_WARNING;
-                    // Back the `message` pointer with context-owned storage so
-                    // it stays valid until the next `wait_event` (mpv
-                    // `mpv_event::data` lifetime). NUL-lossy: a message with
-                    // an interior NUL is truncated rather than rejected.
-                    let owned =
-                        CString::new(message.as_str()).unwrap_or_default();
-                    let ptr = owned.as_ptr();
-                    ctx.event_message = Some(owned);
-                    out.data = EngineEventData { message: ptr };
-                }
-                engine_core::EngineEvent::Error(message) => {
-                    out.event_type = ENGINE_EVENT_ERROR;
-                    let owned =
-                        CString::new(message.as_str()).unwrap_or_default();
-                    let ptr = owned.as_ptr();
-                    ctx.event_message = Some(owned);
-                    out.data = EngineEventData { message: ptr };
-                }
-                engine_core::EngineEvent::EventQueueOverflow => {
-                    out.event_type = ENGINE_EVENT_QUEUE_OVERFLOW;
-                    out.data = EngineEventData { none: 0 };
-                }
-                engine_core::EngineEvent::PropertyChanged { id, kind, value } => {
-                    out.event_type = ENGINE_EVENT_PROPERTY_CHANGED;
-                    out.data = EngineEventData {
-                        property: PropertyChangedData {
-                            property_id: id,
-                            property_kind: kind.to_c_code(),
-                            property_value: value,
-                        },
-                    };
-                }
-                engine_core::EngineEvent::StartFile => {
-                    out.event_type = ENGINE_EVENT_START_FILE;
-                    out.data = EngineEventData { none: 0 };
-                }
-                engine_core::EngineEvent::PlaybackRestart => {
-                    out.event_type = ENGINE_EVENT_PLAYBACK_RESTART;
-                    out.data = EngineEventData { none: 0 };
-                }
-                engine_core::EngineEvent::VideoReconfig { width, height } => {
-                    out.event_type = ENGINE_EVENT_VIDEO_RECONFIG;
-                    out.data = EngineEventData {
-                        video_reconfig: VideoReconfigData { width, height },
-                    };
-                }
-                engine_core::EngineEvent::AudioReconfig => {
-                    out.event_type = ENGINE_EVENT_AUDIO_RECONFIG;
-                    out.data = EngineEventData { none: 0 };
-                }
-                engine_core::EngineEvent::SeekStart => {
-                    out.event_type = ENGINE_EVENT_SEEK_START;
-                    out.data = EngineEventData { none: 0 };
-                }
-                engine_core::EngineEvent::LogMessage(msg) => {
-                    out.event_type = ENGINE_EVENT_LOG_MESSAGE;
-                    // Back all three pointers with context-owned storage (mpv
-                    // `mpv_event::data` lifetime); NUL-lossy, never an error.
-                    let prefix =
-                        CString::new(msg.prefix.as_str()).unwrap_or_default();
-                    let level =
-                        CString::new(msg.level_str()).unwrap_or_default();
-                    let text = CString::new(msg.text.as_str()).unwrap_or_default();
-                    let (p_ptr, l_ptr, t_ptr) =
-                        (prefix.as_ptr(), level.as_ptr(), text.as_ptr());
-                    ctx.event_log = Some((prefix, level, text));
-                    out.data = EngineEventData {
-                        log_message: LogMessageData {
-                            prefix: p_ptr,
-                            level: l_ptr,
-                            text: t_ptr,
-                            log_level: c_int::from(msg.level_numeric()),
-                        },
-                    };
-                }
-                engine_core::EngineEvent::Hook { name, id, userdata } => {
-                    out.event_type = ENGINE_EVENT_HOOK;
-                    // Back the `name` pointer with context-owned storage (mpv
-                    // `mpv_event::data` lifetime); NUL-lossy, never an error.
-                    let owned = CString::new(name.as_str()).unwrap_or_default();
-                    let ptr = owned.as_ptr();
-                    ctx.event_hook_name = Some(owned);
-                    out.data = EngineEventData {
-                        hook: HookData {
-                            name: ptr,
-                            id,
-                            reply_userdata: userdata,
-                        },
-                    };
-                }
-                engine_core::EngineEvent::CommandReply { userdata, error } => {
-                    out.event_type = ENGINE_EVENT_COMMAND_REPLY;
-                    out.data = EngineEventData {
-                        async_reply: AsyncReplyData {
-                            reply_userdata: userdata,
-                            error,
-                            _pad: 0,
-                        },
-                    };
-                }
-                engine_core::EngineEvent::SetPropertyReply { userdata, error } => {
-                    out.event_type = ENGINE_EVENT_SET_PROPERTY_REPLY;
-                    out.data = EngineEventData {
-                        async_reply: AsyncReplyData {
-                            reply_userdata: userdata,
-                            error,
-                            _pad: 0,
-                        },
-                    };
-                }
-                engine_core::EngineEvent::GetPropertyReply {
-                    userdata,
-                    kind,
-                    value,
-                    error,
-                } => {
-                    out.event_type = ENGINE_EVENT_GET_PROPERTY_REPLY;
-                    // Flatten the natural format onto the double/string pair
-                    // (FLAG as 0.0/1.0, the observe-channel convention;
-                    // STRING beside a -1.0 sentinel, the `engine_get_property`
-                    // not-double-readable rule). The string pointer rides
-                    // context-owned storage (mpv `mpv_event::data` lifetime);
-                    // NUL-lossy, never an error.
-                    let is_string = matches!(value, PropertyValue::String(_));
-                    let (value_double, value_string) = match value {
-                        PropertyValue::Double(v) => (v, std::ptr::null()),
-                        PropertyValue::Flag(b) => {
-                            (if b { 1.0 } else { 0.0 }, std::ptr::null())
-                        }
-                        PropertyValue::String(s) => {
-                            let owned = CString::new(s.as_str()).unwrap_or_default();
-                            let ptr = owned.as_ptr();
-                            ctx.event_get_string = Some(owned);
-                            (-1.0, ptr)
-                        }
-                    };
-                    if !is_string {
-                        ctx.event_get_string = None;
+                out._pad = 0;
+                // Zero the whole union before mapping: each arm below writes one
+                // member, and the remaining bytes would otherwise stay
+                // uninitialized (up to 63 of 64). Zero is a valid bit pattern for
+                // every member (0, 0.0, NULL).
+                // SAFETY: all-zero reads as valid for every union member.
+                out.data = unsafe { std::mem::zeroed() };
+                // Map internal event to C struct.
+                match ev {
+                    engine_core::EngineEvent::EndOfFile => {
+                        out.event_type = ENGINE_EVENT_END_OF_FILE;
+                        out.data = EngineEventData { none: 0 };
                     }
-                    out.data = EngineEventData {
-                        get_property_reply: GetPropertyReplyData {
-                            reply_userdata: userdata,
-                            property_kind: kind.to_c_code(),
-                            error,
-                            value_double,
-                            value_string,
-                        },
-                    };
+                    engine_core::EngineEvent::Shutdown => {
+                        out.event_type = ENGINE_EVENT_SHUTDOWN;
+                        out.data = EngineEventData { none: 0 };
+                    }
+                    engine_core::EngineEvent::FileLoaded {
+                        duration,
+                        video_streams,
+                        audio_streams,
+                    } => {
+                        out.event_type = ENGINE_EVENT_FILE_LOADED;
+                        out.data = EngineEventData {
+                            file_loaded: FileLoadedData {
+                                duration_seconds: duration.map(|d| d.as_secs_f64()).unwrap_or(-1.0),
+                                video_streams,
+                                audio_streams,
+                            },
+                        };
+                    }
+                    engine_core::EngineEvent::SeekComplete { position } => {
+                        out.event_type = ENGINE_EVENT_SEEK_DONE;
+                        out.data = EngineEventData {
+                            seek_position_seconds: position.as_secs_f64(),
+                        };
+                    }
+                    engine_core::EngineEvent::Warning(message) => {
+                        out.event_type = ENGINE_EVENT_WARNING;
+                        // Back the `message` pointer with context-owned storage so
+                        // it stays valid until the next `wait_event` (mpv
+                        // `mpv_event::data` lifetime). NUL-lossy: a message with
+                        // an interior NUL is truncated rather than rejected.
+                        let owned = CString::new(message.as_str()).unwrap_or_default();
+                        let ptr = owned.as_ptr();
+                        ctx.event_message = Some(owned);
+                        out.data = EngineEventData { message: ptr };
+                    }
+                    engine_core::EngineEvent::Error(message) => {
+                        out.event_type = ENGINE_EVENT_ERROR;
+                        let owned = CString::new(message.as_str()).unwrap_or_default();
+                        let ptr = owned.as_ptr();
+                        ctx.event_message = Some(owned);
+                        out.data = EngineEventData { message: ptr };
+                    }
+                    engine_core::EngineEvent::EventQueueOverflow => {
+                        out.event_type = ENGINE_EVENT_QUEUE_OVERFLOW;
+                        out.data = EngineEventData { none: 0 };
+                    }
+                    engine_core::EngineEvent::PropertyChanged { id, kind, value } => {
+                        out.event_type = ENGINE_EVENT_PROPERTY_CHANGED;
+                        out.data = EngineEventData {
+                            property: PropertyChangedData {
+                                property_id: id,
+                                property_kind: kind.to_c_code(),
+                                property_value: value,
+                            },
+                        };
+                    }
+                    engine_core::EngineEvent::StartFile => {
+                        out.event_type = ENGINE_EVENT_START_FILE;
+                        out.data = EngineEventData { none: 0 };
+                    }
+                    engine_core::EngineEvent::PlaybackRestart => {
+                        out.event_type = ENGINE_EVENT_PLAYBACK_RESTART;
+                        out.data = EngineEventData { none: 0 };
+                    }
+                    engine_core::EngineEvent::VideoReconfig { width, height } => {
+                        out.event_type = ENGINE_EVENT_VIDEO_RECONFIG;
+                        out.data = EngineEventData {
+                            video_reconfig: VideoReconfigData { width, height },
+                        };
+                    }
+                    engine_core::EngineEvent::AudioReconfig => {
+                        out.event_type = ENGINE_EVENT_AUDIO_RECONFIG;
+                        out.data = EngineEventData { none: 0 };
+                    }
+                    engine_core::EngineEvent::SeekStart => {
+                        out.event_type = ENGINE_EVENT_SEEK_START;
+                        out.data = EngineEventData { none: 0 };
+                    }
+                    engine_core::EngineEvent::LogMessage(msg) => {
+                        out.event_type = ENGINE_EVENT_LOG_MESSAGE;
+                        // Back all three pointers with context-owned storage (mpv
+                        // `mpv_event::data` lifetime); NUL-lossy, never an error.
+                        let prefix = CString::new(msg.prefix.as_str()).unwrap_or_default();
+                        let level = CString::new(msg.level_str()).unwrap_or_default();
+                        let text = CString::new(msg.text.as_str()).unwrap_or_default();
+                        let (p_ptr, l_ptr, t_ptr) =
+                            (prefix.as_ptr(), level.as_ptr(), text.as_ptr());
+                        ctx.event_log = Some((prefix, level, text));
+                        out.data = EngineEventData {
+                            log_message: LogMessageData {
+                                prefix: p_ptr,
+                                level: l_ptr,
+                                text: t_ptr,
+                                log_level: c_int::from(msg.level_numeric()),
+                            },
+                        };
+                    }
+                    engine_core::EngineEvent::Hook { name, id, userdata } => {
+                        out.event_type = ENGINE_EVENT_HOOK;
+                        // Back the `name` pointer with context-owned storage (mpv
+                        // `mpv_event::data` lifetime); NUL-lossy, never an error.
+                        let owned = CString::new(name.as_str()).unwrap_or_default();
+                        let ptr = owned.as_ptr();
+                        ctx.event_hook_name = Some(owned);
+                        out.data = EngineEventData {
+                            hook: HookData {
+                                name: ptr,
+                                id,
+                                reply_userdata: userdata,
+                            },
+                        };
+                    }
+                    engine_core::EngineEvent::CommandReply { userdata, error } => {
+                        out.event_type = ENGINE_EVENT_COMMAND_REPLY;
+                        out.data = EngineEventData {
+                            async_reply: AsyncReplyData {
+                                reply_userdata: userdata,
+                                error,
+                                _pad: 0,
+                            },
+                        };
+                    }
+                    engine_core::EngineEvent::SetPropertyReply { userdata, error } => {
+                        out.event_type = ENGINE_EVENT_SET_PROPERTY_REPLY;
+                        out.data = EngineEventData {
+                            async_reply: AsyncReplyData {
+                                reply_userdata: userdata,
+                                error,
+                                _pad: 0,
+                            },
+                        };
+                    }
+                    engine_core::EngineEvent::GetPropertyReply {
+                        userdata,
+                        kind,
+                        value,
+                        error,
+                    } => {
+                        out.event_type = ENGINE_EVENT_GET_PROPERTY_REPLY;
+                        // Flatten the natural format onto the double/string pair
+                        // (FLAG as 0.0/1.0, the observe-channel convention;
+                        // STRING beside a -1.0 sentinel, the `engine_get_property`
+                        // not-double-readable rule). The string pointer rides
+                        // context-owned storage (mpv `mpv_event::data` lifetime);
+                        // NUL-lossy, never an error.
+                        let is_string = matches!(value, PropertyValue::String(_));
+                        let (value_double, value_string) = match value {
+                            PropertyValue::Double(v) => (v, std::ptr::null()),
+                            PropertyValue::Flag(b) => (if b { 1.0 } else { 0.0 }, std::ptr::null()),
+                            PropertyValue::String(s) => {
+                                let owned = CString::new(s.as_str()).unwrap_or_default();
+                                let ptr = owned.as_ptr();
+                                ctx.event_get_string = Some(owned);
+                                (-1.0, ptr)
+                            }
+                        };
+                        if !is_string {
+                            ctx.event_get_string = None;
+                        }
+                        out.data = EngineEventData {
+                            get_property_reply: GetPropertyReplyData {
+                                reply_userdata: userdata,
+                                property_kind: kind.to_c_code(),
+                                error,
+                                value_double,
+                                value_string,
+                            },
+                        };
+                    }
+                    _ => {
+                        out.event_type = ENGINE_EVENT_NONE;
+                        out.data = EngineEventData { none: 0 };
+                    }
                 }
-                _ => {
-                    out.event_type = ENGINE_EVENT_NONE;
-                    out.data = EngineEventData { none: 0 };
-                }
+                1
             }
-            1
         }
-    }
+    })
 }
 
 // ── Error reporting ───────────────────────────────────────────────────────────
@@ -3743,49 +3897,53 @@ pub unsafe extern "C" fn engine_wait_event(
 /// The returned pointer is valid until the next call on this context.
 #[no_mangle]
 pub unsafe extern "C" fn engine_last_error(ctx: *const EngineCtx) -> *const c_char {
-    static FALLBACK: Lazy<CString> = Lazy::new(|| CString::new("no context").unwrap());
+    ffi_guard(ctx, std::ptr::null(), || {
+        static FALLBACK: Lazy<CString> = Lazy::new(|| CString::new("no context").unwrap());
 
-    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
-        // Creation-time failure (if any) outlives the ctx that never existed.
-        // Same aliasing caveat as the ctx path below: the pointer is valid
-        // until the next failed create overwrites it.
-        let guard = CREATE_ERROR.lock();
-        return match &*guard {
-            Some(s) => s.as_ptr(),
-            None => FALLBACK.as_ptr(),
+        let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+            // Creation-time failure (if any) outlives the ctx that never existed.
+            // Same aliasing caveat as the ctx path below: the pointer is valid
+            // until the next failed create overwrites it.
+            let guard = CREATE_ERROR.lock();
+            return match &*guard {
+                Some(s) => s.as_ptr(),
+                None => FALLBACK.as_ptr(),
+            };
         };
-    };
 
-    let guard = ctx.last_error.lock();
-    match &*guard {
-        Some(s) => s.as_ptr(),
-        None => {
-            static NO_ERROR: Lazy<CString> = Lazy::new(|| CString::new("(no error)").unwrap());
-            NO_ERROR.as_ptr()
+        let guard = ctx.last_error.lock();
+        match &*guard {
+            Some(s) => s.as_ptr(),
+            None => {
+                static NO_ERROR: Lazy<CString> = Lazy::new(|| CString::new("(no error)").unwrap());
+                NO_ERROR.as_ptr()
+            }
         }
-    }
+    })
 }
 
 /// Return the string name of a backend enum value (e.g. "vulkan", "d3d11").
 /// Returns "unknown" for unrecognised values.
 #[no_mangle]
 pub extern "C" fn engine_backend_name(backend: engine_backend_t) -> *const c_char {
-    static VULKAN: Lazy<CString> = Lazy::new(|| CString::new("vulkan").unwrap());
-    static D3D11: Lazy<CString> = Lazy::new(|| CString::new("d3d11").unwrap());
-    static D3D12: Lazy<CString> = Lazy::new(|| CString::new("d3d12").unwrap());
-    static METAL: Lazy<CString> = Lazy::new(|| CString::new("metal").unwrap());
-    static UNKNOWN: Lazy<CString> = Lazy::new(|| CString::new("unknown").unwrap());
+    ffi_guard(std::ptr::null(), std::ptr::null(), || {
+        static VULKAN: Lazy<CString> = Lazy::new(|| CString::new("vulkan").unwrap());
+        static D3D11: Lazy<CString> = Lazy::new(|| CString::new("d3d11").unwrap());
+        static D3D12: Lazy<CString> = Lazy::new(|| CString::new("d3d12").unwrap());
+        static METAL: Lazy<CString> = Lazy::new(|| CString::new("metal").unwrap());
+        static UNKNOWN: Lazy<CString> = Lazy::new(|| CString::new("unknown").unwrap());
 
-    let s = match backend {
-        EngineBackend::Vulkan => &*VULKAN,
-        EngineBackend::D3D11 => &*D3D11,
-        EngineBackend::D3D12 => &*D3D12,
-        EngineBackend::Metal => &*METAL,
-        // Defensive: a C caller may pass an out-of-range discriminant.
-        #[allow(unreachable_patterns)]
-        _ => &*UNKNOWN,
-    };
-    s.as_ptr()
+        let s = match backend {
+            EngineBackend::Vulkan => &*VULKAN,
+            EngineBackend::D3D11 => &*D3D11,
+            EngineBackend::D3D12 => &*D3D12,
+            EngineBackend::Metal => &*METAL,
+            // Defensive: a C caller may pass an out-of-range discriminant.
+            #[allow(unreachable_patterns)]
+            _ => &*UNKNOWN,
+        };
+        s.as_ptr()
+    })
 }
 
 // ── Introspection names (libmpv parity S1) ───────────────────────────────────
@@ -3799,8 +3957,10 @@ pub extern "C" fn engine_backend_name(backend: engine_backend_t) -> *const c_cha
 /// valid forever; never free it.
 #[no_mangle]
 pub extern "C" fn engine_client_name(_ctx: *const EngineCtx) -> *const c_char {
-    static NAME: Lazy<CString> = Lazy::new(|| CString::new("avio-engine").unwrap());
-    NAME.as_ptr()
+    ffi_guard(_ctx, std::ptr::null(), || {
+        static NAME: Lazy<CString> = Lazy::new(|| CString::new("avio-engine").unwrap());
+        NAME.as_ptr()
+    })
 }
 
 /// Static client id (mpv `mpv_client_id`, `client.h:425` analog).
@@ -3811,7 +3971,7 @@ pub extern "C" fn engine_client_name(_ctx: *const EngineCtx) -> *const c_char {
 /// NULL-safe, still returns 1.
 #[no_mangle]
 pub extern "C" fn engine_client_id(_ctx: *const EngineCtx) -> i64 {
-    1
+    ffi_guard(_ctx, 1, || 1)
 }
 
 /// Static symbolic name for an `ENGINE_EVENT_*` code (mpv `mpv_event_name`,
@@ -3824,63 +3984,54 @@ pub extern "C" fn engine_client_id(_ctx: *const EngineCtx) -> i64 {
 /// forever; never free it.
 #[no_mangle]
 pub extern "C" fn engine_event_name(event_type: u32) -> *const c_char {
-    // One static per code: the table is fixed (14 events), so every returned
-    // pointer is stable forever. Keyed by the ENGINE_EVENT_* constants (not
-    // by the core table's strings) so a mistyped name fails the
-    // `event_name_matches_core_table` test rather than drifting silently.
-    static NONE: Lazy<CString> = Lazy::new(|| CString::new("none").unwrap());
-    static EOF: Lazy<CString> = Lazy::new(|| CString::new("end-of-file").unwrap());
-    static SHUTDOWN: Lazy<CString> = Lazy::new(|| CString::new("shutdown").unwrap());
-    static LOADED: Lazy<CString> = Lazy::new(|| CString::new("file-loaded").unwrap());
-    static SEEK: Lazy<CString> = Lazy::new(|| CString::new("seek-done").unwrap());
-    static WARNING: Lazy<CString> = Lazy::new(|| CString::new("warning").unwrap());
-    static ERROR: Lazy<CString> = Lazy::new(|| CString::new("error").unwrap());
-    static OVERFLOW: Lazy<CString> =
-        Lazy::new(|| CString::new("queue-overflow").unwrap());
-    static PROP: Lazy<CString> =
-        Lazy::new(|| CString::new("property-change").unwrap());
-    static START: Lazy<CString> =
-        Lazy::new(|| CString::new("start-file").unwrap());
-    static RESTART: Lazy<CString> =
-        Lazy::new(|| CString::new("playback-restart").unwrap());
-    static VRECONFIG: Lazy<CString> =
-        Lazy::new(|| CString::new("video-reconfig").unwrap());
-    static ARECONFIG: Lazy<CString> =
-        Lazy::new(|| CString::new("audio-reconfig").unwrap());
-    static SEEKSTART: Lazy<CString> =
-        Lazy::new(|| CString::new("seek-start").unwrap());
-    static HOOK: Lazy<CString> = Lazy::new(|| CString::new("hook").unwrap());
-    static LOGMSG: Lazy<CString> =
-        Lazy::new(|| CString::new("log-message").unwrap());
-    static CMDREPLY: Lazy<CString> =
-        Lazy::new(|| CString::new("command-reply").unwrap());
-    static SETREPLY: Lazy<CString> =
-        Lazy::new(|| CString::new("set-property-reply").unwrap());
-    static GETREPLY: Lazy<CString> =
-        Lazy::new(|| CString::new("get-property-reply").unwrap());
-    let s = match event_type {
-        ENGINE_EVENT_NONE => &*NONE,
-        ENGINE_EVENT_END_OF_FILE => &*EOF,
-        ENGINE_EVENT_SHUTDOWN => &*SHUTDOWN,
-        ENGINE_EVENT_FILE_LOADED => &*LOADED,
-        ENGINE_EVENT_SEEK_DONE => &*SEEK,
-        ENGINE_EVENT_WARNING => &*WARNING,
-        ENGINE_EVENT_ERROR => &*ERROR,
-        ENGINE_EVENT_QUEUE_OVERFLOW => &*OVERFLOW,
-        ENGINE_EVENT_PROPERTY_CHANGED => &*PROP,
-        ENGINE_EVENT_START_FILE => &*START,
-        ENGINE_EVENT_PLAYBACK_RESTART => &*RESTART,
-        ENGINE_EVENT_VIDEO_RECONFIG => &*VRECONFIG,
-        ENGINE_EVENT_AUDIO_RECONFIG => &*ARECONFIG,
-        ENGINE_EVENT_SEEK_START => &*SEEKSTART,
-        ENGINE_EVENT_HOOK => &*HOOK,
-        ENGINE_EVENT_LOG_MESSAGE => &*LOGMSG,
-        ENGINE_EVENT_COMMAND_REPLY => &*CMDREPLY,
-        ENGINE_EVENT_SET_PROPERTY_REPLY => &*SETREPLY,
-        ENGINE_EVENT_GET_PROPERTY_REPLY => &*GETREPLY,
-        _ => return std::ptr::null(),
-    };
-    s.as_ptr()
+    ffi_guard(std::ptr::null(), std::ptr::null(), || {
+        // One static per code: the table is fixed (14 events), so every returned
+        // pointer is stable forever. Keyed by the ENGINE_EVENT_* constants (not
+        // by the core table's strings) so a mistyped name fails the
+        // `event_name_matches_core_table` test rather than drifting silently.
+        static NONE: Lazy<CString> = Lazy::new(|| CString::new("none").unwrap());
+        static EOF: Lazy<CString> = Lazy::new(|| CString::new("end-of-file").unwrap());
+        static SHUTDOWN: Lazy<CString> = Lazy::new(|| CString::new("shutdown").unwrap());
+        static LOADED: Lazy<CString> = Lazy::new(|| CString::new("file-loaded").unwrap());
+        static SEEK: Lazy<CString> = Lazy::new(|| CString::new("seek-done").unwrap());
+        static WARNING: Lazy<CString> = Lazy::new(|| CString::new("warning").unwrap());
+        static ERROR: Lazy<CString> = Lazy::new(|| CString::new("error").unwrap());
+        static OVERFLOW: Lazy<CString> = Lazy::new(|| CString::new("queue-overflow").unwrap());
+        static PROP: Lazy<CString> = Lazy::new(|| CString::new("property-change").unwrap());
+        static START: Lazy<CString> = Lazy::new(|| CString::new("start-file").unwrap());
+        static RESTART: Lazy<CString> = Lazy::new(|| CString::new("playback-restart").unwrap());
+        static VRECONFIG: Lazy<CString> = Lazy::new(|| CString::new("video-reconfig").unwrap());
+        static ARECONFIG: Lazy<CString> = Lazy::new(|| CString::new("audio-reconfig").unwrap());
+        static SEEKSTART: Lazy<CString> = Lazy::new(|| CString::new("seek-start").unwrap());
+        static HOOK: Lazy<CString> = Lazy::new(|| CString::new("hook").unwrap());
+        static LOGMSG: Lazy<CString> = Lazy::new(|| CString::new("log-message").unwrap());
+        static CMDREPLY: Lazy<CString> = Lazy::new(|| CString::new("command-reply").unwrap());
+        static SETREPLY: Lazy<CString> = Lazy::new(|| CString::new("set-property-reply").unwrap());
+        static GETREPLY: Lazy<CString> = Lazy::new(|| CString::new("get-property-reply").unwrap());
+        let s = match event_type {
+            ENGINE_EVENT_NONE => &*NONE,
+            ENGINE_EVENT_END_OF_FILE => &*EOF,
+            ENGINE_EVENT_SHUTDOWN => &*SHUTDOWN,
+            ENGINE_EVENT_FILE_LOADED => &*LOADED,
+            ENGINE_EVENT_SEEK_DONE => &*SEEK,
+            ENGINE_EVENT_WARNING => &*WARNING,
+            ENGINE_EVENT_ERROR => &*ERROR,
+            ENGINE_EVENT_QUEUE_OVERFLOW => &*OVERFLOW,
+            ENGINE_EVENT_PROPERTY_CHANGED => &*PROP,
+            ENGINE_EVENT_START_FILE => &*START,
+            ENGINE_EVENT_PLAYBACK_RESTART => &*RESTART,
+            ENGINE_EVENT_VIDEO_RECONFIG => &*VRECONFIG,
+            ENGINE_EVENT_AUDIO_RECONFIG => &*ARECONFIG,
+            ENGINE_EVENT_SEEK_START => &*SEEKSTART,
+            ENGINE_EVENT_HOOK => &*HOOK,
+            ENGINE_EVENT_LOG_MESSAGE => &*LOGMSG,
+            ENGINE_EVENT_COMMAND_REPLY => &*CMDREPLY,
+            ENGINE_EVENT_SET_PROPERTY_REPLY => &*SETREPLY,
+            ENGINE_EVENT_GET_PROPERTY_REPLY => &*GETREPLY,
+            _ => return std::ptr::null(),
+        };
+        s.as_ptr()
+    })
 }
 
 // ── Wall clock (libmpv parity S4) ────────────────────────────────────────────
@@ -3893,10 +4044,12 @@ pub extern "C" fn engine_event_name(event_type: u32) -> *const c_char {
 /// rather than fabricate instance-independent state.
 #[no_mangle]
 pub extern "C" fn engine_get_time_us(ctx: *const EngineCtx) -> i64 {
-    if ctx.is_null() {
-        return -1;
-    }
-    engine_core::monotonic_us()
+    ffi_guard(ctx, -1, || {
+        if ctx.is_null() {
+            return -1;
+        }
+        engine_core::monotonic_us()
+    })
 }
 
 /// Monotonic nanoseconds (mpv `mpv_get_time_ns`, `client.h:618` analog).
@@ -3905,10 +4058,12 @@ pub extern "C" fn engine_get_time_us(ctx: *const EngineCtx) -> i64 {
 /// jitter. Null ctx ⇒ `-1` (same divergence as `engine_get_time_us`).
 #[no_mangle]
 pub extern "C" fn engine_get_time_ns(ctx: *const EngineCtx) -> i64 {
-    if ctx.is_null() {
-        return -1;
-    }
-    engine_core::monotonic_ns()
+    ffi_guard(ctx, -1, || {
+        if ctx.is_null() {
+            return -1;
+        }
+        engine_core::monotonic_ns()
+    })
 }
 
 // ── NODE values (libmpv parity S6) ─────────────────────────────────────────
@@ -4051,8 +4206,7 @@ fn fill_list(
     }
     // SAFETY: `malloc`'d below and freed by `engine_free_node_contents`.
     unsafe {
-        let list =
-            libc::malloc(std::mem::size_of::<EngineNodeList>()) as *mut EngineNodeList;
+        let list = libc::malloc(std::mem::size_of::<EngineNodeList>()) as *mut EngineNodeList;
         if list.is_null() {
             reset_node_none(slot);
             return -100;
@@ -4223,9 +4377,7 @@ fn node_c_to_owned(ptr: *const EngineNodeC, depth: usize) -> Result<CoreNode, c_
                 return Err(-100);
             }
             // SAFETY: validated non-null above; `num`/pointers are read now.
-            let (num, values, keys) = unsafe {
-                ((*list).num, (*list).values, (*list).keys)
-            };
+            let (num, values, keys) = unsafe { ((*list).num, (*list).values, (*list).keys) };
             if num < 0 {
                 return Err(-100);
             }
@@ -4303,9 +4455,7 @@ fn free_node_contents_inner(node: *mut EngineNodeC) {
             let list = unsafe { slot.data.list };
             if !list.is_null() {
                 // SAFETY: `list` came from `alloc_node_into` (`malloc`).
-                let (num, values, keys) = unsafe {
-                    ((*list).num, (*list).values, (*list).keys)
-                };
+                let (num, values, keys) = unsafe { ((*list).num, (*list).values, (*list).keys) };
                 if num > 0 && !values.is_null() {
                     for i in 0..num as usize {
                         if is_map && !keys.is_null() {
@@ -4353,7 +4503,9 @@ fn free_node_contents_inner(node: *mut EngineNodeC) {
 /// foreign pointer — same contract as `engine_free`).
 #[no_mangle]
 pub unsafe extern "C" fn engine_free_node_contents(node: *mut EngineNodeC) {
-    free_node_contents_inner(node);
+    ffi_guard(std::ptr::null(), (), || {
+        free_node_contents_inner(node);
+    })
 }
 
 /// Resolve a stable `ENGINE_PROPERTY_*` code to its kind (inverse of
@@ -4423,7 +4575,10 @@ fn c_event_to_node(ev: &EngineEvent) -> Result<CoreNode, c_int> {
             ("id".to_owned(), CoreNode::Int64(0)),
         ])),
         ENGINE_EVENT_END_OF_FILE => Ok(CoreNode::map([
-            ("event".to_owned(), CoreNode::String("end-of-file".to_owned())),
+            (
+                "event".to_owned(),
+                CoreNode::String("end-of-file".to_owned()),
+            ),
             ("id".to_owned(), CoreNode::Int64(1)),
         ])),
         ENGINE_EVENT_SHUTDOWN => Ok(CoreNode::map([
@@ -4438,7 +4593,10 @@ fn c_event_to_node(ev: &EngineEvent) -> Result<CoreNode, c_int> {
                 CoreNode::Null
             };
             Ok(CoreNode::map([
-                ("event".to_owned(), CoreNode::String("file-loaded".to_owned())),
+                (
+                    "event".to_owned(),
+                    CoreNode::String("file-loaded".to_owned()),
+                ),
                 ("id".to_owned(), CoreNode::Int64(3)),
                 ("duration".to_owned(), duration),
                 (
@@ -4478,7 +4636,10 @@ fn c_event_to_node(ev: &EngineEvent) -> Result<CoreNode, c_int> {
             ]))
         }
         ENGINE_EVENT_QUEUE_OVERFLOW => Ok(CoreNode::map([
-            ("event".to_owned(), CoreNode::String("queue-overflow".to_owned())),
+            (
+                "event".to_owned(),
+                CoreNode::String("queue-overflow".to_owned()),
+            ),
             ("id".to_owned(), CoreNode::Int64(7)),
         ])),
         ENGINE_EVENT_PROPERTY_CHANGED => {
@@ -4504,7 +4665,10 @@ fn c_event_to_node(ev: &EngineEvent) -> Result<CoreNode, c_int> {
             ]))
         }
         ENGINE_EVENT_START_FILE => Ok(CoreNode::map([
-            ("event".to_owned(), CoreNode::String("start-file".to_owned())),
+            (
+                "event".to_owned(),
+                CoreNode::String("start-file".to_owned()),
+            ),
             ("id".to_owned(), CoreNode::Int64(9)),
         ])),
         ENGINE_EVENT_PLAYBACK_RESTART => Ok(CoreNode::map([
@@ -4534,7 +4698,10 @@ fn c_event_to_node(ev: &EngineEvent) -> Result<CoreNode, c_int> {
             ("id".to_owned(), CoreNode::Int64(12)),
         ])),
         ENGINE_EVENT_SEEK_START => Ok(CoreNode::map([
-            ("event".to_owned(), CoreNode::String("seek-start".to_owned())),
+            (
+                "event".to_owned(),
+                CoreNode::String("seek-start".to_owned()),
+            ),
             ("id".to_owned(), CoreNode::Int64(13)),
         ])),
         ENGINE_EVENT_LOG_MESSAGE => {
@@ -4555,7 +4722,10 @@ fn c_event_to_node(ev: &EngineEvent) -> Result<CoreNode, c_int> {
                 ("prefix".to_owned(), CoreNode::String(cstr(m.prefix))),
                 ("level".to_owned(), CoreNode::String(cstr(m.level))),
                 ("text".to_owned(), CoreNode::String(cstr(m.text))),
-                ("log-level".to_owned(), CoreNode::Int64(i64::from(m.log_level))),
+                (
+                    "log-level".to_owned(),
+                    CoreNode::Int64(i64::from(m.log_level)),
+                ),
             ]))
         }
         ENGINE_EVENT_HOOK => {
@@ -4563,7 +4733,9 @@ fn c_event_to_node(ev: &EngineEvent) -> Result<CoreNode, c_int> {
             let name = if h.name.is_null() {
                 String::new()
             } else {
-                unsafe { CStr::from_ptr(h.name) }.to_string_lossy().into_owned()
+                unsafe { CStr::from_ptr(h.name) }
+                    .to_string_lossy()
+                    .into_owned()
             };
             Ok(CoreNode::map([
                 ("event".to_owned(), CoreNode::String("hook".to_owned())),
@@ -4655,20 +4827,22 @@ pub unsafe extern "C" fn engine_event_to_node(
     dst: *mut EngineNodeC,
     src: *const EngineEvent,
 ) -> c_int {
-    if dst.is_null() || src.is_null() {
-        return -100;
-    }
-    // SAFETY: both pointers null-checked above; `src` is only read.
-    let ev = unsafe { &*src };
-    let owned = match c_event_to_node(ev) {
-        Ok(n) => n,
-        Err(code) => {
-            let slot = unsafe { &mut *dst };
-            reset_node_none(slot);
-            return code;
+    ffi_guard(std::ptr::null(), -100, || {
+        if dst.is_null() || src.is_null() {
+            return -100;
         }
-    };
-    alloc_node_into(dst, &owned, 0)
+        // SAFETY: both pointers null-checked above; `src` is only read.
+        let ev = unsafe { &*src };
+        let owned = match c_event_to_node(ev) {
+            Ok(n) => n,
+            Err(code) => {
+                let slot = unsafe { &mut *dst };
+                reset_node_none(slot);
+                return code;
+            }
+        };
+        alloc_node_into(dst, &owned, 0)
+    })
 }
 
 /// Convert a scalar NODE into a command argv token (mpv per-command format
@@ -4829,42 +5003,44 @@ pub unsafe extern "C" fn engine_command_node(
     args: *const EngineNodeC,
     result: *mut EngineNodeC,
 ) -> c_int {
-    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
-        return -100;
-    };
-    if args.is_null() {
-        let e = EngineError::Other(anyhow::anyhow!("null node args"));
-        ctx.set_error(&e);
-        return e.c_code();
-    }
-    let owned = match node_c_to_owned(args, 0) {
-        Ok(n) => n,
-        Err(code) => {
-            let e = node_read_error(code);
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+            return -100;
+        };
+        if args.is_null() {
+            let e = EngineError::Other(anyhow::anyhow!("null node args"));
             ctx.set_error(&e);
             return e.c_code();
         }
-    };
-    let argv: Vec<String> = match command_node_argv(&owned) {
-        Ok(argv) => argv,
-        Err(e) => {
-            let code = e.c_code();
-            ctx.set_error(&e);
-            return code;
+        let owned = match node_c_to_owned(args, 0) {
+            Ok(n) => n,
+            Err(code) => {
+                let e = node_read_error(code);
+                ctx.set_error(&e);
+                return e.c_code();
+            }
+        };
+        let argv: Vec<String> = match command_node_argv(&owned) {
+            Ok(argv) => argv,
+            Err(e) => {
+                let code = e.c_code();
+                ctx.set_error(&e);
+                return code;
+            }
+        };
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let rc = ctx.command_argv(&refs);
+        if rc != 0 || result.is_null() {
+            return rc;
         }
-    };
-    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-    let rc = ctx.command_argv(&refs);
-    if rc != 0 || result.is_null() {
-        return rc;
-    }
-    let fill = fill_empty_map(result);
-    if fill != 0 {
-        let e = EngineError::Other(anyhow::anyhow!("out of memory for result node"));
-        ctx.set_error(&e);
-        return e.c_code();
-    }
-    rc
+        let fill = fill_empty_map(result);
+        if fill != 0 {
+            let e = EngineError::Other(anyhow::anyhow!("out of memory for result node"));
+            ctx.set_error(&e);
+            return e.c_code();
+        }
+        rc
+    })
 }
 
 /// Execute a command from argv and return a result NODE (mpv `mpv_command_ret`,
@@ -4886,29 +5062,31 @@ pub unsafe extern "C" fn engine_command_ret(
     argc: c_int,
     result: *mut EngineNodeC,
 ) -> c_int {
-    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
-        return -100;
-    };
-    let args = match read_c_argv(argv, argc) {
-        Ok(args) => args,
-        Err(e) => {
-            let code = e.c_code();
-            ctx.set_error(&e);
-            return code;
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+            return -100;
+        };
+        let args = match read_c_argv(argv, argc) {
+            Ok(args) => args,
+            Err(e) => {
+                let code = e.c_code();
+                ctx.set_error(&e);
+                return code;
+            }
+        };
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let rc = ctx.command_argv(&refs);
+        if rc != 0 || result.is_null() {
+            return rc;
         }
-    };
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let rc = ctx.command_argv(&refs);
-    if rc != 0 || result.is_null() {
-        return rc;
-    }
-    let fill = fill_empty_map(result);
-    if fill != 0 {
-        let e = EngineError::Other(anyhow::anyhow!("out of memory for result node"));
-        ctx.set_error(&e);
-        return e.c_code();
-    }
-    rc
+        let fill = fill_empty_map(result);
+        if fill != 0 {
+            let e = EngineError::Other(anyhow::anyhow!("out of memory for result node"));
+            ctx.set_error(&e);
+            return e.c_code();
+        }
+        rc
+    })
 }
 
 // ── Hooks (libmpv parity S9) ─────────────────────────────────────────────────
@@ -4952,23 +5130,25 @@ pub unsafe extern "C" fn engine_hook_add(
     name: *const c_char,
     priority: c_int,
 ) -> c_int {
-    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
-        return -100;
-    };
-    if name.is_null() {
-        let e = EngineError::Other(anyhow::anyhow!("hook_add: null name"));
-        ctx.set_error(&e);
-        return e.c_code();
-    }
-    let name = match unsafe { CStr::from_ptr(name) }.to_str() {
-        Ok(n) => n,
-        Err(_) => {
-            let e = EngineError::InvalidState("hook name is not valid UTF-8".into());
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+            return -100;
+        };
+        if name.is_null() {
+            let e = EngineError::Other(anyhow::anyhow!("hook_add: null name"));
             ctx.set_error(&e);
             return e.c_code();
         }
-    };
-    ctx.hook_add(reply_userdata, name, priority)
+        let name = match unsafe { CStr::from_ptr(name) }.to_str() {
+            Ok(n) => n,
+            Err(_) => {
+                let e = EngineError::InvalidState("hook name is not valid UTF-8".into());
+                ctx.set_error(&e);
+                return e.c_code();
+            }
+        };
+        ctx.hook_add(reply_userdata, name, priority)
+    })
 }
 
 /// Answer a blocked hook (mpv `mpv_hook_continue`, `client.h:1840` analog).
@@ -4991,10 +5171,12 @@ pub unsafe extern "C" fn engine_hook_add(
 /// `player/command.c:273-298`).
 #[no_mangle]
 pub unsafe extern "C" fn engine_hook_continue(ctx: *mut EngineCtx, id: u64) -> c_int {
-    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
-        return -100;
-    };
-    ctx.hook_continue(id)
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+            return -100;
+        };
+        ctx.hook_continue(id)
+    })
 }
 
 // ── Async family (libmpv parity S10) ─────────────────────────────────────────
@@ -5058,9 +5240,7 @@ impl EngineCtx {
     /// errors (unknown command, bad values, unavailable values) become the
     /// reply's error field; `last_error` records them like the sync path.
     fn exec_async(&mut self, req: AsyncRequest) -> engine_core::EngineEvent {
-        let AsyncRequest {
-            userdata, op, ..
-        } = req;
+        let AsyncRequest { userdata, op, .. } = req;
         match op {
             AsyncOp::Command { argv } => {
                 let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
@@ -5173,18 +5353,20 @@ pub unsafe extern "C" fn engine_command_async(
     argv: *const *const c_char,
     argc: c_int,
 ) -> c_int {
-    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
-        return -100;
-    };
-    let args = match read_c_argv(argv, argc) {
-        Ok(args) => args,
-        Err(e) => {
-            let code = e.c_code();
-            ctx.set_error(&e);
-            return code;
-        }
-    };
-    ctx.issue_async(reply_userdata, AsyncOp::Command { argv: args })
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+            return -100;
+        };
+        let args = match read_c_argv(argv, argc) {
+            Ok(args) => args,
+            Err(e) => {
+                let code = e.c_code();
+                ctx.set_error(&e);
+                return code;
+            }
+        };
+        ctx.issue_async(reply_userdata, AsyncOp::Command { argv: args })
+    })
 }
 
 /// Run a NODE command asynchronously (mpv `mpv_command_node_async`,
@@ -5213,31 +5395,33 @@ pub unsafe extern "C" fn engine_command_node_async(
     reply_userdata: u64,
     args: *const EngineNodeC,
 ) -> c_int {
-    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
-        return -100;
-    };
-    if args.is_null() {
-        let e = EngineError::Other(anyhow::anyhow!("null node args"));
-        ctx.set_error(&e);
-        return e.c_code();
-    }
-    let owned = match node_c_to_owned(args, 0) {
-        Ok(n) => n,
-        Err(code) => {
-            let e = node_read_error(code);
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+            return -100;
+        };
+        if args.is_null() {
+            let e = EngineError::Other(anyhow::anyhow!("null node args"));
             ctx.set_error(&e);
             return e.c_code();
         }
-    };
-    let argv = match command_node_argv(&owned) {
-        Ok(argv) => argv,
-        Err(e) => {
-            let code = e.c_code();
-            ctx.set_error(&e);
-            return code;
-        }
-    };
-    ctx.issue_async(reply_userdata, AsyncOp::Command { argv })
+        let owned = match node_c_to_owned(args, 0) {
+            Ok(n) => n,
+            Err(code) => {
+                let e = node_read_error(code);
+                ctx.set_error(&e);
+                return e.c_code();
+            }
+        };
+        let argv = match command_node_argv(&owned) {
+            Ok(argv) => argv,
+            Err(e) => {
+                let code = e.c_code();
+                ctx.set_error(&e);
+                return code;
+            }
+        };
+        ctx.issue_async(reply_userdata, AsyncOp::Command { argv })
+    })
 }
 
 /// Set a property asynchronously (mpv `mpv_set_property_async`,
@@ -5273,31 +5457,30 @@ pub unsafe extern "C" fn engine_set_property_async(
     property_name: *const c_char,
     value: c_double,
 ) -> c_int {
-    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
-        return -100;
-    };
-    if property_name.is_null() {
-        let e = EngineError::Other(anyhow::anyhow!("null property name"));
-        ctx.set_error(&e);
-        return e.c_code();
-    }
-    let name = match unsafe { CStr::from_ptr(property_name) }.to_str() {
-        Ok(n) => n.to_owned(),
-        Err(_) => {
-            let e = EngineError::InvalidState("property name not UTF-8".into());
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+            return -100;
+        };
+        if property_name.is_null() {
+            let e = EngineError::Other(anyhow::anyhow!("null property name"));
             ctx.set_error(&e);
             return e.c_code();
         }
-    };
-    if PropertyKind::from_name(&name).is_none() {
-        let e = EngineError::NotFound(format!("property '{name}' is read-only or unknown"));
-        ctx.set_error(&e);
-        return e.c_code();
-    }
-    ctx.issue_async(
-        reply_userdata,
-        AsyncOp::SetProperty { name, value },
-    )
+        let name = match unsafe { CStr::from_ptr(property_name) }.to_str() {
+            Ok(n) => n.to_owned(),
+            Err(_) => {
+                let e = EngineError::InvalidState("property name not UTF-8".into());
+                ctx.set_error(&e);
+                return e.c_code();
+            }
+        };
+        if PropertyKind::from_name(&name).is_none() {
+            let e = EngineError::NotFound(format!("property '{name}' is read-only or unknown"));
+            ctx.set_error(&e);
+            return e.c_code();
+        }
+        ctx.issue_async(reply_userdata, AsyncOp::SetProperty { name, value })
+    })
 }
 
 /// Read a property asynchronously (mpv `mpv_get_property_async`,
@@ -5332,28 +5515,30 @@ pub unsafe extern "C" fn engine_get_property_async(
     reply_userdata: u64,
     property_name: *const c_char,
 ) -> c_int {
-    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
-        return -100;
-    };
-    if property_name.is_null() {
-        let e = EngineError::Other(anyhow::anyhow!("null property name"));
-        ctx.set_error(&e);
-        return e.c_code();
-    }
-    let name = match unsafe { CStr::from_ptr(property_name) }.to_str() {
-        Ok(n) => n.to_owned(),
-        Err(_) => {
-            let e = EngineError::InvalidState("property name not UTF-8".into());
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+            return -100;
+        };
+        if property_name.is_null() {
+            let e = EngineError::Other(anyhow::anyhow!("null property name"));
             ctx.set_error(&e);
             return e.c_code();
         }
-    };
-    let Some(kind) = PropertyKind::from_name(&name) else {
-        let e = EngineError::NotFound(format!("unknown property '{name}'"));
-        ctx.set_error(&e);
-        return e.c_code();
-    };
-    ctx.issue_async(reply_userdata, AsyncOp::GetProperty { name, kind })
+        let name = match unsafe { CStr::from_ptr(property_name) }.to_str() {
+            Ok(n) => n.to_owned(),
+            Err(_) => {
+                let e = EngineError::InvalidState("property name not UTF-8".into());
+                ctx.set_error(&e);
+                return e.c_code();
+            }
+        };
+        let Some(kind) = PropertyKind::from_name(&name) else {
+            let e = EngineError::NotFound(format!("unknown property '{name}'"));
+            ctx.set_error(&e);
+            return e.c_code();
+        };
+        ctx.issue_async(reply_userdata, AsyncOp::GetProperty { name, kind })
+    })
 }
 
 /// Abort pending async commands with a matching id (mpv
@@ -5384,11 +5569,13 @@ pub unsafe extern "C" fn engine_abort_async_command(
     ctx: *mut EngineCtx,
     reply_userdata: u64,
 ) -> c_int {
-    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
-        return -100;
-    };
-    ctx.async_table.abort_commands(reply_userdata);
-    0
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+            return -100;
+        };
+        ctx.async_table.abort_commands(reply_userdata);
+        0
+    })
 }
 
 /// Block until all async requests are done — synchronously (mpv
@@ -5407,12 +5594,14 @@ pub unsafe extern "C" fn engine_abort_async_command(
 /// `player/client.c:392-397`).
 #[no_mangle]
 pub unsafe extern "C" fn engine_wait_async_requests(ctx: *mut EngineCtx) -> c_int {
-    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
-        return -100;
-    };
-    ctx.pump_logs();
-    ctx.pump_async();
-    0
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+            return -100;
+        };
+        ctx.pump_logs();
+        ctx.pump_async();
+        0
+    })
 }
 
 // ── Custom stream protocols (libmpv parity S12b) ────────────────────────────
@@ -5700,23 +5889,25 @@ pub unsafe extern "C" fn engine_request_log_messages(
     ctx: *mut EngineCtx,
     min_level: *const c_char,
 ) -> c_int {
-    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
-        return -100;
-    };
-    if min_level.is_null() {
-        let e = EngineError::Other(anyhow::anyhow!("request_log_messages: null level"));
-        ctx.set_error(&e);
-        return e.c_code();
-    }
-    let level = match unsafe { CStr::from_ptr(min_level) }.to_str() {
-        Ok(l) => l,
-        Err(_) => {
-            let e = EngineError::InvalidState("log level is not valid UTF-8".into());
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+            return -100;
+        };
+        if min_level.is_null() {
+            let e = EngineError::Other(anyhow::anyhow!("request_log_messages: null level"));
             ctx.set_error(&e);
             return e.c_code();
         }
-    };
-    ctx.request_logs(level)
+        let level = match unsafe { CStr::from_ptr(min_level) }.to_str() {
+            Ok(l) => l,
+            Err(_) => {
+                let e = EngineError::InvalidState("log level is not valid UTF-8".into());
+                ctx.set_error(&e);
+                return e.c_code();
+            }
+        };
+        ctx.request_logs(level)
+    })
 }
 
 /// Register a custom read-only stream protocol (mpv `mpv_stream_cb_add_ro`,
@@ -5766,59 +5957,62 @@ pub unsafe extern "C" fn engine_stream_cb_add_ro(
     user_data: *mut c_void,
     open_fn: engine_stream_open_fn,
 ) -> c_int {
-    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
-        return -100;
-    };
-    if protocol.is_null() {
-        let e = EngineError::Other(anyhow::anyhow!("stream_cb_add_ro: null protocol"));
-        ctx.set_error(&e);
-        return e.c_code();
-    }
-    let Some(open_fn) = open_fn else {
-        let e = EngineError::Other(anyhow::anyhow!("stream_cb_add_ro: null open_fn"));
-        ctx.set_error(&e);
-        return e.c_code();
-    };
-    let scheme = match unsafe { CStr::from_ptr(protocol) }.to_str() {
-        Ok(s) => s,
-        Err(_) => {
-            let e = EngineError::InvalidState("protocol is not valid UTF-8".into());
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+            return -100;
+        };
+        if protocol.is_null() {
+            let e = EngineError::Other(anyhow::anyhow!("stream_cb_add_ro: null protocol"));
             ctx.set_error(&e);
             return e.c_code();
         }
-    };
-    if engine_core::protocols::validate_scheme(scheme).is_err() {
-        let e = EngineError::Other(anyhow::anyhow!("invalid protocol scheme '{scheme}'"));
-        ctx.set_error(&e);
-        return e.c_code();
-    }
-    if engine_decode::demux::is_builtin_scheme(scheme) {
-        let e = EngineError::Other(anyhow::anyhow!(
-            "protocol '{scheme}' collides with built-in handling"
-        ));
-        ctx.set_error(&e);
-        return e.c_code();
-    }
-    // `open_fn` is non-null by the check above; stored by value, called
-    // on the demux thread under the provider's own table contract.
-    let opener = CProtocolOpener {
-        user_data: user_data as usize,
-        open_fn,
-    };
-    match ctx.protocols.register(scheme, Arc::new(opener)) {
-        Ok(()) => 0,
-        Err(ProtocolError::AlreadyRegistered) => {
-            let e = EngineError::Other(anyhow::anyhow!("protocol '{scheme}' already registered"));
+        let Some(open_fn) = open_fn else {
+            let e = EngineError::Other(anyhow::anyhow!("stream_cb_add_ro: null open_fn"));
             ctx.set_error(&e);
-            e.c_code()
+            return e.c_code();
+        };
+        let scheme = match unsafe { CStr::from_ptr(protocol) }.to_str() {
+            Ok(s) => s,
+            Err(_) => {
+                let e = EngineError::InvalidState("protocol is not valid UTF-8".into());
+                ctx.set_error(&e);
+                return e.c_code();
+            }
+        };
+        if engine_core::protocols::validate_scheme(scheme).is_err() {
+            let e = EngineError::Other(anyhow::anyhow!("invalid protocol scheme '{scheme}'"));
+            ctx.set_error(&e);
+            return e.c_code();
         }
-        Err(e) => {
-            // Unreachable (scheme validated above) — never panic on FFI.
-            let err = EngineError::Other(anyhow::anyhow!("protocol '{scheme}' rejected: {e}"));
-            ctx.set_error(&err);
-            err.c_code()
+        if engine_decode::demux::is_builtin_scheme(scheme) {
+            let e = EngineError::Other(anyhow::anyhow!(
+                "protocol '{scheme}' collides with built-in handling"
+            ));
+            ctx.set_error(&e);
+            return e.c_code();
         }
-    }
+        // `open_fn` is non-null by the check above; stored by value, called
+        // on the demux thread under the provider's own table contract.
+        let opener = CProtocolOpener {
+            user_data: user_data as usize,
+            open_fn,
+        };
+        match ctx.protocols.register(scheme, Arc::new(opener)) {
+            Ok(()) => 0,
+            Err(ProtocolError::AlreadyRegistered) => {
+                let e =
+                    EngineError::Other(anyhow::anyhow!("protocol '{scheme}' already registered"));
+                ctx.set_error(&e);
+                e.c_code()
+            }
+            Err(e) => {
+                // Unreachable (scheme validated above) — never panic on FFI.
+                let err = EngineError::Other(anyhow::anyhow!("protocol '{scheme}' rejected: {e}"));
+                ctx.set_error(&err);
+                err.c_code()
+            }
+        }
+    })
 }
 
 // ── Wakeup + event mask (libmpv parity S7) ─────────────────────────────────
@@ -5866,27 +6060,29 @@ pub unsafe extern "C" fn engine_request_event(
     event_type: u32,
     enable: c_int,
 ) -> c_int {
-    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
-        return -100;
-    };
-    if enable != 0 && enable != 1 {
-        let e = EngineError::Other(anyhow::anyhow!("enable must be 0 or 1"));
-        ctx.set_error(&e);
-        return e.c_code();
-    }
-    if event_type == ENGINE_EVENT_SHUTDOWN && enable == 0 {
-        let e = EngineError::InvalidState("ENGINE_EVENT_SHUTDOWN cannot be disabled".into());
-        ctx.set_error(&e);
-        return e.c_code();
-    }
-    match ctx.event_bus.set_enabled(event_type, enable == 1) {
-        Ok(()) => 0,
-        Err(_) => {
-            let e = EngineError::NotFound(format!("unknown event {event_type}"));
+    ffi_guard(ctx as *const EngineCtx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+            return -100;
+        };
+        if enable != 0 && enable != 1 {
+            let e = EngineError::Other(anyhow::anyhow!("enable must be 0 or 1"));
             ctx.set_error(&e);
-            e.c_code()
+            return e.c_code();
         }
-    }
+        if event_type == ENGINE_EVENT_SHUTDOWN && enable == 0 {
+            let e = EngineError::InvalidState("ENGINE_EVENT_SHUTDOWN cannot be disabled".into());
+            ctx.set_error(&e);
+            return e.c_code();
+        }
+        match ctx.event_bus.set_enabled(event_type, enable == 1) {
+            Ok(()) => 0,
+            Err(_) => {
+                let e = EngineError::NotFound(format!("unknown event {event_type}"));
+                ctx.set_error(&e);
+                e.c_code()
+            }
+        }
+    })
 }
 
 /// Interrupt the blocking `engine_wait_event` (mpv `mpv_wakeup`,
@@ -5907,10 +6103,12 @@ pub unsafe extern "C" fn engine_request_event(
 /// mpv reference: `mpv_wakeup`, `client.h:1735-1750` + `client.c:956-961`.
 #[no_mangle]
 pub unsafe extern "C" fn engine_wakeup(ctx: *mut EngineCtx) {
-    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
-        return;
-    };
-    ctx.event_bus.wake();
+    ffi_guard(ctx as *const EngineCtx, (), || {
+        let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+            return;
+        };
+        ctx.event_bus.wake();
+    })
 }
 
 /// Set the wakeup callback (mpv `mpv_set_wakeup_callback`, `client.h:1773`
@@ -5942,24 +6140,25 @@ pub unsafe extern "C" fn engine_set_wakeup_callback(
     cb: Option<extern "C" fn(*mut c_void)>,
     userdata: *mut c_void,
 ) {
-    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
-        return;
-    };
-    match cb {
-        None => ctx.event_bus.set_callback(None),
-        Some(f) => {
-            let faddr = f as usize;
-            let uaddr = userdata as usize;
-            ctx.event_bus.set_callback(Some(Arc::new(move || {
-                // SAFETY: `faddr` round-trips the valid fn pointer above
-                // (same type, exact size); `uaddr` is opaque handoff, never
-                // dereferenced here — only passed back to the C callback.
-                let g: extern "C" fn(*mut c_void) =
-                    unsafe { std::mem::transmute(faddr) };
-                g(uaddr as *mut c_void);
-            })));
+    ffi_guard(ctx as *const EngineCtx, (), || {
+        let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+            return;
+        };
+        match cb {
+            None => ctx.event_bus.set_callback(None),
+            Some(f) => {
+                let faddr = f as usize;
+                let uaddr = userdata as usize;
+                ctx.event_bus.set_callback(Some(Arc::new(move || {
+                    // SAFETY: `faddr` round-trips the valid fn pointer above
+                    // (same type, exact size); `uaddr` is opaque handoff, never
+                    // dereferenced here — only passed back to the C callback.
+                    let g: extern "C" fn(*mut c_void) = unsafe { std::mem::transmute(faddr) };
+                    g(uaddr as *mut c_void);
+                })));
+            }
         }
-    }
+    })
 }
 
 /// Read end of the wakeup pipe (mpv `mpv_get_wakeup_pipe`, `client.h:1902`
@@ -5985,10 +6184,12 @@ pub unsafe extern "C" fn engine_set_wakeup_callback(
 /// upstream) + `client.c:1934-1942`.
 #[no_mangle]
 pub unsafe extern "C" fn engine_get_wakeup_pipe(ctx: *const EngineCtx) -> c_int {
-    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
-        return -1;
-    };
-    ctx.event_bus.wake_pipe()
+    ffi_guard(ctx, -100, || {
+        let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+            return -1;
+        };
+        ctx.event_bus.wake_pipe()
+    })
 }
 
 // ── ABI 0.5 tests ────────────────────────────────────────────────────────────
@@ -6006,7 +6207,9 @@ mod tests {
     }
 
     impl crate::playback::DecodeSource for PendingSource {
-        fn next_frame(&mut self) -> Result<Option<engine_decode::HwFrame>, engine_decode::DecodeError> {
+        fn next_frame(
+            &mut self,
+        ) -> Result<Option<engine_decode::HwFrame>, engine_decode::DecodeError> {
             match self.rx.recv() {
                 Ok(frame) => Ok(Some(frame)),
                 Err(_) => Ok(None),
@@ -6290,7 +6493,10 @@ mod tests {
         // Session-independent properties resolve without a file.
         assert_eq!(ctx.property("playback-speed"), Some(1.0));
         assert_eq!(ctx.property("volume"), Some(100.0));
-        assert_eq!(ctx.property("state"), Some(PlaybackState::Idle.to_c_code() as f64));
+        assert_eq!(
+            ctx.property("state"),
+            Some(PlaybackState::Idle.to_c_code() as f64)
+        );
         let (loaded, tx) = loaded_ctx();
         assert_eq!(loaded.property("duration"), Some(10.0));
         assert_eq!(loaded.property("time-pos"), Some(0.0));
@@ -6316,7 +6522,10 @@ mod tests {
         assert_eq!(ctx.set_property("volume", 25.0), 0);
         assert_eq!(ctx.property("volume"), Some(25.0));
         assert_eq!(ctx.del_property("volume"), 0);
-        assert_eq!(ctx.property("volume"), Some(PlaybackParams::default().volume));
+        assert_eq!(
+            ctx.property("volume"),
+            Some(PlaybackParams::default().volume)
+        );
         assert_eq!(ctx.property("volume"), Some(100.0));
         // Speed round-trip (params and clock rate both restored).
         assert_eq!(ctx.set_property("speed", 2.0), 0);
@@ -6358,7 +6567,10 @@ mod tests {
     fn del_property_extern_is_null_safe() {
         let volume = CString::new("volume").unwrap();
         unsafe {
-            assert_eq!(engine_del_property(std::ptr::null_mut(), volume.as_ptr()), -100);
+            assert_eq!(
+                engine_del_property(std::ptr::null_mut(), volume.as_ptr()),
+                -100
+            );
         }
         let mut ctx = bare_ctx();
         let ctx_ptr: *mut EngineCtx = &mut ctx;
@@ -6374,7 +6586,10 @@ mod tests {
             let err = CStr::from_ptr(engine_last_error(ctx_ptr))
                 .to_string_lossy()
                 .into_owned();
-            assert!(err.contains("duration"), "last_error names the property: {err}");
+            assert!(
+                err.contains("duration"),
+                "last_error names the property: {err}"
+            );
         }
     }
 
@@ -6435,7 +6650,10 @@ mod tests {
         let cmd = CString::new("cycle mute").unwrap();
         unsafe {
             assert_eq!(engine_get_property(std::ptr::null(), volume.as_ptr()), -1.0);
-            assert_eq!(engine_set_property(std::ptr::null_mut(), volume.as_ptr(), 1.0), -100);
+            assert_eq!(
+                engine_set_property(std::ptr::null_mut(), volume.as_ptr(), 1.0),
+                -100
+            );
             assert_eq!(engine_command(std::ptr::null_mut(), cmd.as_ptr()), -100);
         }
         let mut ctx = bare_ctx();
@@ -6451,7 +6669,10 @@ mod tests {
             assert_eq!(engine_set_property(ctx_ptr, volume.as_ptr(), 75.0), 0);
             assert_eq!(engine_get_property(ctx_ptr, volume.as_ptr()), 75.0);
             assert_eq!(engine_command(ctx_ptr, cmd.as_ptr()), 0);
-            assert_eq!(engine_get_property(ctx_ptr, CString::new("mute").unwrap().as_ptr()), 1.0);
+            assert_eq!(
+                engine_get_property(ctx_ptr, CString::new("mute").unwrap().as_ptr()),
+                1.0
+            );
         }
     }
 
@@ -6485,7 +6706,9 @@ mod tests {
         for code in codes {
             let ptr = engine_event_name(code);
             assert!(!ptr.is_null(), "code {code} must resolve");
-            let got = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+            let got = unsafe { CStr::from_ptr(ptr) }
+                .to_string_lossy()
+                .into_owned();
             assert_eq!(
                 Some(got.as_str()),
                 engine_core::event_name(code),
@@ -6580,14 +6803,20 @@ mod tests {
     fn hook_add_validates_and_registers() {
         let bogus = CString::new("on_load").unwrap();
         unsafe {
-            assert_eq!(engine_hook_add(std::ptr::null_mut(), 1, bogus.as_ptr(), 0), -100);
+            assert_eq!(
+                engine_hook_add(std::ptr::null_mut(), 1, bogus.as_ptr(), 0),
+                -100
+            );
         }
         let mut ctx = bare_ctx();
         let ptr: *mut EngineCtx = &mut ctx;
         unsafe {
             assert_eq!(engine_hook_add(ptr, 1, std::ptr::null(), 0), -100);
             // Non-UTF-8 name.
-            assert_eq!(engine_hook_add(ptr, 1, [0xFFu8, 0].as_ptr() as *const _, 0), -5);
+            assert_eq!(
+                engine_hook_add(ptr, 1, [0xFFu8, 0].as_ptr() as *const _, 0),
+                -5
+            );
             // Unknown names register successfully but never fire (mpv parity).
             let unknown = CString::new("on_frobnicator").unwrap();
             assert_eq!(engine_hook_add(ptr, 3, unknown.as_ptr(), 0), 0);
@@ -6617,8 +6846,8 @@ mod tests {
         }
         let bus = Arc::clone(&ctx.event_bus);
         let loader = spawn_hook_loader(ptr, "on_load");
-        let (got_name, id, userdata) = recv_hook(&bus, Duration::from_secs(5))
-            .expect("HOOK must fire for a registered point");
+        let (got_name, id, userdata) =
+            recv_hook(&bus, Duration::from_secs(5)).expect("HOOK must fire for a registered point");
         assert_eq!(got_name, "on_load");
         assert_ne!(id, 0, "continuation ids are never 0");
         assert_eq!(userdata, 4242);
@@ -6658,8 +6887,8 @@ mod tests {
         // Lower priority first (-5 ⇒ userdata 2), then registration order
         // among the neutrals (3 before 4), then the laggard (1).
         for want in [2u64, 3, 4, 1] {
-            let (_, _, userdata) = recv_hook(&bus, Duration::from_secs(5))
-                .expect("each handler fires in turn");
+            let (_, _, userdata) =
+                recv_hook(&bus, Duration::from_secs(5)).expect("each handler fires in turn");
             assert_eq!(userdata, want);
             let id = {
                 // Re-read the pending id for this userdata from the last event.
@@ -6690,7 +6919,9 @@ mod tests {
         // The HOOK itself still fires (the consumer had its chance) …
         let (_, id, _) = recv_hook(&bus, Duration::from_secs(5)).expect("HOOK fires first");
         // … but nobody continues: the loader stalls for the 5 s bound …
-        loader.join().expect("loader auto-continues after the timeout");
+        loader
+            .join()
+            .expect("loader auto-continues after the timeout");
         let elapsed = start.elapsed();
         assert!(
             elapsed >= Duration::from_millis(4500),
@@ -6706,7 +6937,10 @@ mod tests {
         while std::time::Instant::now() < deadline {
             match bus.wait(Duration::from_millis(50)) {
                 Some(engine_core::EngineEvent::Warning(msg)) if msg.contains("on_preloaded") => {
-                    assert!(msg.contains("auto-continued"), "warning says auto-continue: {msg}");
+                    assert!(
+                        msg.contains("auto-continued"),
+                        "warning says auto-continue: {msg}"
+                    );
                     saw_warning = true;
                     break;
                 }
@@ -6741,7 +6975,15 @@ mod tests {
         unsafe {
             assert_eq!(engine_request_log_messages(ptr, std::ptr::null()), -100);
             // Unknown strings leave the registry untouched (still disabled).
-            for bad in ["bogus", "terminal-default", "status", "stats", "", "WARN", "warning"] {
+            for bad in [
+                "bogus",
+                "terminal-default",
+                "status",
+                "stats",
+                "",
+                "WARN",
+                "warning",
+            ] {
                 let c = CString::new(bad).unwrap();
                 assert_eq!(engine_request_log_messages(ptr, c.as_ptr()), -100, "{bad}");
             }
@@ -6818,7 +7060,9 @@ mod tests {
         // shrink AFTER subscribing — `request_logs` owns the bound otherwise).
         assert_eq!(request_level(ptr, "trace"), 0);
         ctx.logs = LogRegistry::new(1);
-        ctx.logs.request("trace").expect("re-enable the shrunken registry");
+        ctx.logs
+            .request("trace")
+            .expect("re-enable the shrunken registry");
         ctx.push_log("m", LogLevel::Info, "kept\n");
         ctx.push_log("m", LogLevel::Info, "dropped\n");
         ctx.pump_logs();
@@ -6867,7 +7111,15 @@ mod tests {
                 m.log_level,
             )
         };
-        assert_eq!(logged, ("demux".to_owned(), "error".to_owned(), "boom\n".to_owned(), 20));
+        assert_eq!(
+            logged,
+            (
+                "demux".to_owned(),
+                "error".to_owned(),
+                "boom\n".to_owned(),
+                20
+            )
+        );
         // Masked-off LOG_MESSAGE drops pumped events silently.
         unsafe {
             assert_eq!(engine_request_event(ptr, ENGINE_EVENT_LOG_MESSAGE, 0), 0);
@@ -6973,7 +7225,9 @@ mod tests {
         if uri.is_null() || info.is_null() {
             return -1;
         }
-        let url = unsafe { CStr::from_ptr(uri) }.to_string_lossy().into_owned();
+        let url = unsafe { CStr::from_ptr(uri) }
+            .to_string_lossy()
+            .into_owned();
         FAKE_SEEN.lock().expect("fake seen poisoned").push(url);
         let cookie = Box::into_raw(Box::new(FakeStream { pos: 0 }));
         // SAFETY: `info` is valid for the open call by contract.
@@ -7019,7 +7273,12 @@ mod tests {
         let ptr: *mut EngineCtx = &mut ctx;
         unsafe {
             assert_eq!(
-                engine_stream_cb_add_ro(ptr, std::ptr::null(), std::ptr::null_mut(), Some(fake_open)),
+                engine_stream_cb_add_ro(
+                    ptr,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    Some(fake_open)
+                ),
                 -100
             );
             assert_eq!(
@@ -7038,7 +7297,14 @@ mod tests {
             );
         }
         // Ill-formed schemes (uppercase never folds — mpv strcmp parity).
-        for bad in ["", "1bad", "UPPER", "has space", "with/slash", "under_score"] {
+        for bad in [
+            "",
+            "1bad",
+            "UPPER",
+            "has space",
+            "with/slash",
+            "under_score",
+        ] {
             assert_eq!(add_ro(ptr, bad, Some(fake_open)), -100, "{bad:?}");
         }
         assert_eq!(ctx.protocols.scheme_count(), 0);
@@ -7085,7 +7351,10 @@ mod tests {
         );
         let closes_before = FAKE_CLOSES.load(std::sync::atomic::Ordering::Relaxed);
         {
-            let mut src = ctx.protocols.open("aviotest://host/path").expect("handler opens");
+            let mut src = ctx
+                .protocols
+                .open("aviotest://host/path")
+                .expect("handler opens");
             // Handler saw the FULL URL with prefix (mpv open_fn parity).
             assert!(
                 FAKE_SEEN
@@ -7125,8 +7394,7 @@ mod tests {
         assert_ne!(rc, 0, "canned bytes must not probe as media");
         let seen = FAKE_SEEN.lock().expect("fake seen poisoned");
         assert!(
-            seen.len() > seen_before
-                && seen.iter().any(|u| u == "aviotest://host/not-media"),
+            seen.len() > seen_before && seen.iter().any(|u| u == "aviotest://host/not-media"),
             "custom dispatch must open through the handler"
         );
     }
@@ -7158,7 +7426,9 @@ mod tests {
         if rc != 0 || out.is_null() {
             return (rc, None);
         }
-        let s = unsafe { CStr::from_ptr(out) }.to_string_lossy().into_owned();
+        let s = unsafe { CStr::from_ptr(out) }
+            .to_string_lossy()
+            .into_owned();
         unsafe { engine_free(out as *mut c_void) };
         (rc, Some(s))
     }
@@ -7185,18 +7455,22 @@ mod tests {
             "video-codec",
             "audio-codec",
         ] {
-            assert_eq!(fmt(name), EngineFormat::String as i32, "{name} must be STRING");
+            assert_eq!(
+                fmt(name),
+                EngineFormat::String as i32,
+                "{name} must be STRING"
+            );
         }
         // Unknown / null / non-UTF8 names → -1 sentinel.
         assert_eq!(fmt("nonexistent"), -1);
-        assert_eq!(unsafe { engine_get_property_format(ptr, std::ptr::null()) }, -1);
+        assert_eq!(
+            unsafe { engine_get_property_format(ptr, std::ptr::null()) },
+            -1
+        );
         // Null ctx → -100, never a panic.
         assert_eq!(
             unsafe {
-                engine_get_property_format(
-                    std::ptr::null(),
-                    CString::new("mute").unwrap().as_ptr(),
-                )
+                engine_get_property_format(std::ptr::null(), CString::new("mute").unwrap().as_ptr())
             },
             -100
         );
@@ -7370,10 +7644,7 @@ mod tests {
                     items[1].find("type"),
                     Some(&CoreNode::String("audio".into()))
                 );
-                assert_eq!(
-                    items[1].find("lang"),
-                    Some(&CoreNode::String("eng".into()))
-                );
+                assert_eq!(items[1].find("lang"), Some(&CoreNode::String("eng".into())));
             }
             other => panic!("track-list must be an array, got {other:?}"),
         }
@@ -7403,10 +7674,7 @@ mod tests {
             bare.property_node("track-count"),
             Some(CoreNode::Double(0.0))
         );
-        assert_eq!(
-            bare.property_node("volume"),
-            Some(CoreNode::Double(100.0))
-        );
+        assert_eq!(bare.property_node("volume"), Some(CoreNode::Double(100.0)));
         assert_eq!(bare.property_node("filename"), None);
     }
 
@@ -7451,9 +7719,7 @@ mod tests {
             -5
         );
         assert_eq!(
-            unsafe {
-                engine_get_property_node(std::ptr::null(), list.as_ptr(), &mut out)
-            },
+            unsafe { engine_get_property_node(std::ptr::null(), list.as_ptr(), &mut out) },
             -100
         );
         // Cross-channel rules: lists count on the double channel, refuse the
@@ -7468,7 +7734,10 @@ mod tests {
             -5
         );
         assert!(s.is_null());
-        assert_eq!(unsafe { engine_set_property(ptr as *mut EngineCtx, list.as_ptr(), 1.0) }, -6);
+        assert_eq!(
+            unsafe { engine_set_property(ptr as *mut EngineCtx, list.as_ptr(), 1.0) },
+            -6
+        );
         assert_eq!(
             unsafe { engine_del_property(ptr as *mut EngineCtx, list.as_ptr()) },
             -6
@@ -7484,7 +7753,12 @@ mod tests {
         );
         let mut seen = None;
         while let Some(ev) = ctx.event_bus.try_recv() {
-            if let engine_core::EngineEvent::PropertyChanged { id: 41, kind, value } = ev {
+            if let engine_core::EngineEvent::PropertyChanged {
+                id: 41,
+                kind,
+                value,
+            } = ev
+            {
                 assert_eq!(kind, PropertyKind::TrackCount);
                 seen = Some(value);
             }
@@ -7500,10 +7774,7 @@ mod tests {
         assert_eq!(get_string(ptr, "volume"), (0, Some("75".into())));
         assert_eq!(get_string(ptr, "mute"), (0, Some("no".into())));
         assert_eq!(get_string(ptr, "filename"), (0, Some("smoke.mp4".into())));
-        assert_eq!(
-            get_string(ptr, "path"),
-            (0, Some("/tmp/smoke.mp4".into()))
-        );
+        assert_eq!(get_string(ptr, "path"), (0, Some("/tmp/smoke.mp4".into())));
         assert_eq!(
             get_string(ptr, "media-title"),
             (0, Some("Smoke Title".into()))
@@ -7597,7 +7868,10 @@ mod tests {
         // Drop the title tag: media-title must equal the filename.
         ctx.media.as_mut().unwrap().tags.clear();
         let ptr: *const EngineCtx = &ctx;
-        assert_eq!(get_string(ptr, "media-title"), (0, Some("smoke.mp4".into())));
+        assert_eq!(
+            get_string(ptr, "media-title"),
+            (0, Some("smoke.mp4".into()))
+        );
     }
 
     #[test]
@@ -7730,7 +8004,9 @@ mod tests {
             let mut out: *mut c_char = std::ptr::null_mut();
             let rc = unsafe { engine_playlist_get(ptr, idx, &mut out) };
             let s = if rc == 0 && !out.is_null() {
-                let s = unsafe { CStr::from_ptr(out) }.to_string_lossy().into_owned();
+                let s = unsafe { CStr::from_ptr(out) }
+                    .to_string_lossy()
+                    .into_owned();
                 unsafe { engine_free(out as *mut c_void) };
                 Some(s)
             } else {
@@ -7744,14 +8020,8 @@ mod tests {
         // Null surface: null ctx → -100; null out → -5.
         let mut out: *mut c_char = std::ptr::null_mut();
         unsafe {
-            assert_eq!(
-                engine_playlist_get(std::ptr::null(), 0, &mut out),
-                -100
-            );
-            assert_eq!(
-                engine_playlist_get(ptr, 0, std::ptr::null_mut()),
-                -5
-            );
+            assert_eq!(engine_playlist_get(std::ptr::null(), 0, &mut out), -100);
+            assert_eq!(engine_playlist_get(ptr, 0, std::ptr::null_mut()), -5);
         }
     }
 
@@ -7761,7 +8031,14 @@ mod tests {
         // Only a live Ended session with a next entry advances.
         assert!(should_auto_advance(S::Ended, true));
         assert!(!should_auto_advance(S::Ended, false));
-        for st in [S::Idle, S::Loading, S::Paused, S::Playing, S::Seeking, S::Error] {
+        for st in [
+            S::Idle,
+            S::Loading,
+            S::Paused,
+            S::Playing,
+            S::Seeking,
+            S::Error,
+        ] {
             assert!(!should_auto_advance(st, true), "{st:?} must not advance");
             assert!(!should_auto_advance(st, false), "{st:?} must not advance");
         }
@@ -7845,7 +8122,10 @@ mod tests {
             CoreNode::Map(vec![]),
             CoreNode::Array(vec![CoreNode::Int64(1), CoreNode::String("x".into())]),
             CoreNode::Map(vec![
-                ("event".to_owned(), CoreNode::String("file-loaded".to_owned())),
+                (
+                    "event".to_owned(),
+                    CoreNode::String("file-loaded".to_owned()),
+                ),
                 ("id".to_owned(), CoreNode::Int64(3)),
                 (
                     "nested".to_owned(),
@@ -7907,10 +8187,7 @@ mod tests {
 
     /// Build a synthetic C event on the stack. `message` storage (for
     /// warning/error) must outlive the call — the caller keeps the CString.
-    fn synth_event(
-        event_type: u32,
-        data: EngineEventData,
-    ) -> EngineEvent {
+    fn synth_event(event_type: u32, data: EngineEventData) -> EngineEvent {
         EngineEvent {
             event_type,
             _pad: 0,
@@ -8087,7 +8364,10 @@ mod tests {
         let ptr: *mut EngineCtx = &mut ctx;
         let run = |ptr: *mut EngineCtx, words: &[&str]| {
             let owned = CoreNode::Array(
-                words.iter().map(|w| CoreNode::String((*w).to_owned())).collect(),
+                words
+                    .iter()
+                    .map(|w| CoreNode::String((*w).to_owned()))
+                    .collect(),
             );
             let args = build_c_tree(&owned);
             let mut res = EngineNodeC {
@@ -8115,7 +8395,10 @@ mod tests {
             CoreNode::Int64(2),
         ]);
         let args = build_c_tree(&owned);
-        assert_eq!(unsafe { engine_command_node(ptr, args, std::ptr::null_mut()) }, 0);
+        assert_eq!(
+            unsafe { engine_command_node(ptr, args, std::ptr::null_mut()) },
+            0
+        );
         destroy_c_tree(args);
         assert_eq!(ctx.property("speed"), Some(2.0));
         // cycle mute toggles (bare ctx, no session needed).
@@ -8127,7 +8410,10 @@ mod tests {
         assert_eq!(rc, -6);
         assert_eq!(unsafe { res.format }, 999);
         // NULL result is fine (mpv "pass NULL if unused").
-        let owned = CoreNode::Array(vec![CoreNode::String("cycle".into()), CoreNode::String("mute".into())]);
+        let owned = CoreNode::Array(vec![
+            CoreNode::String("cycle".into()),
+            CoreNode::String("mute".into()),
+        ]);
         let args = build_c_tree(&owned);
         assert_eq!(
             unsafe { engine_command_node(ptr, args, std::ptr::null_mut()) },
@@ -8154,7 +8440,10 @@ mod tests {
         // Bare {_name} runs zero-arg commands (playlist-clear is idempotent).
         let (rc, fmt) = run_map(
             ptr,
-            vec![("_name".to_owned(), CoreNode::String("playlist-clear".into()))],
+            vec![(
+                "_name".to_owned(),
+                CoreNode::String("playlist-clear".into()),
+            )],
         );
         assert_eq!(rc, 0);
         assert_eq!(fmt, ENGINE_NODE_MAP);
@@ -8181,7 +8470,10 @@ mod tests {
         let (rc, _) = run_map(
             ptr,
             vec![
-                ("_name".to_owned(), CoreNode::String("playlist-clear".into())),
+                (
+                    "_name".to_owned(),
+                    CoreNode::String("playlist-clear".into()),
+                ),
                 (
                     "_flags".to_owned(),
                     CoreNode::Array(vec![CoreNode::String("async".into())]),
@@ -8262,9 +8554,8 @@ mod tests {
                 libc::malloc(std::mem::size_of::<EngineNodeList>()) as *mut EngineNodeList
             };
             assert!(!list.is_null());
-            let values = unsafe {
-                libc::calloc(1, std::mem::size_of::<EngineNodeC>()) as *mut EngineNodeC
-            };
+            let values =
+                unsafe { libc::calloc(1, std::mem::size_of::<EngineNodeC>()) as *mut EngineNodeC };
             assert!(!values.is_null());
             unsafe {
                 (*list).num = 1;
@@ -8341,7 +8632,9 @@ mod tests {
         assert_eq!(unsafe { res.format }, 999);
         // Null surface ⇒ -100.
         assert_eq!(
-            unsafe { engine_command_ret(std::ptr::null_mut(), argv.as_ptr(), 3, std::ptr::null_mut()) },
+            unsafe {
+                engine_command_ret(std::ptr::null_mut(), argv.as_ptr(), 3, std::ptr::null_mut())
+            },
             -100
         );
         assert_eq!(
@@ -8370,10 +8663,7 @@ mod tests {
             assert_eq!(engine_request_event(ptr, 3, 7), -100);
             assert_eq!(engine_request_event(ptr, 3, -1), -100);
             assert_eq!(engine_request_event(ptr, 999, 1), -6);
-            assert_eq!(
-                engine_request_event(ptr, ENGINE_EVENT_SHUTDOWN, 0),
-                -5
-            );
+            assert_eq!(engine_request_event(ptr, ENGINE_EVENT_SHUTDOWN, 0), -5);
             assert_eq!(engine_request_event(ptr, ENGINE_EVENT_SHUTDOWN, 1), 0);
             assert_eq!(engine_request_event(ptr, ENGINE_EVENT_FILE_LOADED, 0), 0);
             assert_eq!(engine_request_event(ptr, ENGINE_EVENT_FILE_LOADED, 1), 0);
@@ -8563,7 +8853,9 @@ mod tests {
         if rc != 0 || out.is_null() {
             return (rc, None);
         }
-        let s = unsafe { CStr::from_ptr(out) }.to_string_lossy().into_owned();
+        let s = unsafe { CStr::from_ptr(out) }
+            .to_string_lossy()
+            .into_owned();
         unsafe { engine_free(out as *mut c_void) };
         (rc, Some(s))
     }
@@ -8607,10 +8899,7 @@ mod tests {
         assert_eq!(get_osd(ptr, "state"), (0, Some("paused".into())));
         // Strings pass through; playlist scalars render as integers.
         assert_eq!(get_osd(ptr, "filename"), (0, Some("smoke.mp4".into())));
-        assert_eq!(
-            get_osd(ptr, "media-title"),
-            (0, Some("Smoke Title".into()))
-        );
+        assert_eq!(get_osd(ptr, "media-title"), (0, Some("Smoke Title".into())));
         // Unknown → -6; session-less time/duration → -5.
         assert_eq!(get_osd(ptr, "nonexistent").0, -6);
         let bare = bare_ctx();
@@ -8657,11 +8946,14 @@ mod tests {
         ctx.event_bus.push(engine_core::EngineEvent::StartFile);
         let (rc, ty, _) = poll(ptr);
         assert_eq!((rc, ty), (1, ENGINE_EVENT_START_FILE));
-        ctx.event_bus.push(engine_core::EngineEvent::PlaybackRestart);
+        ctx.event_bus
+            .push(engine_core::EngineEvent::PlaybackRestart);
         let (rc, ty, _) = poll(ptr);
         assert_eq!((rc, ty), (1, ENGINE_EVENT_PLAYBACK_RESTART));
-        ctx.event_bus
-            .push(engine_core::EngineEvent::VideoReconfig { width: 80, height: 60 });
+        ctx.event_bus.push(engine_core::EngineEvent::VideoReconfig {
+            width: 80,
+            height: 60,
+        });
         let (rc, ty, out) = poll(ptr);
         assert_eq!((rc, ty), (1, ENGINE_EVENT_VIDEO_RECONFIG));
         let vr = unsafe { out.data.video_reconfig };
@@ -8697,14 +8989,20 @@ mod tests {
             let dst = malloc_node();
             assert_eq!(unsafe { engine_event_to_node(dst, &ev) }, 0);
             let owned = read_c_tree(dst).unwrap();
-            assert_eq!(owned.find("event"), Some(&CoreNode::String(want.to_owned())));
+            assert_eq!(
+                owned.find("event"),
+                Some(&CoreNode::String(want.to_owned()))
+            );
             assert_eq!(owned.find("id"), Some(&CoreNode::Int64(id)));
             destroy_c_tree(dst);
         }
         let ev = synth_event(
             ENGINE_EVENT_VIDEO_RECONFIG,
             EngineEventData {
-                video_reconfig: VideoReconfigData { width: 80, height: 60 },
+                video_reconfig: VideoReconfigData {
+                    width: 80,
+                    height: 60,
+                },
             },
         );
         let dst = malloc_node();
@@ -8811,16 +9109,16 @@ mod tests {
             assert_eq!(engine_command_node_async(ptr, 1, named), -6);
             destroy_c_tree(named);
             // Property surface: null/non-UTF-8/unknown names, no reply.
-            assert_eq!(engine_set_property_async(ptr, 1, std::ptr::null(), 1.0), -100);
+            assert_eq!(
+                engine_set_property_async(ptr, 1, std::ptr::null(), 1.0),
+                -100
+            );
             assert_eq!(
                 engine_set_property_async(ptr, 1, [0xFFu8, 0].as_ptr() as *const _, 1.0),
                 -5
             );
             let bogus = CString::new("frobnicate").unwrap();
-            assert_eq!(
-                engine_set_property_async(ptr, 1, bogus.as_ptr(), 1.0),
-                -6
-            );
+            assert_eq!(engine_set_property_async(ptr, 1, bogus.as_ptr(), 1.0), -6);
             assert_eq!(engine_get_property_async(ptr, 1, std::ptr::null()), -100);
             assert_eq!(engine_get_property_async(ptr, 1, bogus.as_ptr()), -6);
         }
@@ -8940,7 +9238,10 @@ mod tests {
         let err = unsafe { CStr::from_ptr(engine_last_error(ptr)) }
             .to_string_lossy()
             .into_owned();
-        assert!(err.contains("filename"), "last_error names the property: {err}");
+        assert!(
+            err.contains("filename"),
+            "last_error names the property: {err}"
+        );
     }
 
     #[test]
@@ -8973,7 +9274,9 @@ mod tests {
         }
         assert_eq!(ctx.property("volume"), Some(44.0));
         match prop_event(&ctx) {
-            Some(engine_core::EngineEvent::GetPropertyReply { userdata, value, .. }) => {
+            Some(engine_core::EngineEvent::GetPropertyReply {
+                userdata, value, ..
+            }) => {
                 assert_eq!(userdata, 9);
                 assert_eq!(value, PropertyValue::Double(44.0));
             }
@@ -8987,7 +9290,8 @@ mod tests {
         let mut ctx = bare_ctx();
         let ptr: *mut EngineCtx = &mut ctx;
         // A queued bus event predates the async issue.
-        ctx.event_bus.push(engine_core::EngineEvent::Warning("pre-existing".into()));
+        ctx.event_bus
+            .push(engine_core::EngineEvent::Warning("pre-existing".into()));
         assert_eq!(issue_set(ptr, 5, "mute", 1.0), 0);
         assert_eq!(unsafe { engine_wait_async_requests(ptr) }, 0);
         assert_eq!(ctx.property("mute"), Some(1.0));
@@ -9065,7 +9369,10 @@ mod tests {
         ctx.pump_async();
         assert!(matches!(
             prop_event(&ctx),
-            Some(engine_core::EngineEvent::SetPropertyReply { userdata: 1, error: 0 })
+            Some(engine_core::EngineEvent::SetPropertyReply {
+                userdata: 1,
+                error: 0
+            })
         ));
     }
 
@@ -9219,12 +9526,7 @@ mod tests {
     fn d3d11_present_externs_reject_null() {
         unsafe {
             assert_eq!(
-                engine_d3d11_attach_window(
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    0,
-                    0
-                ),
+                engine_d3d11_attach_window(std::ptr::null_mut(), std::ptr::null_mut(), 0, 0),
                 -100
             );
             assert_eq!(
@@ -9248,14 +9550,119 @@ mod tests {
                 engine_d3d11_attach_window(ctxp, 0x1 as *mut c_void, 640, 480),
                 -1
             );
-            assert_eq!(
-                engine_d3d11_present_frame(ctxp, std::ptr::null()),
-                -100
-            );
+            assert_eq!(engine_d3d11_present_frame(ctxp, std::ptr::null()), -100);
         }
         assert!(
             ctx.last_error.lock().is_some(),
             "failures must leave a diagnostic for engine_last_error"
         );
+    }
+
+    /// A panic inside an extern body must become an error, never cross the
+    /// boundary (Rust 1.81+: an escaping panic aborts the host). Exercises
+    /// [`ffi_guard`] directly: fallback value plus a Strict-style diagnostic,
+    /// on both the ctx and the null-ctx (`engine_create`) paths.
+    #[test]
+    fn ffi_guard_maps_panic_to_error() {
+        let ctx = bare_ctx();
+        let ctxp: *const EngineCtx = &ctx;
+        let rc = ffi_guard(ctxp, -100, || -> c_int {
+            panic!("synthetic panic for the guard test");
+        });
+        assert_eq!(rc, -100);
+        let msg = ctx
+            .last_error
+            .lock()
+            .as_ref()
+            .expect("guard records a diagnostic")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(msg, "internal engine fault aborted the call");
+        // Null ctx reports through the create-error slot instead.
+        let rc = ffi_guard(std::ptr::null(), -100, || -> c_int {
+            panic!("synthetic panic for the guard test");
+        });
+        assert_eq!(rc, -100);
+        let stored = CREATE_ERROR
+            .lock()
+            .as_ref()
+            .expect("guard records a create diagnostic")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(stored, "internal engine fault aborted the call");
+    }
+
+    /// Non-finite seek targets report `-5` without touching state or threads
+    /// (`Duration` constructors panic on NaN/negative/INF); a finite negative
+    /// target still clamps to 0 (mpv `cmd_seek` parity).
+    #[test]
+    fn seek_validates_finite_targets() {
+        let (mut ctx, tx) = loaded_ctx();
+        let ctxp: *mut EngineCtx = &mut ctx;
+        unsafe {
+            assert_eq!(engine_seek(ctxp, f64::NAN), -5);
+            assert_eq!(engine_seek(ctxp, f64::INFINITY), -5);
+            assert_eq!(engine_seek(ctxp, f64::NEG_INFINITY), -5);
+        }
+        assert_eq!(
+            *ctx.state.lock(),
+            PlaybackState::Paused,
+            "a rejected seek touches no state"
+        );
+        let msg = ctx
+            .last_error
+            .lock()
+            .as_ref()
+            .expect("rejected seek leaves a diagnostic")
+            .to_string_lossy()
+            .into_owned();
+        assert!(msg.contains("finite"), "diagnostic names the rule: {msg}");
+        // Finite negative clamps to 0 and proceeds (session is parked, so no
+        // thread observes this; shutdown is a no-op on an unspawned session).
+        unsafe {
+            assert_eq!(engine_seek(ctxp, -3.0), 0);
+        }
+        assert_eq!(*ctx.state.lock(), PlaybackState::Seeking);
+        shutdown(ctx, tx);
+    }
+
+    /// `engine_wait_event` never panics on its float input: NaN and negative
+    /// poll (0 with an empty bus), infinite waits without bound (1 with a
+    /// queued event). A bare event also pins the union zero-init: every byte
+    /// outside the active member reads 0.
+    #[test]
+    fn wait_event_saturates_timeout_and_zeroes_union() {
+        let mut ctx = bare_ctx();
+        let ctxp: *mut EngineCtx = &mut ctx;
+        unsafe {
+            let mut ev: EngineEvent = std::mem::zeroed();
+            assert_eq!(engine_wait_event(ctxp, &mut ev, f64::NAN), 0);
+            assert_eq!(engine_wait_event(ctxp, &mut ev, -1.0), 0);
+            ctx.event_bus.push(engine_core::EngineEvent::Shutdown);
+            assert_eq!(engine_wait_event(ctxp, &mut ev, f64::INFINITY), 1);
+            assert_eq!(ev.event_type, ENGINE_EVENT_SHUTDOWN);
+            let bytes = std::slice::from_raw_parts(
+                (&ev.data as *const EngineEventData).cast::<u8>(),
+                std::mem::size_of::<EngineEventData>(),
+            );
+            assert!(
+                bytes.iter().all(|&b| b == 0),
+                "event union padding must read zero"
+            );
+        }
+    }
+
+    /// The legacy frame getters once aborted on null (`.expect`); all of them
+    /// are null-safe now, and the null-tolerant release/free stay no-ops.
+    #[test]
+    fn frame_getters_are_null_safe() {
+        unsafe {
+            assert!(engine_frame_native_handle(std::ptr::null()).is_null());
+            assert_eq!(engine_frame_pts(std::ptr::null()), -1.0);
+            assert_eq!(engine_frame_width(std::ptr::null()), 0);
+            assert_eq!(engine_frame_height(std::ptr::null()), 0);
+            engine_release_frame(std::ptr::null_mut(), std::ptr::null_mut());
+            engine_free(std::ptr::null_mut());
+        }
     }
 }
