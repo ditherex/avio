@@ -16,6 +16,13 @@ tracing       = { workspace = true }
 # audio headers (ALSA) — see the `cpal-output` feature below.
 cpal   = { workspace = true, optional = true }
 rubato = { workspace = true, optional = true }
+# Native Linux backend (Phase 5, PipeWire leg): pipewire-rs bindings over the
+# exact C API mpv uses (`pw_stream_*`, `pw_thread_loop`, SPA format pods).
+# Optional + default-off, exactly like `cpal-output` above. Enabling the
+# feature needs the system library `libpipewire-0.3` (PipeWire >= 0.3) at
+# build time and a running PipeWire daemon at runtime; default builds never
+# touch it. MIT license, matching the workspace.
+pipewire = { version = "0.10", optional = true }
 # Native Windows backend (Phase 5, WASAPI leg): reuses the pinned workspace
 # `windows` crate (same one the D3D backend uses), so no new external crate.
 # Windows-only: the `windows` crate (via `windows-future`) does not compile
@@ -37,6 +44,25 @@ cpal-output = ["dep:cpal", "dep:rubato"]
 # headless Linux builds run the negotiation/feed math + graceful-unavailable
 # paths; audible proof is a Windows-box job.
 wasapi = ["dep:windows"]
+# Native Linux output: PipeWire (primary per docs/08-audio-design.md §3).
+# DEFAULT OFF. The `pipewire` calls live in a feature-gated worker module so
+# default builds never need the system lib; headless builds run the
+# negotiation/feed/delay math + graceful-unavailable paths. Needs
+# `libpipewire-0.3` at build time and a daemon at runtime; audible + delay
+# proofs are a PipeWire-box job.
+pipewire-output = ["dep:pipewire"]
+# Native macOS output: CoreAudio AUHAL pull callback (primary per
+# docs/08-audio-design.md §3). DEFAULT OFF (including on macOS). The objc2
+# calls are `cfg(target_os = "macos")`-gated so every other host runs the
+# negotiation/feed/delay math + graceful-unavailable paths; audible + delay
+# proofs are a Mac-box job.
+auhal-output = [
+    "dep:objc2",
+    "dep:objc2-audio-toolbox",
+    "dep:objc2-core-audio",
+    "dep:objc2-core-audio-types",
+    "dep:objc2-foundation",
+]
 
 [target.'cfg(windows)'.dependencies]
 # Target-gated (see above): the `windows` crate does not compile on
@@ -54,6 +80,49 @@ windows = { workspace = true, optional = true, features = [
     # `CreateEventW` (feed-worker event) lives behind `Win32_Security`.
     "Win32_Security",
 ] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Target-gated: the objc2 Apple bindings do not compile on non-Apple hosts.
+# `auhal-output` enables them on macOS; elsewhere the feature resolves to the
+# pure-Rust module only (negotiation/feed/delay math + honest-unavailable
+# paths). Versions re-verified on crates.io 2026-10-12 (all 0.3.2 latest).
+# Zlib OR Apache-2.0 OR MIT licenses, matching the workspace.
+objc2-audio-toolbox = { version = "0.3.2", optional = true, default-features = false, features = [
+    # Component find/instantiate + unit init + render-callback registration.
+    "AUComponent",
+    "AudioUnit",
+    "AudioOutputUnit",
+    "AudioComponent",
+    # LPCM stream-format description.
+    "AudioFormat",
+    # StreamFormat/SetRenderCallback/Latency/CurrentDevice properties.
+    "AudioUnitProperties",
+    # `AURenderCallbackStruct` is gated on this implicit feature (the
+    # optional `objc2-core-audio-types` dep); without it the render-callback
+    # type does not exist.
+    "objc2-core-audio-types",
+] }
+objc2-core-audio = { version = "0.3.2", optional = true, default-features = false, features = [
+    # Default-output-device + latency/buffer-size property queries.
+    "AudioHardware",
+    # `AudioDeviceID` + `kAudioDevicePropertyDeviceNameCFString` live in the
+    # deprecated HAL module (still the correct lookup path on modern macOS).
+    "AudioHardwareDeprecated",
+] }
+objc2-core-audio-types = { version = "0.3.2", optional = true, default-features = false, features = [
+    # `AudioStreamBasicDescription` / `AudioBufferList` / format constants.
+    "CoreAudioBaseTypes",
+] }
+# Device-name lookup (`CFStringRef` → `NSString`, toll-free bridged).
+objc2-foundation = { workspace = true, optional = true }
+# `Retained` for the render-callback refcon + toll-free-bridged device names.
+objc2 = { workspace = true, optional = true }
+
+[[test]]
+name = "native_selection"
+# No required features: pins the headless selection contract (platform
+# default → graceful fallbacks → Null) in the default matrix. The audible
+# halves of each native backend are box-gated (see the module docs).
 
 [[test]]
 name = "av_sync_roundtrip"

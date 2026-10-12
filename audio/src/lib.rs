@@ -53,9 +53,25 @@ mod pump;
 pub use pump::AudioPump;
 
 mod auhal;
-pub use auhal::AuhalBackend;
+pub use auhal::{
+    asbd_params, auhal_backend, callback_latency_ticks, encode_sample_f32, negotiate_channels,
+    probe_has_output as auhal_probe_has_output, AsbdParams, AuhalBackend, PullFeed, StagedQuantum,
+};
+pub use auhal::{delay_seconds as auhal_delay_seconds, negotiate_format as auhal_negotiate_format};
+pub use auhal::{
+    is_available as auhal_is_available, unavailable_reason as auhal_unavailable_reason,
+};
+pub use auhal::{quantum_end_pts_us, K_AUDIO_FORMAT_FLAG_IS_PACKED, K_AUDIO_FORMAT_FLAG_IS_SIGNED};
+pub use auhal::{K_AUDIO_FORMAT_FLAG_IS_FLOAT, K_AUDIO_FORMAT_LINEAR_PCM};
 mod pipewire;
-pub use pipewire::PipewireBackend;
+pub use pipewire::{
+    buffer_bytes, channel_positions, daemon_socket_path, pipewire_backend, plane_count,
+    probe_has_server as pipewire_probe_has_server, spa_pcm_format, stride_bytes, PipewireBackend,
+    SpaChannel, SpaPcmFormat,
+};
+pub use pipewire::{
+    delay_seconds as pipewire_delay_seconds, negotiate_format as pipewire_negotiate_format,
+};
 
 use engine_core::EngineError;
 use engine_decode::AudioFrame;
@@ -168,7 +184,10 @@ impl SampleFormat {
         match self {
             SampleFormat::U8 | SampleFormat::U8Planar => 1,
             SampleFormat::S16 | SampleFormat::S16Planar => 2,
-            SampleFormat::S32 | SampleFormat::S32Planar | SampleFormat::Float | SampleFormat::FloatPlanar => 4,
+            SampleFormat::S32
+            | SampleFormat::S32Planar
+            | SampleFormat::Float
+            | SampleFormat::FloatPlanar => 4,
             SampleFormat::Double | SampleFormat::DoublePlanar => 8,
         }
     }
@@ -304,19 +323,57 @@ pub trait AudioBackend: Send {
 
 // ── Default backend selection (Track D) ────────────────────────────────────
 
-/// Open the default output backend for this build.
+/// Open the default output backend for this build: platform default first,
+/// then graceful fallbacks, then [`NullBackend`].
 ///
-/// * With `cpal-output`: the interim audible [`CpalBackend`] when an output
-///   device enumerates, else the headless [`NullBackend`] (same graceful-skip
-///   rule as the `cpal_probe` test — CI/headless never fails).
-/// * Without it: always the [`NullBackend`]; default builds never need system
-///   audio headers.
+/// Selection order (first live candidate wins):
+///
+/// 1. macOS + `auhal-output` + HAL default output device present → the native
+///    [`AuhalBackend`] (pull primary, `docs/08-audio-design.md` §3).
+/// 2. Linux + `pipewire-output` + daemon socket present → the native
+///    [`PipewireBackend`] (PipeWire default, same doc).
+/// 3. Windows + `wasapi` → [`WasapiBackend`](crate::WasapiBackend) in shared
+///    mode when a render endpoint enumerates (compositor-friendly primary).
+/// 4. Any OS + `cpal-output` + enumerated output device → the interim audible
+///    [`CpalBackend`] (same graceful-skip probe as the `cpal_probe` test).
+/// 5. Otherwise the headless [`NullBackend`] — CI/headless never fails.
+///
+/// Every probe is synchronous and bounded (socket/HAL/device enumeration —
+/// no waits), so selection never hangs. A selected native backend whose
+/// device vanishes later still fails honestly at `init`; the pump treats
+/// that as silence, never as a video stall.
 ///
 /// This is the selection point the FFI playback layer calls instead of naming
 /// a backend directly, so the Track C integrator wires one function, not a
 /// backend matrix. (Backend *selection* lives here; FFI *wiring* is a
 /// follow-up for the integrator — see the track report.)
 pub fn open_default_backend() -> Box<dyn AudioBackend> {
+    // 1. macOS native first. The stub probe is always false off-Mac (or
+    // without the feature), so this arm is free everywhere else.
+    #[cfg(feature = "auhal-output")]
+    {
+        if auhal::probe_has_output() {
+            return auhal_backend();
+        }
+    }
+    // 2. Linux native next. Same free-fallthrough shape: no socket (or no
+    // feature) means the next arm runs.
+    #[cfg(feature = "pipewire-output")]
+    {
+        if pipewire::probe_has_server() {
+            return pipewire_backend();
+        }
+    }
+    // 3. Windows native. The endpoint enumeration is a balanced COM
+    // pair with no waits (see `win32::list_render_endpoints`); empty on
+    // headless machines and on non-Windows builds with the feature on.
+    #[cfg(feature = "wasapi")]
+    {
+        if !wasapi_backend().list_devs().is_empty() {
+            return wasapi_backend();
+        }
+    }
+    // 4. Interim audible backend when a device enumerates.
     #[cfg(feature = "cpal-output")]
     {
         if probe_output_devices().is_empty() {
@@ -325,6 +382,7 @@ pub fn open_default_backend() -> Box<dyn AudioBackend> {
             Box::new(CpalBackend::new())
         }
     }
+    // 5. Headless fallback: default builds never need system audio headers.
     #[cfg(not(feature = "cpal-output"))]
     {
         Box::new(NullBackend::new())
