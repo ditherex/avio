@@ -14,6 +14,7 @@
 //! | Flag         | Effect |
 //! |--------------|--------|
 //! | `libplacebo` | Link libplacebo via `pkg-config` and compile the C shim. Without it every render call returns [`RenderError::NotBuilt`]. |
+//! | `libass`     | Link system libass via `pkg-config` and enable `ass::AssSubtitleRenderer`. Without it subtitle rasterization stays a [`NullSubtitleRenderer`] placeholder. |
 //!
 //! # Implementation notes
 //!
@@ -31,10 +32,13 @@
 /// Consumers should use [`RenderPipeline`] instead of this module directly.
 pub mod ffi;
 
+pub mod ass;
 pub mod params;
 pub mod pipeline;
 pub mod subtitle;
 
+#[cfg(feature = "libass")]
+pub use ass::AssSubtitleRenderer;
 pub use params::RenderParams;
 pub use pipeline::{RenderOutput, RenderPipeline};
 pub use subtitle::{
@@ -59,4 +63,8 @@ pub enum RenderError {
     /// The supplied texture format is not supported by the active render pipeline.
     #[error("unsupported texture format: {0}")]
     UnsupportedFormat(String),
+
+    /// The libass subtitle backend failed (initialisation, track rebuild, …).
+    #[error("subtitle error: {0}")]
+    Subtitles(String),
 }
