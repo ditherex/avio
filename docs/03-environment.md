@@ -49,6 +49,18 @@ Current pinned versions in the machine-bake (newest the `stable-25_05` channel s
 - **vulkan-loader 1.4.313.0-dev** (was 1.3.296.0-dev).
 - **ffmpeg-full 7.1.1-dev** (unchanged — the channel does not ship 8.x/9.x; `ffmpeg-sys-next` 8.1.0 already supports up to FFmpeg 8.1 the moment the store catches up).
 
+> GPL-taint warning (2026-10-12): the `ffmpeg-full` dev build carries
+> `--enable-gpl` plus `--enable-version3`. That pair makes the linked
+> FFmpeg GPLv3-effective. Dev builds link it dynamically and stay local
+> only. Never distribute a dev build. Distributed builds must use an
+> LGPL-only FFmpeg and pass `scripts/check-ffmpeg-buildconf.sh`.
+> See `docs/26-license-posture.md` and `docs/27-embedder-notice.md`.
+>
+> Pinned LGPL source (research only, not yet built): nixpkgs 25.05 at
+> rev `650e572363c091045cdbc5b36b0f4c1f614d3058`,
+> `ffmpeg_7.override { withGPL = false; withVersion3 = false; }`.
+> That override keeps FFmpeg 7.1.1 and drops the GPL-gated codecs.
+
 > Version-matrix note (2026-10-11): `ffmpeg-sys-next` 8.1.0 runs bindgen
 > against the locally installed headers at build time, so each environment
 > is self-consistent (this VM: 7.1.1 headers → v7 bindings; the Windows
