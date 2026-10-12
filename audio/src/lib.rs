@@ -41,6 +41,8 @@ pub use cpal_backend::{probe_output_devices, CpalBackend, OutputPipeline};
 mod pump;
 pub use pump::AudioPump;
 
+mod auhal;
+pub use auhal::AuhalBackend;
 mod pipewire;
 pub use pipewire::PipewireBackend;
 
