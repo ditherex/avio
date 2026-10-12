@@ -696,6 +696,7 @@ dependencies = [
  "pkg-config",
  "thiserror 2.0.19",
  "tracing",
+ "windows",
 ]
 
 [[package]]
