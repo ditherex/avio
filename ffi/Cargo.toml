@@ -41,6 +41,7 @@ libplacebo = [
 ]
 
 [dependencies]
+engine-audio     = { path = "../audio" }
 engine-core      = { path = "../core" }
 engine-decode    = { path = "../decode" }
 engine-gpu-vulkan = { path = "../gpu-vulkan" }
