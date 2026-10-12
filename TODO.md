@@ -35,6 +35,13 @@
 
 ## IN PROGRESS
 
+- Wave 2026-10-12b (audio/subs, coordinator-merged locally, PUSH QUEUED
+  on token): pipewire stub + auhal stub (both wired, darwin cross-check
+  exit 0 for auhal) + subtitle plumbing (trait/null/queue/blend).
+  Matrix 411/411. Branches `agent/pipewire-stub`, `agent/auhal-stub`,
+  `agent/subtitles-plumbing` merge locally, push when auth returns.
+- Wasapi/negotiation/boxproof relaunched after the restart killed their
+  sessions (worktrees were clean). Running now.
 - Audio pump (`agent/audio-pump`) MERGED: `AudioPump` (decode-thread
   driven, S10 zero-deviation, bounded drain, EOF tail drain) + session
   wiring (select/feed/delay→AvSync/reset-on-seek) + video-only degrade.

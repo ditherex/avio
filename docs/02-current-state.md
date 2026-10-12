@@ -332,3 +332,10 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     real-media proof: 87 AAC frames reached NullBackend with sane timing.
     Follow-up filed: `engine_audio_delay` extern for the ≤40 ms assertion.
     Audible proof stays box-gated.
+33. Audio/subs wave (coordinator): pipewire + auhal honest stubs (wired,
+    contract tests; auhal darwin cross-check exit 0, no SDK needed for
+    check) + subtitle plumbing (trait/null/queue/blend, 11 tests).
+    Dependency proposals filed (pipewire-rs, objc2-audio, libass) — new
+    external crates need user approval before any Cargo.toml edit.
+    Matrix 411/411. Push queued: server restarts wiped git auth twice;
+    merges + wave-close commit locally, remote sync on token return.
