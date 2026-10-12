@@ -33,6 +33,46 @@ jobs:
       - run: cargo test -p engine-decode --features ffmpeg --test format_coverage --test audio_decode
       - run: cargo test -p engine-audio --features ffmpeg
 
+  lavapipe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg libclang-dev pkg-config libva-dev libvulkan-dev libplacebo-dev mesa-vulkan-drivers vulkan-tools vulkan-validationlayers xvfb
+      - run: rm -f .cargo/config.toml # VM-only Nix pins (force=true) would override the runner env
+      - run: |
+          set -euo pipefail
+          ls /usr/share/vulkan/icd.d
+          test -f /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json vulkaninfo | grep -i lavapipe
+      - run: cargo build -p engine-ffi --example phase1_import --features linux-vaapi-vulkan,libplacebo
+      - run: |
+          set -euo pipefail
+          mkdir -p target/ci-lavapipe
+          ffmpeg -hide_banner -loglevel error -y \
+            -f lavfi -i "testsrc2=size=64x48:rate=25:duration=2" \
+            -c:v mpeg4 -pix_fmt yuv420p -g 12 -sc_threshold 0 \
+            target/ci-lavapipe/smoke.mp4
+          test -s target/ci-lavapipe/smoke.mp4
+      - run: |
+          export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          ./target/debug/examples/phase1_import > target/ci-lavapipe/noargs.log 2>&1 || code=$?
+          test "${code:-0}" -eq 1
+          grep -q "Usage:" target/ci-lavapipe/noargs.log
+          grep -qi "panick" target/ci-lavapipe/noargs.log && exit 1 || true
+      - run: |
+          export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          xvfb-run -a ./target/debug/examples/phase1_import target/ci-lavapipe/smoke.mp4 > target/ci-lavapipe/run.log 2>&1 || code=$?
+          test "${code:-0}" -eq 1
+          grep -q "phase1_import failed" target/ci-lavapipe/run.log
+          grep -qi "panick" target/ci-lavapipe/run.log && exit 1 || true
+          tail -20 target/ci-lavapipe/run.log
+      - run: |
+          export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+          xvfb-run -a ./target/debug/examples/phase1_import target/ci-lavapipe/smoke.mp4 > target/ci-lavapipe/layers.log 2>&1 || true
+          grep -Ei "validation (error|failed)|ERROR.*[Vv]alidation" target/ci-lavapipe/layers.log && exit 1 || true
+          tail -20 target/ci-lavapipe/layers.log
+
   header:
     runs-on: ubuntu-latest
     steps:
