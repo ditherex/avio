@@ -30,6 +30,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg libclang-dev pkg-config libva-dev libvulkan-dev libplacebo-dev
       - run: rm -f .cargo/config.toml # VM-only Nix pins (force=true) would override the runner env
       - run: ./scripts/check-ffmpeg-buildconf.sh # report mode, always exits 0, records linked FFmpeg taint
+      # Enforce mode (--enforce) stays OFF: the docs/26 LGPL pin (nixpkgs 25.05 rev 650e5723 + ffmpeg_7.override) is research-only, never built. Flip only after a box proves the pin buildable and CLEAN.
       - run: cargo test -p engine-decode --features ffmpeg --test format_coverage --test audio_decode
       - run: cargo test -p engine-audio --features ffmpeg
 

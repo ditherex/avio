@@ -23,12 +23,16 @@
 //!
 //! # Device setup (live path, Mac box)
 //!
-//! `kAudioUnitType_Output` with `kAudioUnitSubType_DefaultOutput`
-//! (`ao_coreaudio.c:291-292`, explicit-device `HALOutput` is follow-up);
-//! stream format through `kAudioUnitProperty_StreamFormat`
-//! (`ao_audiounit.m:181`, input scope); start/stop through
-//! `AudioOutputUnitStart`/`AudioOutputUnitStop` (`ao_coreaudio.c:426`,
-//! `ao_coreaudio.c:366`). See [`device`] for the ordered sequence.
+//! `kAudioUnitType_Output` with `kAudioUnitSubType_DefaultOutput` for the
+//! default route, or `kAudioUnitSubType_HALOutput` plus
+//! `kAudioOutputUnitProperty_CurrentDevice` for an explicit device id
+//! (`ao_coreaudio.c:290-292` + `316-320`; `reinit_device` resolves the id
+//! through `ca_select_device`, `ao_coreaudio.c:147-155`); stream format
+//! through `kAudioUnitProperty_StreamFormat` (`ao_audiounit.m:181`, input
+//! scope); start/stop through `AudioOutputUnitStart`/`AudioOutputUnitStop`
+//! (`ao_coreaudio.c:426`, `ao_coreaudio.c:366`). See [`device`] for the
+//! ordered sequence. [`output_component`] is the pure subtype rule;
+//! [`AuhalBackend::set_explicit_device_id`] steers the next `init`.
 //!
 //! # Delay model
 //!
@@ -128,6 +132,43 @@ pub fn negotiate_format(requested: AudioFormat, device_max_channels: u32) -> Aud
         channels: negotiate_channels(requested.channels, device_max_channels),
         format,
     }
+}
+
+// ── Explicit-device selection (pure; ports the init_audiounit switch) ───────
+
+/// Output-unit component for a bring-up: default route or explicit device.
+///
+/// Ports the subtype switch in `init_audiounit` (`ao_coreaudio.c:290-292`):
+/// any `ao->device` string selects `HALOutput`, otherwise `DefaultOutput`.
+/// The live module resolves each variant to the `kAudioUnitSubType_*`
+/// constant of the same meaning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputComponent {
+    /// `kAudioUnitSubType_DefaultOutput` — the system default route.
+    DefaultOutput,
+    /// `kAudioUnitSubType_HALOutput` — an explicit device, linked through
+    /// `kAudioOutputUnitProperty_CurrentDevice` (`ao_coreaudio.c:316-320`).
+    HalOutput,
+}
+
+/// Component choice for `device_id`: any non-empty id selects `HalOutput`
+/// (mpv keys off `ao->device` being set, `ao_coreaudio.c:290`); `None` and
+/// the empty string keep the default route.
+pub fn output_component(device_id: Option<&str>) -> OutputComponent {
+    match device_id {
+        Some(s) if !s.is_empty() => OutputComponent::HalOutput,
+        _ => OutputComponent::DefaultOutput,
+    }
+}
+
+/// Parse a device-list id back to a HAL device number.
+///
+/// The live [`device`] module emits numeric ids (the HAL `AudioDeviceID`, a
+/// `u32`), so enumerated ids round-trip; anything else (`""`, `"default"`,
+/// names) yields `None` and the caller keeps the default route or falls back
+/// to a name match (see `resolve_device` in [`device`]).
+pub fn parse_device_id(id: &str) -> Option<u32> {
+    id.parse().ok()
 }
 
 // ── ASBD params (pure; ports ca_fill_asbd) ───────────────────────────────────
@@ -571,19 +612,23 @@ impl Shared {
 ///
 /// Ordered setup (oracle `ao_coreaudio.c`, `ao_audiounit.m`):
 /// 1. Find the component: `kAudioUnitType_Output` with
-///    `kAudioUnitSubType_DefaultOutput` (`ao_coreaudio.c:291-292`; explicit
-///    device `HALOutput` is follow-up work).
+///    `kAudioUnitSubType_DefaultOutput` for the default route, or
+///    `kAudioUnitSubType_HALOutput` for an explicit device
+///    (`ao_coreaudio.c:290-292`; the choice is [`super::output_component`]).
 /// 2. `AudioComponentInstanceNew`, then set the adopted [`AudioFormat`] as
 ///    `AudioStreamBasicDescription` through `kAudioUnitProperty_StreamFormat`
 ///    (input scope, element 0 — `ao_audiounit.m:181`).
-/// 3. Register the staging-draining render callback through
+/// 3. For an explicit device, link the unit to it through
+///    `kAudioOutputUnitProperty_CurrentDevice` (global scope —
+///    `ao_coreaudio.c:316-320`).
+/// 4. Register the staging-draining render callback through
 ///    `kAudioUnitProperty_SetRenderCallback` (input scope, element 0 —
 ///    `ao_audiounit.m:193`).
-/// 4. `AudioUnitInitialize`.
-/// 5. Snapshot `kAudioUnitProperty_Latency` plus device latency frames into
-///    the [`delay_seconds`] hardware term (`ao_coreaudio.c:58-78`).
-///    Re-snapshot on every `start` (`ao_audiounit.m:225` refreshes
-///    `outputLatency` there).
+/// 5. `AudioUnitInitialize`.
+/// 6. Snapshot `kAudioUnitProperty_Latency` plus device latency frames into
+///    the [`delay_seconds`](super::delay_seconds) hardware term
+///    (`ao_coreaudio.c:58-78`). Re-snapshot on every `start`
+///    (`ao_audiounit.m:225` refreshes `outputLatency` there).
 ///
 /// Teardown reverses construction (`AudioOutputUnitStop`,
 /// `AudioUnitUninitialize`, `AudioComponentInstanceDispose`), matching
@@ -600,11 +645,11 @@ pub mod device {
         kAudioUnitManufacturer_Apple, kAudioUnitProperty_Latency,
         kAudioUnitProperty_SetRenderCallback, kAudioUnitProperty_StreamFormat,
         kAudioUnitScope_Global, kAudioUnitScope_Input, kAudioUnitSubType_DefaultOutput,
-        kAudioUnitType_Output, AURenderCallbackStruct, AudioComponentDescription,
-        AudioComponentFindNext, AudioComponentInstanceDispose, AudioComponentInstanceNew,
-        AudioOutputUnitStart, AudioOutputUnitStop, AudioUnit, AudioUnitGetProperty,
-        AudioUnitInitialize, AudioUnitRenderActionFlags, AudioUnitSetProperty,
-        AudioUnitUninitialize,
+        kAudioUnitSubType_HALOutput, kAudioUnitType_Output, kAudioOutputUnitProperty_CurrentDevice,
+        AURenderCallbackStruct, AudioComponentDescription, AudioComponentFindNext,
+        AudioComponentInstanceDispose, AudioComponentInstanceNew, AudioOutputUnitStart,
+        AudioOutputUnitStop, AudioUnit, AudioUnitGetProperty, AudioUnitInitialize,
+        AudioUnitRenderActionFlags, AudioUnitSetProperty, AudioUnitUninitialize,
     };
     use objc2_core_audio::{
         kAudioDevicePropertyBufferFrameSize, kAudioDevicePropertyDeviceNameCFString,
@@ -843,20 +888,43 @@ pub mod device {
     /// `AudioUnit` is a raw pointer (`Send`); control calls run on the
     /// backend thread while the callback only touches shared staging —
     /// the same split mpv uses (control thread vs realtime thread).
+    /// `device` is the explicit HAL device (`None` = default route); it
+    /// selects the component subtype at `open` and the latency query device
+    /// at `start`, mirroring mpv's `p->device`.
     pub struct LiveUnit {
         unit: AudioUnit,
         refcon: *mut c_void,
+        device: Option<AudioDeviceID>,
     }
 
     // SAFETY: control calls (`Start`/`Stop`/`SetProperty`) are serialized on
     // the backend thread; the callback never touches the unit handle.
     unsafe impl Send for LiveUnit {}
 
+    /// Resolve an explicit device id string to a HAL device (`reinit_device`
+    /// through `ca_select_device`, `ao_coreaudio.c:147-155`): a numeric id
+    /// that enumerates right now wins, else a device whose listed name
+    /// matches wins, else `None` (the caller fails honestly — mpv fails
+    /// `init` on an unresolvable `ao->device` too).
+    pub(super) fn resolve_device(id: &str) -> Option<AudioDeviceID> {
+        let devs = list_devs();
+        // `AudioDeviceID` is a `u32` alias, so no cast is needed anywhere here.
+        if let Some(n) = super::parse_device_id(id) {
+            if devs.iter().any(|d| d.id == id) {
+                return Some(n);
+            }
+        }
+        devs.into_iter()
+            .find(|d| d.name == id)
+            .and_then(|d| super::parse_device_id(&d.id))
+    }
+
     /// Snapshot the hardware-latency frame term: AudioUnit
-    /// `kAudioUnitProperty_Latency` seconds plus device latency frames
+    /// `kAudioUnitProperty_Latency` seconds plus latency frames of `device`
+    /// (`None` = the default output device)
     /// (`ca_get_hardware_latency`, `ao_coreaudio.c:58-78`). Re-run on every
     /// `start` (`ao_audiounit.m:225`).
-    fn snapshot_hw_latency(unit: AudioUnit, rate: u32) -> u64 {
+    fn snapshot_hw_latency(unit: AudioUnit, rate: u32, device: Option<AudioDeviceID>) -> u64 {
         let mut latency_sec = 0f64;
         let mut size = std::mem::size_of::<f64>() as u32;
         // SAFETY: unit is live; locals valid.
@@ -876,18 +944,43 @@ pub mod device {
         } else {
             0
         };
-        let device_frames = default_device().map(device_latency_frames).unwrap_or(0);
+        // An explicit device reports its own latency + buffer frames (mpv
+        // reads `p->device`, set from `ao->device`); the default route reads
+        // the HAL default output device as before.
+        let device_frames = device
+            .map(device_latency_frames)
+            .unwrap_or_else(|| default_device().map(device_latency_frames).unwrap_or(0));
         unit_frames + device_frames
     }
 
     /// Full bring-up returning the live unit (see the module docs for the
-    /// ordered sequence). Every Apple failure maps to a distinct
-    /// `AudioError::Init` naming the step — never a panic, never a hang.
-    pub(super) fn open(adopted: AudioFormat, shared: &Arc<Shared>) -> Result<LiveUnit, AudioError> {
+    /// ordered sequence). `device_id` is the explicit device string (`None`
+    /// or empty = default route): any other value resolves through
+    /// [`resolve_device`] and selects the `HALOutput` component plus the
+    /// `CurrentDevice` link (`ao_coreaudio.c:290-292` + `316-320`). An
+    /// unresolvable id fails honestly — mpv fails `init` there too. Every
+    /// Apple failure maps to a distinct `AudioError::Init` naming the step —
+    /// never a panic, never a hang.
+    pub(super) fn open(
+        adopted: AudioFormat,
+        shared: &Arc<Shared>,
+        device_id: Option<&str>,
+    ) -> Result<LiveUnit, AudioError> {
         let params: AsbdParams = super::asbd_params(adopted);
+        let explicit = device_id.filter(|s| !s.is_empty());
+        let device = match explicit {
+            Some(id) => Some(resolve_device(id).ok_or_else(|| {
+                AudioError::Init(format!("AUHAL device '{id}' not found"))
+            })?),
+            None => None,
+        };
+        let component_subtype = match super::output_component(device_id) {
+            super::OutputComponent::HalOutput => kAudioUnitSubType_HALOutput,
+            super::OutputComponent::DefaultOutput => kAudioUnitSubType_DefaultOutput,
+        };
         let mut desc = AudioComponentDescription {
             componentType: kAudioUnitType_Output,
-            componentSubType: kAudioUnitSubType_DefaultOutput,
+            componentSubType: component_subtype,
             componentManufacturer: kAudioUnitManufacturer_Apple,
             componentFlags: 0,
             componentFlagsMask: 0,
@@ -896,7 +989,7 @@ pub mod device {
         let component = unsafe { AudioComponentFindNext(null_mut(), NonNull::from(&mut desc)) };
         if component.is_null() {
             return Err(AudioError::Init(
-                "AUHAL DefaultOutput component not found".to_owned(),
+                "AUHAL output component not found".to_owned(),
             ));
         }
         let mut unit: AudioUnit = null_mut();
@@ -942,6 +1035,28 @@ pub mod device {
                 "AUHAL stream-format set failed: OSStatus {status}"
             )));
         }
+        // Explicit device only: link the unit to it (global scope, element 0 —
+        // `ao_coreaudio.c:316-320`). The default route skips this; the
+        // `DefaultOutput` component already follows the HAL default.
+        if let Some(selected) = device {
+            // SAFETY: unit live; `selected` outlives the call (copied in).
+            let status = unsafe {
+                AudioUnitSetProperty(
+                    unit,
+                    kAudioOutputUnitProperty_CurrentDevice,
+                    kAudioUnitScope_Global,
+                    0,
+                    &selected as *const AudioDeviceID as *const c_void,
+                    std::mem::size_of::<AudioDeviceID>() as u32,
+                )
+            };
+            if status != NO_ERR {
+                dispose(unit);
+                return Err(AudioError::Init(format!(
+                    "AUHAL device link failed: OSStatus {status}"
+                )));
+            }
+        }
         // The refcon owns one staging `Arc`; balanced in `close`.
         let refcon = Arc::into_raw(Arc::clone(shared)) as *mut c_void;
         let callback = AURenderCallbackStruct {
@@ -983,10 +1098,14 @@ pub mod device {
             )));
         }
         shared.hw_latency_frames.store(
-            snapshot_hw_latency(unit, adopted.sample_rate),
+            snapshot_hw_latency(unit, adopted.sample_rate, device),
             Ordering::Release,
         );
-        Ok(LiveUnit { unit, refcon })
+        Ok(LiveUnit {
+            unit,
+            refcon,
+            device,
+        })
     }
 
     /// Start output + re-snapshot latency (`ao_audiounit.m:225-227`).
@@ -1002,9 +1121,10 @@ pub mod device {
                 "AUHAL start failed: OSStatus {status}"
             )));
         }
-        shared
-            .hw_latency_frames
-            .store(snapshot_hw_latency(live.unit, rate), Ordering::Release);
+        shared.hw_latency_frames.store(
+            snapshot_hw_latency(live.unit, rate, live.device),
+            Ordering::Release,
+        );
         Ok(())
     }
 
@@ -1066,6 +1186,16 @@ pub struct AuhalBackend {
     playing: bool,
     paused: bool,
     shared: Option<Arc<Shared>>,
+    /// Explicit output device id (`None` = default route). Steers the next
+    /// `init` at the named device through the `HALOutput` component
+    /// (`ao_coreaudio.c:290-292`); changing it needs a re-init, like mpv's
+    /// `ao->device` (selection itself is untouched — see
+    /// `crate::open_default_backend`).
+    #[cfg_attr(
+        not(all(target_os = "macos", feature = "auhal-output")),
+        allow(dead_code)
+    )]
+    explicit_device: Option<String>,
     /// Live unit (Mac + `auhal-output` only). `AudioUnit` is a raw pointer
     /// (`Send`); control runs on the backend thread while the callback only
     /// touches shared staging — the mpv thread split.
@@ -1081,9 +1211,23 @@ impl AuhalBackend {
             playing: false,
             paused: false,
             shared: None,
+            explicit_device: None,
             #[cfg(all(target_os = "macos", feature = "auhal-output"))]
             live: None,
         }
+    }
+
+    /// Steer the next `init` at the named device (a [`list_devs`](AudioBackend::list_devs)
+    /// id). Builder-style; `None` restores the default route. Pure
+    /// bookkeeping — headless-safe, never touches the HAL.
+    pub fn set_explicit_device_id(&mut self, id: Option<String>) -> &mut Self {
+        self.explicit_device = id;
+        self
+    }
+
+    /// The explicit device id, if one is set (see [`set_explicit_device_id`](Self::set_explicit_device_id)).
+    pub fn explicit_device_id(&self) -> Option<&str> {
+        self.explicit_device.as_deref()
     }
 
     fn lock_shared(&self) -> Result<MutexGuard<'_, AuhalStaging>, AudioError> {
@@ -1120,7 +1264,7 @@ impl AuhalBackend {
         // adopted channel ceiling is the request itself (the unit converts).
         let adopted = negotiate_format(requested, requested.channels.max(2));
         let shared = Arc::new(Shared::new(adopted));
-        let live = device::open(adopted, &shared)?;
+        let live = device::open(adopted, &shared, self.explicit_device.as_deref())?;
         self.adopted = Some(adopted);
         self.shared = Some(shared);
         self.live = Some(live);
@@ -1552,5 +1696,49 @@ mod tests {
     fn backend_is_send() {
         fn assert_send<T: Send>() {}
         assert_send::<AuhalBackend>();
+    }
+
+    #[test]
+    fn output_component_selects_hal_only_for_explicit_ids() {
+        // The mpv subtype switch (ao_coreaudio.c:290-292).
+        assert_eq!(output_component(None), OutputComponent::DefaultOutput);
+        assert_eq!(output_component(Some("")), OutputComponent::DefaultOutput);
+        assert_eq!(output_component(Some("57")), OutputComponent::HalOutput);
+        assert_eq!(
+            output_component(Some("Built-in Output")),
+            OutputComponent::HalOutput
+        );
+    }
+
+    #[test]
+    fn parse_device_id_roundtrips_list_ids() {
+        // Enumerated ids are numeric strings; everything else keeps the
+        // default route (or a name match on a Mac box).
+        assert_eq!(parse_device_id("57"), Some(57));
+        assert_eq!(parse_device_id("0"), Some(0));
+        assert_eq!(parse_device_id("4294967295"), Some(u32::MAX));
+        assert_eq!(parse_device_id(""), None);
+        assert_eq!(parse_device_id("default"), None);
+        assert_eq!(parse_device_id("Built-in Output"), None);
+    }
+
+    #[test]
+    fn explicit_device_defaults_to_default_route() {
+        let mut b = AuhalBackend::new();
+        assert_eq!(b.explicit_device_id(), None);
+        assert_eq!(
+            output_component(b.explicit_device_id()),
+            OutputComponent::DefaultOutput
+        );
+        b.set_explicit_device_id(Some("57".to_owned()));
+        assert_eq!(b.explicit_device_id(), Some("57"));
+        assert_eq!(
+            output_component(b.explicit_device_id()),
+            OutputComponent::HalOutput
+        );
+        // Clearing restores the default route; neither state affects the
+        // headless contract (covered headlessly below in the stub build).
+        b.set_explicit_device_id(None);
+        assert_eq!(b.explicit_device_id(), None);
     }
 }
