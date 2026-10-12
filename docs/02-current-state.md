@@ -339,3 +339,10 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     external crates need user approval before any Cargo.toml edit.
     Matrix 411/411. Push queued: server restarts wiped git auth twice;
     merges + wave-close commit locally, remote sync on token return.
+34. Negotiation + WASAPI merged (coordinator): `get_format_cuda` /
+    `get_format_videotoolbox` arms (mpv init_generic_hwaccel shape) +
+    crop/rotation sourced from linked FFmpeg 7.1 (presence proven by
+    bindings build) + 6 additive geometry getters (null-safe) +
+    WASAPI shared (primary) + exclusive (plumbed, box-gated) backend
+    with `wasapi` feature (workspace-windows reuse, default off).
+    Matrix 418/418 + C 10/10 + msvc zero.

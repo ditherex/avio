@@ -35,6 +35,11 @@
 
 ## IN PROGRESS
 
+- Wave 2026-10-12c (negotiation + wasapi, merged locally, PUSH QUEUED):
+  CUDA/VT negotiation arms + crop/rotation sources + 6 geometry getters
+  (header regen, no break) + WASAPI shared+exclusive backend (msvc 0,
+  box-gated audible proof). Matrix 418/418 + C 10/10. Branches
+  `agent/negotiation`, `agent/wasapi` merge locally, push when auth returns.
 - Wave 2026-10-12b (audio/subs, coordinator-merged locally, PUSH QUEUED
   on token): pipewire stub + auhal stub (both wired, darwin cross-check
   exit 0 for auhal) + subtitle plumbing (trait/null/queue/blend) +
