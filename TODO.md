@@ -35,6 +35,10 @@
 
 ## IN PROGRESS
 
+- Audio pump (`agent/audio-pump`) MERGED: `AudioPump` (decode-thread
+  driven, S10 zero-deviation, bounded drain, EOF tail drain) + session
+  wiring (select/feed/delay→AvSync/reset-on-seek) + video-only degrade.
+  Follow-up filed: `engine_audio_delay` extern for the ≤40ms assertion.
 - Tier-1 NVDEC/CUDA follow-up, PART 1 MERGED (`agent/nvdec-decode-arm`):
   CUDA extraction arm + `NvdecFrameLayout` sidecar (variant ungrown to
   protect interop destructuring); CUDA fmt-117 software-shadow bug fixed.
