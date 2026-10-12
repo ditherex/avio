@@ -139,6 +139,63 @@ pub struct Hdr10Metadata {
     pub max_frame_average_light_level: u16,
 }
 
+// ── Crop + orientation metadata ──────────────────────────────────────────────
+//
+// Presentation geometry sourced from the decoded `AVFrame`, independent of
+// pixel bytes and colour. mpv oracle: `video/mp_image.c:1112-1115` (crop
+// insets propagate verbatim into the display rect) and `:1157-1168`
+// (displaymatrix side data maps to rotate/vflip). Both travel on `HwFrame`
+// next to `ColorMetadata` so every tier (zero-copy, readback, software)
+// reports identical geometry.
+
+/// Crop insets in pixels, sourced from `AVFrame.crop_*`.
+///
+/// Each edge counts discarded pixels: `left`/`top` shift the visible origin,
+/// `right`/`bottom` pull in the far edges. All zero means the full frame is
+/// visible. Raw insets are stored verbatim; coherence against a concrete
+/// frame size is checked by [`CropRect::rect`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CropRect {
+    /// Discarded columns on the left (`AVFrame.crop_left`).
+    pub left: u32,
+    /// Discarded rows on the top (`AVFrame.crop_top`).
+    pub top: u32,
+    /// Discarded columns on the right (`AVFrame.crop_right`).
+    pub right: u32,
+    /// Discarded rows on the bottom (`AVFrame.crop_bottom`).
+    pub bottom: u32,
+}
+
+impl CropRect {
+    /// Visible rectangle as `(x0, y0, x1, y1)` for a `width`×`height` frame.
+    ///
+    /// mpv shape (`mp_image.c:1112-1115`): `x0 = left`, `y0 = top`,
+    /// `x1 = width - right`, `y1 = height - bottom`. Returns `None` when the
+    /// insets do not fit (underflow or an empty/negative-area rect) so the
+    /// caller keeps the full frame instead of a garbage rect.
+    pub fn rect(&self, width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
+        let x1 = width.checked_sub(self.right)?;
+        let y1 = height.checked_sub(self.bottom)?;
+        if self.left >= x1 || self.top >= y1 {
+            return None;
+        }
+        Some((self.left, self.top, x1, y1))
+    }
+}
+
+/// Display orientation sourced from displaymatrix side data.
+///
+/// mpv semantics (`mp_image.c:1157-1168`): clockwise degrees to rotate the
+/// presented image, plus a vertical flip from a negative matrix determinant.
+/// `(0, false)` means present as decoded.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameOrientation {
+    /// Clockwise rotation in degrees, normalized to `0..360`.
+    pub rotation_degrees: i32,
+    /// Vertical flip (negative displaymatrix determinant).
+    pub flip_vertical: bool,
+}
+
 // ── HwFrame ──────────────────────────────────────────────────────────────────
 
 /// A single decoded video frame living on GPU memory (or CPU for software).
@@ -161,6 +218,12 @@ pub struct HwFrame {
     pub frame_number: u64,
     /// Colour space / HDR metadata extracted from the bitstream.
     pub color_metadata: ColorMetadata,
+    /// Visible crop insets sourced from `AVFrame.crop_*` (all zero means the
+    /// full frame is visible). Tier-independent, like colour metadata.
+    pub crop: CropRect,
+    /// Display orientation sourced from displaymatrix side data (`(0, false)`
+    /// means present as decoded). Tier-independent, like colour metadata.
+    pub orientation: FrameOrientation,
     /// Keeps the backing `AVFrame *` alive. When dropped, the surface returns
     /// to the decoder's pool.
     pub(crate) _drop_guard: Option<Arc<dyn std::any::Any + Send + Sync>>,
@@ -190,6 +253,8 @@ impl HwFrame {
             frame_number,
             color_metadata,
             _drop_guard: None,
+            crop: CropRect::default(),
+            orientation: FrameOrientation::default(),
         }
     }
 
@@ -577,6 +642,62 @@ pub(crate) fn color_metadata_from_av_frame(frame: &ffmpeg_sys_next::AVFrame) -> 
     }
 }
 
+/// Extract [`CropRect`] from an `AVFrame`.
+///
+/// Reads the `crop_*` inset fields verbatim (saturating `usize` to `u32`).
+/// FFmpeg leaves these populated unless the decoder applied cropping itself
+/// (`AVCodecContext.apply_cropping`, which this engine never sets — same
+/// posture as mpv's metadata propagation in `mp_image.c:1112-1115`).
+#[cfg(feature = "ffmpeg")]
+pub(crate) fn crop_from_av_frame(frame: &ffmpeg_sys_next::AVFrame) -> CropRect {
+    CropRect {
+        left: u32::try_from(frame.crop_left).unwrap_or(u32::MAX),
+        top: u32::try_from(frame.crop_top).unwrap_or(u32::MAX),
+        right: u32::try_from(frame.crop_right).unwrap_or(u32::MAX),
+        bottom: u32::try_from(frame.crop_bottom).unwrap_or(u32::MAX),
+    }
+}
+
+/// Extract [`FrameOrientation`] from an `AVFrame`.
+///
+/// Reads `AV_FRAME_DATA_DISPLAYMATRIX` side data when present, mirroring mpv
+/// `mp_image.c:1157-1168`: a negative 2x2 determinant sets the vertical
+/// flip, and the rotation angle negates into clockwise degrees in `0..360`.
+/// Missing side data or a NaN angle yields the default (present as decoded).
+#[cfg(feature = "ffmpeg")]
+pub(crate) fn orientation_from_av_frame(frame: &ffmpeg_sys_next::AVFrame) -> FrameOrientation {
+    use ffmpeg_sys_next::*;
+    let out = FrameOrientation::default();
+    // SAFETY: `av_frame_get_side_data` only reads the frame's side-data
+    // list; the matrix pointer stays inside the returned entry while the
+    // frame outlives this call.
+    unsafe {
+        let sd = av_frame_get_side_data(
+            frame as *const AVFrame,
+            AVFrameSideDataType::AV_FRAME_DATA_DISPLAYMATRIX,
+        );
+        if sd.is_null() {
+            return out;
+        }
+        let m = (*sd).data as *const i32;
+        if m.is_null() {
+            return out;
+        }
+        let flip_vertical = (*m.offset(0) as i64) * (*m.offset(4) as i64)
+            - (*m.offset(1) as i64) * (*m.offset(3) as i64)
+            < 0;
+        let angle = av_display_rotation_get(m);
+        if angle.is_nan() {
+            return out;
+        }
+        let rotation_degrees = (((-(angle as i32)) % 360) + 360) % 360;
+        FrameOrientation {
+            rotation_degrees,
+            flip_vertical,
+        }
+    }
+}
+
 /// Convert an `AVRational` to a u16 scaled by 50000 (SMPTE ST 2086 convention).
 #[cfg(feature = "ffmpeg")]
 #[inline]
@@ -586,6 +707,166 @@ fn rational_to_u16_50k(r: ffmpeg_sys_next::AVRational) -> u16 {
     }
     let scaled = (r.num as i64 * 50_000) / r.den as i64;
     scaled.clamp(0, u16::MAX as i64) as u16
+}
+
+// ── Crop + orientation tests (headless) ───────────────────────────────────────
+
+#[cfg(test)]
+mod crop_rect_tests {
+    use super::*;
+
+    #[test]
+    fn zero_crop_is_full_frame() {
+        let c = CropRect::default();
+        assert_eq!(c.rect(1920, 1088), Some((0, 0, 1920, 1088)));
+    }
+
+    #[test]
+    fn h264_coded_1088_to_visible_1080() {
+        // H.264 pads height to a 16-row multiple: 1080 lines visible plus
+        // 8 cropped rows at the bottom (mpv `mp_image.c:1112-1115` shape).
+        let c = CropRect { left: 0, top: 0, right: 0, bottom: 8 };
+        assert_eq!(c.rect(1920, 1088), Some((0, 0, 1920, 1080)));
+    }
+
+    #[test]
+    fn all_edges_shrink_rect() {
+        let c = CropRect { left: 2, top: 4, right: 6, bottom: 8 };
+        assert_eq!(c.rect(100, 80), Some((2, 4, 94, 72)));
+    }
+
+    #[test]
+    fn incoherent_insets_yield_none() {
+        // Right inset eats the whole width.
+        let c = CropRect { left: 0, top: 0, right: 100, bottom: 0 };
+        assert_eq!(c.rect(100, 80), None);
+        // Left meets the pulled-in right edge (empty rect).
+        let c = CropRect { left: 94, top: 0, right: 6, bottom: 0 };
+        assert_eq!(c.rect(100, 80), None);
+        // Insets exceed the frame (underflow).
+        let c = CropRect { left: 0, top: 0, right: 0, bottom: 81 };
+        assert_eq!(c.rect(100, 80), None);
+    }
+
+    #[test]
+    fn orientation_default_is_identity() {
+        let o = FrameOrientation::default();
+        assert_eq!(o.rotation_degrees, 0);
+        assert!(!o.flip_vertical);
+    }
+}
+
+/// FFmpeg-gated: crop + orientation extraction from synthetic `AVFrame`s.
+#[cfg(all(test, feature = "ffmpeg"))]
+mod geometry_extract_tests {
+    use super::*;
+
+    /// Fresh writable `AVFrame` with the given dimensions. No pixel data is
+    /// touched: geometry extraction reads only metadata fields.
+    unsafe fn bare_av_frame(w: i32, h: i32) -> *mut ffmpeg_sys_next::AVFrame {
+        use ffmpeg_sys_next::*;
+        // SAFETY: fresh `av_frame_alloc` output owned by the caller.
+        unsafe {
+            let f = av_frame_alloc();
+            assert!(!f.is_null(), "av_frame_alloc failed (OOM)");
+            (*f).width = w;
+            (*f).height = h;
+            f
+        }
+    }
+
+    #[test]
+    fn crop_insets_read_verbatim() {
+        // SAFETY: `f` is freed at the end of this test.
+        unsafe {
+            let f = bare_av_frame(1920, 1088);
+            (*f).crop_left = 0;
+            (*f).crop_top = 0;
+            (*f).crop_right = 0;
+            (*f).crop_bottom = 8;
+            let c = crop_from_av_frame(&*f);
+            assert_eq!(
+                c,
+                CropRect { left: 0, top: 0, right: 0, bottom: 8 }
+            );
+            assert_eq!(c.rect(1920, 1088), Some((0, 0, 1920, 1080)));
+            ffmpeg_sys_next::av_frame_free(&mut (f as *mut _));
+        }
+    }
+
+    #[test]
+    fn missing_crop_is_zero() {
+        // SAFETY: `f` is freed at the end of this test.
+        unsafe {
+            let f = bare_av_frame(64, 48);
+            let c = crop_from_av_frame(&*f);
+            assert_eq!(c, CropRect::default());
+            assert_eq!(c.rect(64, 48), Some((0, 0, 64, 48)));
+            ffmpeg_sys_next::av_frame_free(&mut (f as *mut _));
+        }
+    }
+
+    #[test]
+    fn missing_displaymatrix_is_identity() {
+        // SAFETY: `f` is freed at the end of this test.
+        unsafe {
+            let f = bare_av_frame(64, 48);
+            let o = orientation_from_av_frame(&*f);
+            assert_eq!(o, FrameOrientation::default());
+            ffmpeg_sys_next::av_frame_free(&mut (f as *mut _));
+        }
+    }
+
+    #[test]
+    fn displaymatrix_rotation_maps_like_mpv() {
+        use ffmpeg_sys_next::*;
+        // SAFETY: `f` owns its side data; both free together below.
+        unsafe {
+            let f = bare_av_frame(64, 48);
+            let sd = av_frame_new_side_data(
+                f,
+                AVFrameSideDataType::AV_FRAME_DATA_DISPLAYMATRIX,
+                9 * std::mem::size_of::<i32>() as usize,
+            );
+            assert!(!sd.is_null(), "av_frame_new_side_data failed (OOM)");
+            let m = (*sd).data as *mut i32;
+            // FFmpeg's getter returns the negation of the set angle, and
+            // mpv `mp_image.c:1157-1168` negates again into clockwise
+            // degrees: set(+90) reads back as -90 and reports 90.
+            av_display_rotation_set(m, 90.0);
+            let o = orientation_from_av_frame(&*f);
+            assert_eq!(o.rotation_degrees, 90);
+            assert!(!o.flip_vertical);
+            // The negation direction pins the mpv mapping: set(-90)
+            // reports 270, not -90.
+            av_display_rotation_set(m, -90.0);
+            let o = orientation_from_av_frame(&*f);
+            assert_eq!(o.rotation_degrees, 270);
+            assert!(!o.flip_vertical);
+            av_frame_free(&mut (f as *mut _));
+        }
+    }
+
+    #[test]
+    fn displaymatrix_identity_maps_to_zero() {
+        use ffmpeg_sys_next::*;
+        // SAFETY: same ownership as above.
+        unsafe {
+            let f = bare_av_frame(64, 48);
+            let sd = av_frame_new_side_data(
+                f,
+                AVFrameSideDataType::AV_FRAME_DATA_DISPLAYMATRIX,
+                9 * std::mem::size_of::<i32>() as usize,
+            );
+            assert!(!sd.is_null(), "av_frame_new_side_data failed (OOM)");
+            let m = (*sd).data as *mut i32;
+            av_display_rotation_set(m, 0.0);
+            let o = orientation_from_av_frame(&*f);
+            assert_eq!(o.rotation_degrees, 0);
+            assert!(!o.flip_vertical);
+            av_frame_free(&mut (f as *mut _));
+        }
+    }
 }
 
 // ── CpuFrame tests (§10.1: layout math) ───────────────────────────────────────
