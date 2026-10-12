@@ -40,6 +40,18 @@ pub const VULKAN_REQUIRED_API_VERSION: u32 = (1 << 22) | (1 << 12);
 pub const VULKAN_REQUIRED_INSTANCE_EXTENSIONS: &[&str] =
     &["VK_KHR_get_physical_device_properties2"];
 
+/// Device extensions the engine enables on Windows only (D3D11VA→Vulkan
+/// NT-handle import row, `interop/src/windows_d3d11va_vulkan.rs`).
+///
+/// Kept separate from [`VULKAN_REQUIRED_DEVICE_EXTENSIONS`] (which must stay
+/// satisfiable on Linux drivers): requesting a win32 extension on Linux
+/// would fail device creation. The FFI requirements query serves both
+/// tables; the loader + accessor land with the first caller that needs a
+/// win32 function-table call (the import path uses core allocation entry
+/// points only, so none is needed yet).
+pub const VULKAN_REQUIRED_DEVICE_EXTENSIONS_WINDOWS: &[&str] =
+    &["VK_KHR_external_memory_win32"];
+
 /// Device extensions the engine always enables (decode/import path).
 pub const VULKAN_REQUIRED_DEVICE_EXTENSIONS: &[&str] = &[
     "VK_KHR_external_memory",
@@ -78,6 +90,11 @@ mod ext_names {
         c"VK_KHR_external_memory";
     pub const KHR_GET_MEMORY_REQUIREMENTS2: &std::ffi::CStr =
         c"VK_KHR_get_memory_requirements2";
+    // Windows-only NT-handle import row (requested under
+    // `cfg(target_os = "windows")` in `create`).
+    #[cfg(target_os = "windows")]
+    pub const KHR_EXTERNAL_MEMORY_WIN32: &std::ffi::CStr =
+        c"VK_KHR_external_memory_win32";
 }
 
 // ── QueueFamilies ─────────────────────────────────────────────────────────────
@@ -200,6 +217,10 @@ impl VulkanDevice {
                 ext_names::KHR_GET_MEMORY_REQUIREMENTS2,
                 ext_names::KHR_IMAGE_FORMAT_LIST,
                 ext_names::KHR_SAMPLER_YCBCR_CONVERSION,
+                // Windows-only NT-handle import row (never requested on
+                // Linux — the extension does not exist there).
+                #[cfg(target_os = "windows")]
+                ext_names::KHR_EXTERNAL_MEMORY_WIN32,
             ];
 
             let (physical_device, queue_families) =
@@ -551,14 +572,20 @@ mod requirement_tests {
                 "device table must list {ext}"
             );
         }
+        // The Windows-only table stays satisfiable on Linux (positive-side
+        // pin, docs/20 §3.3 rule): exactly the NT import extension, nothing
+        // that would break Linux device creation if merged by mistake.
+        assert_eq!(
+            VULKAN_REQUIRED_DEVICE_EXTENSIONS_WINDOWS,
+            &["VK_KHR_external_memory_win32"]
+        );
     }
 
     /// The `&str` tables must spell exactly what the loader requests.
     /// Compiles only with the `vulkan` feature (needs `ash` + `ext_names`).
     #[cfg(feature = "vulkan")]
     #[test]
-    fn required_tables_match_loader_names() {
-        assert_eq!(
+    fn required_tables_match_loader_names() {        assert_eq!(
             VULKAN_REQUIRED_API_VERSION,
             ash::vk::API_VERSION_1_1,
             "requested api_version is Vulkan 1.1"
@@ -582,6 +609,18 @@ mod requirement_tests {
                 spells(ext_names::KHR_IMAGE_FORMAT_LIST),
                 spells(ext_names::KHR_SAMPLER_YCBCR_CONVERSION),
             ],
+        );
+    }
+
+    /// Windows-only table spells the loader name (msvc check + box runs).
+    #[cfg(all(feature = "vulkan", target_os = "windows"))]
+    #[test]
+    fn windows_table_matches_loader_name() {
+        assert_eq!(
+            VULKAN_REQUIRED_DEVICE_EXTENSIONS_WINDOWS.to_vec(),
+            vec![ext_names::KHR_EXTERNAL_MEMORY_WIN32
+                .to_str()
+                .expect("valid UTF-8")],
         );
     }
 }

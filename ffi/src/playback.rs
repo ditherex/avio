@@ -591,18 +591,73 @@ impl Renderer {
         ))
     }
 
-    /// Software frames pass through without GPU upload. The `native_handle`
-    /// points at a CPU-side payload describing the frame — not a GPU texture —
-    /// until the CPU→GPU upload lands with the software-Vulkan step (Step 3 of
-    /// docs/05-next-steps.md). This keeps the queue/acquire/release plumbing
-    /// testable headlessly.
+    /// Software frames: Tier-2 upload when the render stack is present,
+    /// CPU passthrough otherwise.
+    ///
+    /// With `linux-vaapi-vulkan` + `libplacebo` (which implies
+    /// `engine-decode/ffmpeg`, so [`HwFrame::to_cpu_frame`] exists) and an
+    /// attached pipeline, the software bytes are materialised to a
+    /// [`CpuFrame`](engine_decode::CpuFrame) and run through the shared
+    /// [`RenderPipeline::render_software_upload`](engine_render::RenderPipeline::render_software_upload)
+    /// tail — the same entry point as the Tier-1 per-frame fallback in
+    /// [`render_vaapi`](Self::render_vaapi) (docs/14 §6: Tier 1 and Tier 2
+    /// differ only in where the bytes came from). The resulting `VkImage`
+    /// rides in the [`OutputFrame`] exactly like a VAAPI render.
+    ///
+    /// Without the render stack (stub builds, or no `engine_init_renderer`
+    /// yet — including every headless harness), the frame passes through
+    /// with a CPU-side payload: `native_handle` is NOT a GPU texture until
+    /// the upload lands (Step 3 of docs/05-next-steps.md). This keeps the
+    /// queue/acquire/release plumbing testable headlessly. A `to_cpu_frame`
+    /// failure (non-NV12/P010 software format, no live AVFrame) also falls
+    /// back to passthrough — `tracing::debug`, never a second warning.
     fn render_software(&mut self, frame: HwFrame) -> Result<OutputFrame, EngineError> {
+        #[cfg(all(feature = "linux-vaapi-vulkan", feature = "libplacebo"))]
+        if let Some(pipeline) = self.pipeline.as_mut() {
+            match frame.to_cpu_frame() {
+                Ok(cpu) => {
+                    let params = engine_render::RenderParams {
+                        output_width: frame.width,
+                        output_height: frame.height,
+                        color: frame.color_metadata.clone(),
+                        hdr_tonemapping: false,
+                        deband: true,
+                        scale_filter: String::new(),
+                    };
+                    let out = pipeline
+                        .pipeline
+                        .render_software_upload(&cpu, &params)
+                        .map_err(|e| EngineError::GpuError {
+                            backend: "render".into(),
+                            msg: e.to_string(),
+                        })?;
+                    return Ok(OutputFrame {
+                        native_handle: out.vk_image as *mut c_void,
+                        width: out.width,
+                        height: out.height,
+                        pts_seconds: frame.pts_seconds(),
+                        color: frame.color_metadata.clone(),
+                        crop: frame.crop,
+                        orientation: frame.orientation,
+                        d3d_frame: None,
+                        recycle_drop: Some(Box::new(move || drop(out))),
+                    });
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        error = %e,
+                        "software to_cpu_frame failed; falling back to CPU passthrough"
+                    );
+                }
+            }
+        }
+
         if !self.warned_software {
             self.warned_software = true;
             tracing::warn!(
                 w = frame.width,
                 h = frame.height,
-                "software frame passthrough: CPU→GPU upload not yet implemented"
+                "software frame CPU passthrough (no render pipeline — call engine_init_renderer for GPU upload)"
             );
         }
 
@@ -1566,6 +1621,31 @@ mod tests {
         let third = q.pop().unwrap();
         assert_eq!(third.pts_seconds, 4.0);
         assert!(q.pop().is_none());
+    }
+
+    /// Without an attached pipeline `render_software` keeps the legacy CPU
+    /// passthrough: queue/acquire/release stay testable headlessly. In
+    /// full-feature builds the `to_cpu_frame` attempt on this synthetic
+    /// frame fails (no live AVFrame guard) and falls back to the same
+    /// passthrough — one contract on every config.
+    #[test]
+    fn render_software_passthrough_without_pipeline() {
+        let mut renderer = Renderer::new();
+        assert!(!renderer.warned_software);
+        let out = renderer
+            .render_software(synth_frame(3))
+            .expect("passthrough must succeed");
+        assert!(renderer.warned_software);
+        assert!(!out.native_handle.is_null());
+        assert_eq!((out.width, out.height), (64, 48));
+        assert_eq!(out.pts_seconds, 3.0 * 40_000.0 / 1_000_000.0);
+        assert!(out.d3d_frame.is_none());
+        assert!(out.recycle_drop.is_some());
+        // Second frame: warned-once stays silent but still passes through.
+        let out2 = renderer
+            .render_software(synth_frame(4))
+            .expect("passthrough must succeed");
+        assert_eq!(out2.pts_seconds, 4.0 * 40_000.0 / 1_000_000.0);
     }
 
     /// The frame-channel bound feeds the D3D11VA pool formula: changing one

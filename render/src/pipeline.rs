@@ -35,13 +35,18 @@ use std::ffi::c_void;
 /// `AV_PIX_FMT_NV12` (`libavutil/pixfmt.h`): 8-bit 4:2:0, Y + interleaved UV.
 pub const AV_PIX_FMT_NV12: i32 = 23;
 /// Native-endian `AV_PIX_FMT_P010`: 10-bit-in-16 4:2:0, Y + interleaved UV
-/// (P010LE = 163 on little-endian, P010BE = 164 on big-endian).
+/// (P010LE = 158 on little-endian, P010BE = 159 on big-endian — measured
+/// against the linked FFmpeg 7.1.1 `libavutil/pixfmt.h` with a throwaway
+/// `cc` probe: `P010LE=158 P010BE=159`. Must stay in agreement with
+/// `engine_decode::CpuFrame::PIX_FMT_P010` (158); a previous 163/164
+/// spelling silently rejected every real P010 frame here while the
+/// crate's own tests stayed green (both sides used the same const).
 #[cfg(target_endian = "little")]
-pub const AV_PIX_FMT_P010: i32 = 163;
+pub const AV_PIX_FMT_P010: i32 = 158;
 /// Native-endian `AV_PIX_FMT_P010`: 10-bit-in-16 4:2:0, Y + interleaved UV
-/// (P010LE = 163 on little-endian, P010BE = 164 on big-endian).
+/// (P010LE = 158 on little-endian, P010BE = 159 on big-endian — see above).
 #[cfg(target_endian = "big")]
-pub const AV_PIX_FMT_P010: i32 = 164;
+pub const AV_PIX_FMT_P010: i32 = 159;
 
 /// `VK_FORMAT_G8_B8R8_2PLANE_420_UNORM` — the NV12 2-plane YUV format.
 ///
@@ -682,6 +687,15 @@ mod tests {
 
     use super::*;
 
+    /// The render-side `AV_PIX_FMT_*` literals must agree with the canonical
+    /// decode-side carrier (`CpuFrame::PIX_FMT_*`, header-verified): a
+    /// skewed literal passes every self-consistent test here yet rejects
+    /// real frames at the gate (P010 was 163/164 vs the true 158/159).
+    #[test]
+    fn pixfmt_literals_match_decode_carrier() {
+        assert_eq!(AV_PIX_FMT_NV12, CpuFrame::PIX_FMT_NV12);
+        assert_eq!(AV_PIX_FMT_P010, CpuFrame::PIX_FMT_P010);
+    }
     /// Synthetic NV12 frame, `w`×`h`, with `pad` extra bytes per row and a
     /// marker byte per row (`first w bytes of row r == r`, padding `0xFF`).
     fn nv12_frame(w: u32, h: u32, pad: usize) -> CpuFrame {

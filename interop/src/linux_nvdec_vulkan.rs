@@ -34,6 +34,13 @@ use engine_decode::hw_frame::{CpuFrame, HwFrame, HwSurfaceHandle};
 use engine_gpu_vulkan::VulkanDevice;
 
 /// Import an NVDEC surface into Vulkan via CUDA external memory (zero-copy).
+///
+/// The `Nvdec` handle carries only the luma `CUdeviceptr`; chroma pointer,
+/// pitches, format, and context are decode-owned (see [`NvdecReadbackLayout`]
+/// and the Tier-1 readback §3 precedent). This entry validates what it can
+/// (handle kind, dims) and fails closed naming
+/// [`import_nvdec_to_vulkan_with_layout`] — it never guesses pitches.
+#[cfg(all(feature = "linux-nvdec-vulkan", target_os = "linux"))]
 pub fn import_nvdec_to_vulkan(
     frame: &HwFrame,
     device: &VulkanDevice,
@@ -50,17 +57,647 @@ pub fn import_nvdec_to_vulkan(
         "importing NVDEC surface into Vulkan via CUDA ext memory"
     );
 
-    // ── Step 1: cuMemGetHandleForAddressRange (CUDA 11.1+) ────────────────
-    // TODO(Phase 5 / NVDEC fast path):
-    //   cuMemGetHandleForAddressRange → HANDLE (Windows) or fd (Linux POSIX fd)
-    //   VkImportMemoryFdInfoKHR / VkImportMemoryWin32HandleInfoKHR
-
-    let _ = (cu_device_ptr, device);
-
-    Err(InteropError::NotBuilt(
-        "linux_nvdec_vulkan not yet implemented".into(),
+    let _ = device;
+    validate_nvdec_dims(frame.width, frame.height)?;
+    Err(InteropError::Other(
+        "NVDEC import: plane layout unavailable (need decode-provided chroma \
+         device pointer, device pitches, pixel format, and CUDA context); call \
+         import_nvdec_to_vulkan_with_layout"
+            .into(),
     ))
 }
+
+/// Stub for non-Linux / non-feature builds (mirrors the readback stub).
+#[cfg(not(all(feature = "linux-nvdec-vulkan", target_os = "linux")))]
+pub fn import_nvdec_to_vulkan(
+    frame: &HwFrame,
+    device: &VulkanDevice,
+) -> Result<engine_gpu_vulkan::VulkanFrame, InteropError> {
+    let _ = (frame, device);
+    Err(InteropError::NotBuilt(
+        "import_nvdec_to_vulkan requires feature 'linux-nvdec-vulkan' on Linux".into(),
+    ))
+}
+
+// ── Tier-0 import core (Linux + feature; HW-gated past the gates) ─────────────
+//
+// Sequence per plane (mpv `cuda_ext_vk_init` + `mapper_map`):
+// Vulkan exportable image (LINEAR modifier, explicit layouts) → export fd
+// → dup (CUDA consumes the dup; the original rides into the `VulkanFrame`)
+// → `cuImportExternalMemory` → `cuExternalMemoryGetMappedMipmappedArray` +
+// `cuMipmappedArrayGetLevel` → sync `cuMemcpy2D` device→array →
+// `cuDestroyExternalMemory` → pop always (mpv `eret`).
+
+// ── CUDA external-memory ABI shapes ──────────────────────────────────────────
+//
+// Stable driver ABI (`cuda.h`, same rationale as the `CUDA_MEMCPY2D` shapes
+// above). Derived from the `cuda_ext_vk_init` designated initializers
+// (`hwdec_cuda_vk.c:97-148`) + the Driver API reference; the `*_pins` test
+// guards our spelling, the NVIDIA box proves the driver agrees.
+
+/// `CUexternalMemoryHandleType` (`cuda.h`): OPAQUE_FD only in v1.
+#[cfg(all(target_os = "linux", any(test, feature = "linux-nvdec-vulkan")))]
+const CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD: i32 = 1;
+
+/// `CUarray_format` (`cuda.h`): 1/2 bytes per component (mpv `:115-126`).
+#[cfg(all(target_os = "linux", any(test, feature = "linux-nvdec-vulkan")))]
+const CU_AD_FORMAT_UNSIGNED_INT8: u32 = 0x01;
+#[cfg(all(target_os = "linux", any(test, feature = "linux-nvdec-vulkan")))]
+const CU_AD_FORMAT_UNSIGNED_INT16: u32 = 0x02;
+
+/// `CUexternalMemory` — opaque handle, carried as `*mut c_void`.
+#[cfg(all(target_os = "linux", any(test, feature = "linux-nvdec-vulkan")))]
+type CuExternalMemory = *mut std::ffi::c_void;
+
+/// `CUmipmappedArray` / `CUarray` — opaque handles.
+#[cfg(all(target_os = "linux", any(test, feature = "linux-nvdec-vulkan")))]
+type CuMipmappedArray = *mut std::ffi::c_void;
+#[cfg(all(target_os = "linux", any(test, feature = "linux-nvdec-vulkan")))]
+type CuArray = *mut std::ffi::c_void;
+
+/// `CUDA_EXTERNAL_MEMORY_HANDLE_DESC` (`cuda.h`): type + handle union +
+/// size + flags + reserved. The union's widest member is the win32
+/// `{handle, name}` pair (16 B); `fd` occupies the low 4 bytes (LE).
+#[cfg(all(target_os = "linux", any(test, feature = "linux-nvdec-vulkan")))]
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct CudaExternalMemoryHandleDesc {
+    ty: i32,
+    _pad0: u32,
+    handle: [u64; 2],
+    size: u64,
+    flags: u32,
+    reserved: [u32; 16],
+}
+
+/// `CUDA_ARRAY3D_DESCRIPTOR` (`cuda.h`): extent + format + channels + flags.
+#[cfg(all(target_os = "linux", any(test, feature = "linux-nvdec-vulkan")))]
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct CudaArray3dDesc {
+    width: usize,
+    height: usize,
+    depth: usize,
+    format: u32,
+    num_channels: u32,
+    flags: u32,
+}
+
+/// `CUDA_EXTERNAL_MEMORY_MIPMAPPED_ARRAY_DESC` (`cuda.h`): offset +
+/// array descriptor + single level + reserved.
+#[cfg(all(target_os = "linux", any(test, feature = "linux-nvdec-vulkan")))]
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct CudaExternalMemoryMipmappedArrayDesc {
+    offset: u64,
+    array_desc: CudaArray3dDesc,
+    num_levels: u32,
+    reserved: [u32; 16],
+}
+
+// ── Import-only CUDA loader (dlopen, no link-time -lcuda) ────────────────────
+//
+// Separate from `CudaFns` (readback) so the readback `load` never newly
+// requires import symbols on old drivers: each arm loads only its own set.
+
+/// Resolved import-path entry points (mpv `hwdec_cuda_vk.c` usage set).
+#[cfg(all(feature = "linux-nvdec-vulkan", target_os = "linux"))]
+struct CudaImportFns {
+    _lib: *mut std::ffi::c_void,
+    cu_import_external_memory:
+        unsafe extern "C" fn(*mut CuExternalMemory, *const CudaExternalMemoryHandleDesc) -> CuResult,
+    cu_get_mapped_mipmapped_array:
+        unsafe extern "C" fn(*mut CuMipmappedArray, CuExternalMemory, *const CudaExternalMemoryMipmappedArrayDesc) -> CuResult,
+    cu_mipmapped_array_get_level:
+        unsafe extern "C" fn(*mut CuArray, CuMipmappedArray, u32) -> CuResult,
+    cu_destroy_external_memory: unsafe extern "C" fn(CuExternalMemory) -> CuResult,
+    cu_err_name: unsafe extern "C" fn(CuResult, *mut *const std::os::raw::c_char) -> CuResult,
+    cu_err_string: unsafe extern "C" fn(CuResult, *mut *const std::os::raw::c_char) -> CuResult,
+}
+
+// SAFETY: same rationale as `CudaFns` (synchronous render-thread calls only).
+#[cfg(all(feature = "linux-nvdec-vulkan", target_os = "linux"))]
+unsafe impl Send for CudaImportFns {}
+#[cfg(all(feature = "linux-nvdec-vulkan", target_os = "linux"))]
+unsafe impl Sync for CudaImportFns {}
+
+#[cfg(all(feature = "linux-nvdec-vulkan", target_os = "linux"))]
+impl Drop for CudaImportFns {
+    fn drop(&mut self) {
+        if !self._lib.is_null() {
+            // SAFETY: handle came from our own `dlopen`.
+            unsafe {
+                dl::dlclose(self._lib);
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "linux-nvdec-vulkan", target_os = "linux"))]
+impl CudaImportFns {
+    /// `dlopen("libcuda.so.1")` + `dlsym` the import set. Missing
+    /// driver/library/symbol → `Other` (box gate, never a build break).
+    fn load() -> Result<Self, InteropError> {
+        // SAFETY: NUL-terminated literals; null returns checked before use.
+        unsafe {
+            let mut lib: *mut std::ffi::c_void = std::ptr::null_mut();
+            for soname in [c"libcuda.so.1", c"libcuda.so"] {
+                lib = dl::dlopen(soname.as_ptr(), dl::RTLD_NOW);
+                if !lib.is_null() {
+                    break;
+                }
+            }
+            if lib.is_null() {
+                return Err(InteropError::Other(
+                    "NVDEC import: libcuda.so.1 not loadable (no NVIDIA driver on this box)"
+                        .into(),
+                ));
+            }
+            macro_rules! sym {
+                ($name:expr) => {{
+                    let p = dl::dlsym(lib, ($name).as_ptr());
+                    if p.is_null() {
+                        dl::dlclose(lib);
+                        return Err(InteropError::Other(format!(
+                            "NVDEC import: libcuda missing symbol {}",
+                            ($name).to_string_lossy()
+                        )));
+                    }
+                    p
+                }};
+            }
+            Ok(Self {
+                _lib: lib,
+                cu_import_external_memory: std::mem::transmute(sym!(c"cuImportExternalMemory")),
+                cu_get_mapped_mipmapped_array: std::mem::transmute(sym!(
+                    c"cuExternalMemoryGetMappedMipmappedArray"
+                )),
+                cu_mipmapped_array_get_level: std::mem::transmute(sym!(c"cuMipmappedArrayGetLevel")),
+                cu_destroy_external_memory: std::mem::transmute(sym!(c"cuDestroyExternalMemory")),
+                cu_err_name: std::mem::transmute(sym!(c"cuGetErrorName")),
+                cu_err_string: std::mem::transmute(sym!(c"cuGetErrorString")),
+            })
+        }
+    }
+
+    /// Best-effort `CUresult` → message (mpv `check_cu` shape; mirrors
+    /// `CudaFns::describe`, kept separate so neither loader depends on the
+    /// other's symbol set).
+    fn describe(&self, code: CuResult) -> String {
+        // SAFETY: null-checked before `CStr::from_ptr`, as in `CudaFns`.
+        unsafe {
+            let mut ptr: *const std::os::raw::c_char = std::ptr::null();
+            if (self.cu_err_string)(code, &mut ptr) == CUDA_SUCCESS && !ptr.is_null() {
+                let s = std::ffi::CStr::from_ptr(ptr).to_string_lossy();
+                if !s.is_empty() {
+                    return format!("CUDA error {code}: {s}");
+                }
+            }
+            let mut ptr: *const std::os::raw::c_char = std::ptr::null();
+            if (self.cu_err_name)(code, &mut ptr) == CUDA_SUCCESS && !ptr.is_null() {
+                let s = std::ffi::CStr::from_ptr(ptr).to_string_lossy();
+                if !s.is_empty() {
+                    return format!("CUDA error {code} ({s})");
+                }
+            }
+            format!("CUDA error {code}")
+        }
+    }
+}
+
+// ── Exportable Vulkan image (LINEAR modifier, OPAQUE_FD export) ──────────────
+
+/// `DRM_FORMAT_MODIFIER_LINEAR` (`drm_fourcc.h`): zero — well-defined
+/// linear layout, plane offsets chosen at creation (unlike OPTIMAL, whose
+/// layout is opaque and unqueryable).
+#[cfg(all(feature = "linux-nvdec-vulkan", target_os = "linux"))]
+const DRM_FORMAT_MODIFIER_LINEAR: u64 = 0;
+
+/// Created exportable image + memory + exported fd (owned).
+///
+/// The fd moves into the `VulkanFrame` on success; on error the guard below
+/// tears everything down.
+#[cfg(all(feature = "linux-nvdec-vulkan", target_os = "linux"))]
+struct ExportableImage {
+    image: ash::vk::Image,
+    memory: ash::vk::DeviceMemory,
+    export_fd: std::os::unix::io::OwnedFd,
+}
+
+/// Partial-allocation teardown for the exportable image.
+#[cfg(all(feature = "linux-nvdec-vulkan", target_os = "linux"))]
+struct ExportGuard<'a> {
+    device: &'a ash::Device,
+    image: Option<ash::vk::Image>,
+    memory: Option<ash::vk::DeviceMemory>,
+    fd: Option<std::os::unix::io::OwnedFd>,
+}
+
+#[cfg(all(feature = "linux-nvdec-vulkan", target_os = "linux"))]
+impl Drop for ExportGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: handles created on `device` by the exportable-image path
+        // and live exactly when their Option is `Some`. The fd (never
+        // consumed by CUDA on a failure path) closes via `OwnedFd` drop.
+        unsafe {
+            drop(self.fd.take());
+            if let Some(mem) = self.memory.take() {
+                self.device.free_memory(mem, None);
+            }
+            if let Some(image) = self.image.take() {
+                self.device.destroy_image(image, None);
+            }
+        }
+    }
+}
+
+/// Allocate failure (before any Vulkan object exists) still needs no guard;
+/// this builds the image + exportable memory + exported fd in one fallible
+/// scope with the guard above.
+#[cfg(all(feature = "linux-nvdec-vulkan", target_os = "linux"))]
+fn create_exportable_image(
+    device: &VulkanDevice,
+    width: u32,
+    height: u32,
+    vk_format: ash::vk::Format,
+    row_bytes: usize,
+) -> Result<ExportableImage, InteropError> {
+    use ash::vk;
+    use std::os::unix::io::FromRawFd as _;
+
+    let d = device.raw();
+    let luma_size = (row_bytes as u64) * (height as u64);
+    let chroma_size = (row_bytes as u64) * (height as u64 / 2);
+
+    let plane_layouts = vec![
+        vk::SubresourceLayout {
+            offset: 0,
+            size: luma_size,
+            row_pitch: row_bytes as u64,
+            array_pitch: 0,
+            depth_pitch: 0,
+        },
+        vk::SubresourceLayout {
+            offset: luma_size,
+            size: chroma_size,
+            row_pitch: row_bytes as u64,
+            array_pitch: 0,
+            depth_pitch: 0,
+        },
+    ];
+    let mut ext_mem_ci = vk::ExternalMemoryImageCreateInfo::default()
+        .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+    let mut mod_ci = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
+        .drm_format_modifier(DRM_FORMAT_MODIFIER_LINEAR)
+        .plane_layouts(&plane_layouts);
+    let image_ci = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(vk_format)
+        .extent(vk::Extent3D { width, height, depth: 1 })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+        .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED)
+        .push_next(&mut ext_mem_ci)
+        .push_next(&mut mod_ci);
+    // SAFETY: fully initialised create-info, no dangling pNext (both outlive
+    // the call).
+    let image = unsafe {
+        d.create_image(&image_ci, None)
+            .map_err(|e| InteropError::VkExternalMemory(format!("exportable vkCreateImage: {e}")))?
+    };
+    let mut guard = ExportGuard { device: d, image: Some(image), memory: None, fd: None };
+
+    let mem_req = unsafe { d.get_image_memory_requirements(image) };
+    let mem_type = {
+        let props = device.memory_properties();
+        let mut found = None;
+        for i in 0..props.memory_type_count {
+            if mem_req.memory_type_bits & (1 << i) != 0 {
+                found = Some(i);
+                break;
+            }
+        }
+        found.ok_or_else(|| {
+            InteropError::VkExternalMemory("no memory type for exportable image".into())
+        })?
+    };
+    let mut export_alloc = vk::ExportMemoryAllocateInfo::default()
+        .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+    let mut dedicated_alloc = vk::MemoryDedicatedAllocateInfo::default().image(image);
+    let alloc_info = vk::MemoryAllocateInfo::default()
+        .allocation_size(mem_req.size)
+        .memory_type_index(mem_type)
+        .push_next(&mut export_alloc)
+        .push_next(&mut dedicated_alloc);
+    // SAFETY: size/type from the live requirements query.
+    let memory = unsafe {
+        d.allocate_memory(&alloc_info, None).map_err(|e| {
+            InteropError::VkExternalMemory(format!("exportable vkAllocateMemory: {e}"))
+        })?
+    };
+    guard.memory = Some(memory);
+    // SAFETY: fresh image + fresh allocation, offset 0.
+    unsafe {
+        d.bind_image_memory(image, memory, 0)
+            .map_err(|e| InteropError::Vulkan(format!("exportable vkBindImageMemory: {e}")))?;
+    }
+
+    // Export the fd; the caller dups before handing one to CUDA.
+    let get_fd_info = vk::MemoryGetFdInfoKHR::default()
+        .memory(memory)
+        .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+    // SAFETY: allocated above with the OPAQUE_FD export flag.
+    let raw_fd = unsafe {
+        device
+            .ext_external_memory_fd()
+            .get_memory_fd(&get_fd_info)
+            .map_err(|e| InteropError::VkExternalMemory(format!("vkGetMemoryFdKHR: {e}")))?
+    };
+    // SAFETY: `get_memory_fd` returns a fresh owned fd on success.
+    let export_fd = unsafe { std::os::unix::io::OwnedFd::from_raw_fd(raw_fd) };
+    guard.fd = Some(export_fd);
+
+    // Disarm: everything moves out on success.
+    let (image, memory, fd) = (
+        guard.image.take().expect("set above"),
+        guard.memory.take().expect("set above"),
+        guard.fd.take().expect("set above"),
+    );
+    std::mem::forget(guard);
+    Ok(ExportableImage { image, memory, export_fd: fd })
+}
+
+/// Tier-0 import core with explicit decode-provided layout.
+///
+/// Runs synchronously on the render thread (blocking CUDA calls stay here,
+/// §8). Error contract mirrors the readback core: `SurfaceTypeMismatch`
+/// (wrong handle), `UnsupportedFormat` (NV12/P010 or dims gate — fall to
+/// Tier 2), `Other` (CUDA/driver failure — skip the frame).
+#[cfg(all(feature = "linux-nvdec-vulkan", target_os = "linux"))]
+pub fn import_nvdec_to_vulkan_with_layout(
+    frame: &HwFrame,
+    device: &VulkanDevice,
+    layout: &NvdecReadbackLayout,
+) -> Result<engine_gpu_vulkan::VulkanFrame, InteropError> {
+    use ash::vk;
+    use std::os::unix::io::{AsRawFd as _, FromRawFd as _};
+
+    let luma_ptr = match &frame.handle {
+        HwSurfaceHandle::Nvdec { cu_device_ptr } => *cu_device_ptr,
+        other => {
+            return Err(InteropError::SurfaceTypeMismatch {
+                expected: "nvdec".into(),
+                got: format!("{other:?}"),
+            });
+        }
+    };
+    // Pure gates first: bad input never touches the driver or the device
+    // (readback seam discipline).
+    validate_nvdec_dims(frame.width, frame.height)?;
+    let bpp = nvdec_pix_fmt_gate(layout.pix_fmt)?;
+    if luma_ptr == 0 || layout.chroma_device_ptr == 0 {
+        return Err(InteropError::Other(
+            "NVDEC import: null device pointer (fail closed)".into(),
+        ));
+    }
+    let ctx_raw = layout.cuda_context.ok_or_else(|| {
+        InteropError::Other(
+            "NVDEC import: no CUDA context in layout (need the decode \
+             CUcontext for cuCtxPushCurrent; refusing context-less)"
+                .into(),
+        )
+    })?;
+    let row_bytes = frame.width as usize * bpp;
+    for plane in 0..2 {
+        if layout.src_pitches[plane] < row_bytes {
+            return Err(InteropError::Other(format!(
+                "NVDEC import: plane {plane} device pitch narrower than row content {row_bytes}"
+            )));
+        }
+    }
+    let vk_format = match layout.pix_fmt {
+        CpuFrame::PIX_FMT_NV12 => vk::Format::G8_B8R8_2PLANE_420_UNORM,
+        CpuFrame::PIX_FMT_P010 => vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
+        _ => {
+            return Err(InteropError::UnsupportedFormat(format!(
+                "NVDEC import: unsupported pixel format {}",
+                layout.pix_fmt
+            )));
+        }
+    };
+
+    // ── Vulkan: exportable image + fd ─────────────────────────────────────
+    let export = create_exportable_image(device, frame.width, frame.height, vk_format, row_bytes)?;
+    let total_size = (row_bytes as u64) * (frame.height as u64)
+        + (row_bytes as u64) * (frame.height as u64 / 2);
+    // dup: CUDA consumes the imported fd (mpv `:111-112`); the original
+    // rides into the `VulkanFrame` below.
+    // SAFETY: `export.export_fd` is a live owned fd.
+    let dup_fd = unsafe { libc::dup(std::os::unix::io::AsFd::as_fd(&export.export_fd).as_raw_fd()) };
+    if dup_fd < 0 {
+        return Err(InteropError::Other("NVDEC import: dup(export fd) failed".into()));
+    }
+    // SAFETY: `dup` returned a fresh owned fd.
+    let dup_owned = unsafe { std::os::unix::io::OwnedFd::from_raw_fd(dup_fd) };
+
+    // ── CUDA: import + per-plane mapped arrays + copies ──────────────────
+    let cu = CudaFns::load()?;
+    let cu_import = CudaImportFns::load()?;
+    // SAFETY: every driver call below takes validated arguments (nonzero
+    // device pointers, checked pitches, live image/fd, caller context).
+    unsafe {
+        let st = (cu.cu_init)(0);
+        if st != CUDA_SUCCESS {
+            return Err(InteropError::Other(format!(
+                "NVDEC import: cuInit failed: {}",
+                cu.describe(st)
+            )));
+        }
+        let ctx = ctx_raw as CuContext;
+        let st = (cu.cu_ctx_push)(ctx);
+        if st != CUDA_SUCCESS {
+            return Err(InteropError::Other(format!(
+                "NVDEC import: cuCtxPushCurrent failed: {}",
+                cu.describe(st)
+            )));
+        }
+        // Abort on first failure, but ALWAYS destroy the external memory
+        // and pop the context (mpv `eret` pattern).
+        let result: Result<(), InteropError> = (|| {
+            // From here the dup is CUDA-owned: copy the raw value into the
+            // descriptor, then forget the `OwnedFd` (no close — CUDA takes
+            // ownership, mpv `:111-112`).
+            let dup_raw = dup_owned.as_raw_fd();
+            let handle_desc = CudaExternalMemoryHandleDesc {
+                ty: CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD,
+                _pad0: 0,
+                handle: [dup_raw as u64, 0],
+                size: total_size,
+                flags: 0,
+                reserved: [0; 16],
+            };
+            let mut ext_mem: CuExternalMemory = std::ptr::null_mut();
+            let st = (cu_import.cu_import_external_memory)(&mut ext_mem, &handle_desc);
+            if st != CUDA_SUCCESS {
+                return Err(InteropError::Other(format!(
+                    "NVDEC import: cuImportExternalMemory failed: {}",
+                    cu_import.describe(st)
+                )));
+            }
+            std::mem::forget(dup_owned);
+
+            let cu_format = if bpp == 1 {
+                CU_AD_FORMAT_UNSIGNED_INT8
+            } else {
+                CU_AD_FORMAT_UNSIGNED_INT16
+            };
+            let src_ptrs = [luma_ptr, layout.chroma_device_ptr];
+            let mut first_err: Option<InteropError> = None;
+            for plane in 0..2 {
+                if first_err.is_some() {
+                    break;
+                }
+                let (pw, ph) = if plane == 0 {
+                    (frame.width as usize, frame.height as usize)
+                } else {
+                    (frame.width as usize, frame.height as usize / 2)
+                };
+                let channels = if plane == 0 { 1 } else { 2 };
+                let mip_desc = CudaExternalMemoryMipmappedArrayDesc {
+                    offset: if plane == 0 {
+                        0
+                    } else {
+                        row_bytes as u64 * frame.height as u64
+                    },
+                    array_desc: CudaArray3dDesc {
+                        width: pw,
+                        height: ph,
+                        depth: 0,
+                        format: cu_format,
+                        num_channels: channels,
+                        flags: 0,
+                    },
+                    num_levels: 1,
+                    reserved: [0; 16],
+                };
+                let mut mma: CuMipmappedArray = std::ptr::null_mut();
+                let st = (cu_import.cu_get_mapped_mipmapped_array)(&mut mma, ext_mem, &mip_desc);
+                if st != CUDA_SUCCESS {
+                    first_err = Some(InteropError::Other(format!(
+                        "NVDEC import: plane {plane} GetMappedMipmappedArray failed: {}",
+                        cu_import.describe(st)
+                    )));
+                    break;
+                }
+                let mut arr: CuArray = std::ptr::null_mut();
+                let st = (cu_import.cu_mipmapped_array_get_level)(&mut arr, mma, 0);
+                if st != CUDA_SUCCESS {
+                    first_err = Some(InteropError::Other(format!(
+                        "NVDEC import: plane {plane} MipmappedArrayGetLevel failed: {}",
+                        cu_import.describe(st)
+                    )));
+                    break;
+                }
+                // Sync device→array copy (mpv `mapper_map`; v1 sync, async
+                // + stream-sync deferred exactly like the readback arm).
+                let cpy = CudaMemcpy2D {
+                    src_x_in_bytes: 0,
+                    src_y: 0,
+                    src_memory_type: CU_MEMORYTYPE_DEVICE,
+                    _src_pad: 0,
+                    src_host: std::ptr::null(),
+                    src_device: src_ptrs[plane],
+                    src_array: std::ptr::null(),
+                    src_pitch: layout.src_pitches[plane],
+                    dst_x_in_bytes: 0,
+                    dst_y: 0,
+                    dst_memory_type: CU_MEMORYTYPE_ARRAY,
+                    _dst_pad: 0,
+                    dst_host: std::ptr::null_mut(),
+                    dst_device: 0,
+                    dst_array: arr,
+                    dst_pitch: 0,
+                    width_in_bytes: pw * bpp,
+                    height: ph,
+                };
+                let st = (cu.cu_memcpy_2d)(&cpy);
+                if st != CUDA_SUCCESS {
+                    first_err = Some(InteropError::Other(format!(
+                        "NVDEC import: plane {plane} cuMemcpy2D failed: {}",
+                        cu.describe(st)
+                    )));
+                }
+            }
+            let destroy_st = (cu_import.cu_destroy_external_memory)(ext_mem);
+            if let Some(e) = first_err {
+                return Err(e);
+            }
+            if destroy_st != CUDA_SUCCESS {
+                return Err(InteropError::Other(format!(
+                    "NVDEC import: cuDestroyExternalMemory failed: {}",
+                    cu_import.describe(destroy_st)
+                )));
+            }
+            Ok(())
+        })();
+        let mut dummy: CuContext = std::ptr::null_mut();
+        let pop_st = (cu.cu_ctx_pop)(&mut dummy);
+        if let Err(e) = result {
+            return Err(e);
+        }
+        if pop_st != CUDA_SUCCESS {
+            return Err(InteropError::Other(format!(
+                "NVDEC import: cuCtxPopCurrent failed: {}",
+                cu.describe(pop_st)
+            )));
+        }
+    }
+
+    Ok(engine_gpu_vulkan::VulkanFrame::new_dma_buf_import(
+        device.raw().clone(),
+        export.image,
+        export.memory,
+        export.export_fd,
+        frame.width,
+        frame.height,
+        vk_format,
+    ))
+}
+
+/// Stub for non-Linux / non-feature builds (mirrors the readback stub).
+#[cfg(not(all(feature = "linux-nvdec-vulkan", target_os = "linux")))]
+pub fn import_nvdec_to_vulkan_with_layout(
+    frame: &HwFrame,
+    device: &VulkanDevice,
+    layout: &NvdecReadbackLayout,
+) -> Result<engine_gpu_vulkan::VulkanFrame, InteropError> {
+    let _ = (frame, device, layout);
+    Err(InteropError::NotBuilt(
+        "import_nvdec_to_vulkan_with_layout requires feature 'linux-nvdec-vulkan' on Linux".into(),
+    ))
+}
+
+// ── Tier-0 NVDEC fast-path import (docs/01 §5 NVDEC row) ─────────────────────
+//
+// Oracle: mpv `video/out/hwdec/hwdec_cuda_vk.c` `cuda_ext_vk_init` (:49-190)
+// + `video/out/hwdec/hwdec_cuda.c` `mapper_map` (:230-284).
+//
+// Direction (mpv, correcting the old stub TODO): Vulkan allocates an
+// EXPORTABLE image → export fd (dup) → CUDA imports the dup (CUDA takes
+// ownership, `:111-112`) → per-plane device→array copies → `VulkanFrame`.
+// The stub guessed `cuMemGetHandleForAddressRange`; a repo-wide grep shows
+// mpv never calls it (VMM-only API — NVDEC frames are legacy pitch-linear
+// `cuMemAlloc` allocations, so there is nothing to export on the CUDA side).
+//
+// Vulkan image choice: 2-plane NV12/P010 with `DRM_FORMAT_MODIFIER_LINEAR`
+// and explicit plane layouts. The modifier makes plane offsets
+// well-defined at creation (opaque for OPTIMAL tiling), so the CUDA-mapped
+// arrays land on known offsets — the same explicit-modifier idiom as the
+// VAAPI Tier-0 import, minus the fd import plus the fd export.
 
 // ── Tier-1 NVDEC readback arm (docs/14 §4d) ─────────────────────────────────
 //
@@ -1193,5 +1830,87 @@ mod nvdec_readback_tests {
             assert_eq!(cu.describe(CUDA_SUCCESS), "CUDA error 0");
             assert!(cu.describe(1).starts_with("CUDA error 1"));
         }
+    }
+}
+
+// ── Tier-0 import shape tests ────────────────────────────────────────────────
+//
+// Headless slice: the hand-written CUDA external-memory layouts (sizes +
+// key offsets — a swapped field would fail loudly on the box, silently
+// here, so the spelling is pinned) plus the entry error contracts that need
+// no device. Everything past the gates needs a live Vulkan device + CUDA
+// context and stays box-gated.
+
+#[cfg(all(test, target_os = "linux"))]
+mod nvdec_import_tests {
+    use super::*;
+
+    #[test]
+    fn external_memory_abi_pins() {
+        assert_eq!(CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD, 1);
+        assert_eq!(CU_AD_FORMAT_UNSIGNED_INT8, 0x01);
+        assert_eq!(CU_AD_FORMAT_UNSIGNED_INT16, 0x02);
+        // `CUDA_EXTERNAL_MEMORY_HANDLE_DESC`: type(4) + pad(4) + union(16) +
+        // size(8) + flags(4) + reserved(64) = 100, tail-padded to 104
+        // (max alignment 8 — the C struct has the same size).
+        assert_eq!(std::mem::size_of::<CudaExternalMemoryHandleDesc>(), 104);
+        assert_eq!(std::mem::offset_of!(CudaExternalMemoryHandleDesc, ty), 0);
+        assert_eq!(std::mem::offset_of!(CudaExternalMemoryHandleDesc, handle), 8);
+        assert_eq!(std::mem::offset_of!(CudaExternalMemoryHandleDesc, size), 24);
+        assert_eq!(std::mem::offset_of!(CudaExternalMemoryHandleDesc, flags), 32);
+        // `CUDA_ARRAY3D_DESCRIPTOR`: 3 x size_t (24) + 3 x u32 (12) = 36,
+        // tail-padded to 40 (max alignment 8 — same in C).
+        assert_eq!(std::mem::size_of::<CudaArray3dDesc>(), 40);
+        assert_eq!(std::mem::offset_of!(CudaArray3dDesc, format), 24);
+        // `CUDA_EXTERNAL_MEMORY_MIPMAPPED_ARRAY_DESC`: offset(8) +
+        // array(40) + num_levels(4) + reserved(64) = 116, tail-padded
+        // to 120.
+        assert_eq!(
+            std::mem::size_of::<CudaExternalMemoryMipmappedArrayDesc>(),
+            120
+        );
+        assert_eq!(
+            std::mem::offset_of!(CudaExternalMemoryMipmappedArrayDesc, array_desc),
+            8
+        );
+        assert_eq!(
+            std::mem::offset_of!(CudaExternalMemoryMipmappedArrayDesc, num_levels),
+            48
+        );
+        // Opaque handles stay pointer-sized (never dereferenced here).
+        assert_eq!(std::mem::size_of::<CuExternalMemory>(), 8);
+        assert_eq!(std::mem::size_of::<CuArray>(), 8);
+    }
+
+    /// Stub builds: both import entries report `NotBuilt`.
+    ///
+    /// The device argument is never touched on this path, so a dangling
+    /// reference is safe here: the stub returns before dereferencing it.
+    /// (Feature builds need a live device past the gates — box-gated.)
+    #[cfg(not(feature = "linux-nvdec-vulkan"))]
+    #[test]
+    fn stub_import_entries_report_not_built() {
+        use engine_decode::hw_frame::ColorMetadata;
+        let frame = HwFrame::new(
+            HwSurfaceHandle::Nvdec { cu_device_ptr: 0x1000 },
+            0, 0, 8, 4, 0, ColorMetadata::default(),
+        );
+        // SAFETY: stub returns `NotBuilt` before touching `device`.
+        let device: &VulkanDevice =
+            unsafe { &*std::ptr::NonNull::<VulkanDevice>::dangling().as_ptr() };
+        let err = import_nvdec_to_vulkan(&frame, device)
+            .err()
+            .expect("stub must err");
+        assert!(matches!(err, InteropError::NotBuilt(_)));
+        let layout = NvdecReadbackLayout {
+            pix_fmt: CpuFrame::PIX_FMT_NV12,
+            chroma_device_ptr: 0x2000,
+            src_pitches: [8, 8],
+            cuda_context: Some(1),
+        };
+        let err = import_nvdec_to_vulkan_with_layout(&frame, device, &layout)
+            .err()
+            .expect("stub must err");
+        assert!(matches!(err, InteropError::NotBuilt(_)));
     }
 }

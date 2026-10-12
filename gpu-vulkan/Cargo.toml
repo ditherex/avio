@@ -14,6 +14,7 @@ vulkan = ["dep:ash", "dep:gpu-allocator"]
 
 [dependencies]
 engine-core   = { path = "../core" }
+engine-decode = { path = "../decode" }
 thiserror     = { workspace = true }
 anyhow        = { workspace = true }
 tracing       = { workspace = true }

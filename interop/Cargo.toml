@@ -56,6 +56,7 @@ engine-gpu-metal = { path = "../gpu-metal" }
 thiserror        = { workspace = true }
 anyhow           = { workspace = true }
 tracing          = { workspace = true }
+libc             = { workspace = true }
 
 # ash is used directly in vulkan interop modules; declared optional so it is
 # only pulled in for features that involve a Vulkan backend.
