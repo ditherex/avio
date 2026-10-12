@@ -30,9 +30,16 @@
 //!   resampler term needs the crate's `v0_3_50` feature and is follow-up work.
 //! * **Pause/reset** (`ao_pipewire.c:683-708`): `reset` deactivates and
 //!   flushes; `set_pause`/`start` toggle `pw_stream_set_active`.
-//! * **Device list**: registry sink enumeration. v1 reports the default route
-//!   only when a daemon socket is present (see [`probe_has_server`]); full
-//!   registry enumeration is follow-up work.
+//! * **Device list**: registry sink enumeration (`is_sink_node`,
+//!   `ao_pipewire.c:351-364`, plus `for_each_sink` + `add_device_to_list`,
+//!   `ao_pipewire.c:402-453` + `773-784`, surfaced through `list_devs`,
+//!   `ao_pipewire.c:882-888`). The filter and descriptor halves
+//!   ([`is_sink_node`], [`sink_device_info`]) are pure and headless-tested;
+//!   the live walk needs a daemon and is box-gated. The default route stays
+//!   first so selection order never changes. An explicit target object
+//!   ([`PipewireBackend::set_target_object`], `PW_KEY_TARGET_OBJECT`,
+//!   `ao_pipewire.c:580`) steers `init` at a named sink; `None` keeps the
+//!   default route.
 //!
 //! # Platform split
 //!
@@ -515,6 +522,42 @@ pub fn probe_has_server() -> bool {
     daemon_socket_path().exists()
 }
 
+// ── Registry enumeration (pure; ports is_sink_node + add_device_to_list) ────
+
+/// Registry interface string mpv matches for sink nodes
+/// (`PW_TYPE_INTERFACE_Node`, `ao_pipewire.c:353`).
+const REGISTRY_NODE_TYPE: &str = "PipeWire:Interface:Node";
+/// Media class mpv matches for sinks (`is_sink_node`, `ao_pipewire.c:359-360`).
+const MEDIA_CLASS_AUDIO_SINK: &str = "Audio/Sink";
+
+/// Whether a registry global is an audio sink, porting `is_sink_node`
+/// (`ao_pipewire.c:351-364`): the interface must be a `Node` and its media
+/// class exactly `Audio/Sink`. Sources, filters, and class-less globals are
+/// not sinks. The live walk feeds each global's type string plus its
+/// `media.class` property here; anything else never reaches the device list.
+pub fn is_sink_node(interface_type: &str, media_class: Option<&str>) -> bool {
+    interface_type == REGISTRY_NODE_TYPE && media_class == Some(MEDIA_CLASS_AUDIO_SINK)
+}
+
+/// Describe one enumerated sink as a device entry, porting
+/// `add_device_to_list` (`ao_pipewire.c:773-784`): the node name is both the
+/// id (it is what `init` passes back as `PW_KEY_TARGET_OBJECT`) and the
+/// fallback display name; the node description replaces the display name
+/// when present. A nameless global yields no entry (mpv returns early too).
+/// Enumerated sinks are never the default route — the default entry stays
+/// first in [`PipewireBackend::list_devs`], so selection order never changes.
+pub fn sink_device_info(
+    node_name: Option<&str>,
+    node_description: Option<&str>,
+) -> Option<AudioDeviceInfo> {
+    let name = node_name?;
+    Some(AudioDeviceInfo {
+        id: name.to_owned(),
+        name: node_description.unwrap_or(name).to_owned(),
+        is_default: false,
+    })
+}
+
 // ── Shared worker state (Send; crosses the thread boundary) ─────────────────
 
 /// Bring-up state, mirroring mpv's `enum init_state` (`ao_pipewire.c:53-57`).
@@ -717,8 +760,11 @@ mod live {
     /// Worker entry: full bring-up on the worker thread (every pipewire-rs
     /// object lives and dies here), handshake back, then the command loop.
     /// Ports `pipewire_init_boilerplate` + `init` (`ao_pipewire.c:494-681`).
+    /// `target` is the explicit sink (`PW_KEY_TARGET_OBJECT`,
+    /// `ao_pipewire.c:580`); `None` keeps the default route.
     pub(super) fn run_worker(
         requested: AudioFormat,
+        target: Option<String>,
         cmd_rx: mpsc::Receiver<WorkerCmd>,
         ready_tx: mpsc::Sender<WorkerReady>,
     ) {
@@ -764,7 +810,7 @@ mod live {
                 return;
             }
         };
-        let props = pw::properties::properties! {
+        let mut props = pw::properties::properties! {
             *pw::keys::MEDIA_TYPE => "Audio",
             *pw::keys::MEDIA_CATEGORY => "Playback",
             *pw::keys::NODE_NAME => "avio-engine",
@@ -772,6 +818,11 @@ mod live {
             *pw::keys::APP_NAME => "avio-engine",
             *pw::keys::NODE_RATE => format!("1/{}", adopted.sample_rate),
         };
+        // Explicit sink target (`PW_KEY_TARGET_OBJECT`, `ao_pipewire.c:580`).
+        // Set only when named: the default route is the property absent.
+        if let Some(t) = target {
+            props.insert(*pw::keys::TARGET_OBJECT, t);
+        }
         let stream = match pw::stream::StreamRc::new(core, "avio-audio", props) {
             Ok(s) => s,
             Err(e) => {
@@ -961,18 +1012,129 @@ mod live {
             .unwrap_or(4)
     }
 
-    /// Device list: the default route when a daemon socket is present.
-    /// Probing never fails — headless just finds nothing. Full registry sink
-    /// enumeration is follow-up work (see the module docs).
+    /// Walk bound for one enumeration pass. mpv's `for_each_sink`
+    /// (`ao_pipewire.c:402-453`) waits for the `done` round-trip with no cap
+    /// (its core is already up); this walk brings its own loop, so the total
+    /// is capped instead — a wedged daemon costs seconds, never a hang.
+    const ENUM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    /// Poll slice inside the walk: `timed_wait` granularity is whole seconds.
+    const ENUM_SLICE: std::time::Duration = std::time::Duration::from_secs(1);
+
+    /// Bounded registry walk porting `for_each_sink` (`ao_pipewire.c:402-453`).
+    ///
+    /// Brings a short-lived thread loop + context + core (the caller,
+    /// `list_devs`, runs on the backend thread, not the stream worker), keeps
+    /// the registry and core listeners alive for the walk, issues
+    /// `core.sync(0)`, and collects every [`super::is_sink_node`] global the
+    /// server reports before the `done` signal or the timeout. Any failure —
+    /// no daemon, slow graph, poisoned lock — yields what was gathered
+    /// (possibly empty), never a hard error. Box-gated: needs system
+    /// `libpipewire-0.3` at build and a daemon at runtime.
+    fn enumerate_sinks() -> Vec<AudioDeviceInfo> {
+        // SAFETY: same contract as the stream worker below (valid name; creation
+        // can only fail, never invoke UB).
+        let loop_ = unsafe {
+            match pw::thread_loop::ThreadLoopRc::new(Some("avio-enum"), None) {
+                Ok(l) => l,
+                Err(_) => return Vec::new(),
+            }
+        };
+        loop_.start();
+        let out = enumerate_on_loop(&loop_).unwrap_or_default();
+        loop_.stop();
+        out
+    }
+
+    /// The walk itself: connect, listen, round-trip, map. Split from
+    /// [`enumerate_sinks`](self::enumerate_sinks) so loop teardown is single.
+    fn enumerate_on_loop(
+        loop_: &pw::thread_loop::ThreadLoopRc,
+    ) -> Result<Vec<AudioDeviceInfo>, AudioError> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let fail = |why: &str| AudioError::Init(format!("PipeWire sink walk failed: {why}"));
+        let context = pw::context::ContextRc::new(loop_, None).map_err(|e| fail(&e.to_string()))?;
+        let core = context
+            .connect_rc(None)
+            .map_err(|e| fail(&e.to_string()))?;
+        let collected: Arc<
+            Mutex<Vec<pw::registry::GlobalObject<pw::properties::PropertiesBox>>>,
+        > = Arc::new(Mutex::new(Vec::new()));
+        let done = Arc::new(AtomicBool::new(false));
+        // The loop lock guards every PipeWire call below (same rule as the
+        // stream worker); `timed_wait` releases it while parked.
+        let guard = loop_.lock();
+        let registry = core
+            .get_registry_rc()
+            .map_err(|e| fail(&e.to_string()))?;
+        let _registry_listener = {
+            let collected = Arc::clone(&collected);
+            registry
+                .add_listener_local()
+                .global(move |global| {
+                    // Stash an owned copy: the borrowed props die with the
+                    // event. Filtering runs after the walk, headless-testable
+                    // through [`super::is_sink_node`].
+                    if let Ok(mut slot) = collected.lock() {
+                        slot.push(global.to_owned());
+                    }
+                })
+                .register()
+        };
+        let _core_listener = {
+            let done = Arc::clone(&done);
+            let loop_sig = loop_.clone();
+            core.add_listener_local()
+                .done(move |_id, _seq| {
+                    // Any `done` ends the walk (mpv's `for_each_sink_done`
+                    // sets its flag unconditionally too).
+                    done.store(true, Ordering::SeqCst);
+                    loop_sig.signal(false);
+                })
+                .register()
+        };
+        core.sync(0).map_err(|e| fail(&e.to_string()))?;
+        let deadline = std::time::Instant::now() + ENUM_TIMEOUT;
+        while !done.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            loop_.timed_wait(ENUM_SLICE);
+        }
+        drop(guard);
+        let owned = collected
+            .lock()
+            .map(|mut slot| std::mem::take(&mut *slot))
+            .unwrap_or_default();
+        Ok(owned
+            .iter()
+            .filter_map(|obj| {
+                let props = obj.props.as_ref()?;
+                if !super::is_sink_node(obj.type_.to_str(), props.get(&pw::keys::MEDIA_CLASS)) {
+                    return None;
+                }
+                super::sink_device_info(
+                    props.get(&pw::keys::NODE_NAME),
+                    props.get(&pw::keys::NODE_DESCRIPTION),
+                )
+            })
+            .collect())
+    }
+
+    /// Device list: the default route first (when a daemon socket is present),
+    /// then every enumerated sink (`list_devs`, `ao_pipewire.c:882-888`).
+    /// Probing never fails — headless just finds nothing, and a daemon with
+    /// no walkable registry still yields the default route. Selection order
+    /// never changes: selection probes the socket, not this list.
     pub(super) fn list_devs() -> Vec<AudioDeviceInfo> {
         if !super::probe_has_server() {
             return Vec::new();
         }
-        vec![AudioDeviceInfo {
+        let mut devs = vec![AudioDeviceInfo {
             id: "default".to_owned(),
             name: "PipeWire default sink".to_owned(),
             is_default: true,
-        }]
+        }];
+        devs.extend(enumerate_sinks());
+        devs
     }
 }
 
@@ -994,6 +1156,13 @@ pub struct PipewireBackend {
     playing: bool,
     paused: bool,
     shared: Option<Arc<Shared>>,
+    /// Explicit sink target (`PW_KEY_TARGET_OBJECT`, `ao_pipewire.c:580`).
+    /// `None` keeps the default route (current behavior, what selection
+    /// probes); `Some` steers the next `init` at the named sink. Changing it
+    /// needs a re-init, like mpv's `ao->device` (selection itself is
+    /// untouched — see `crate::open_default_backend`).
+    #[cfg_attr(not(feature = "pipewire-output"), allow(dead_code))]
+    target_object: Option<String>,
     /// Feed-worker handle (feature only). The worker owns every pipewire-rs
     /// object — those handles are `!Send`, so only the command sender + join
     /// handle cross the thread boundary, which is what keeps this backend
@@ -1010,9 +1179,23 @@ impl PipewireBackend {
             playing: false,
             paused: false,
             shared: None,
+            target_object: None,
             #[cfg(feature = "pipewire-output")]
             worker: None,
         }
+    }
+
+    /// Steer the next `init` at the named sink (`PW_KEY_TARGET_OBJECT`).
+    /// Builder-style; `None` restores the default route. Pure bookkeeping —
+    /// headless-safe, never touches the daemon.
+    pub fn set_target_object(&mut self, target: Option<String>) -> &mut Self {
+        self.target_object = target;
+        self
+    }
+
+    /// The explicit sink target, if one is set (see [`set_target_object`](Self::set_target_object)).
+    pub fn target_object(&self) -> Option<&str> {
+        self.target_object.as_deref()
     }
 
     fn lock_shared(&self) -> Result<MutexGuard<'_, PipewireStaging>, AudioError> {
@@ -1039,10 +1222,18 @@ impl PipewireBackend {
     #[cfg(feature = "pipewire-output")]
     fn init_platform(&mut self, requested: AudioFormat) -> Result<AudioFormat, AudioError> {
         use std::time::Duration;
+        // The properties builder panics on interior NUL bytes; reject an
+        // unusable target here with an honest error instead.
+        if self.target_object.as_deref().is_some_and(|t| t.contains('\0')) {
+            return Err(AudioError::Init(
+                "PipeWire target object contains NUL bytes".to_owned(),
+            ));
+        }
+        let target = self.target_object.clone();
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<live::WorkerCmd>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<live::WorkerReady>();
         let join = std::thread::spawn(move || {
-            live::run_worker(requested, cmd_rx, ready_tx);
+            live::run_worker(requested, target, cmd_rx, ready_tx);
         });
         // Bounded (worker caps its own handshake at INIT_WAIT): selection and
         // first feed never hang, even against a dead daemon.
@@ -1458,5 +1649,49 @@ mod tests {
     fn backend_is_send() {
         fn assert_send<T: Send>() {}
         assert_send::<PipewireBackend>();
+    }
+
+    #[test]
+    fn sink_filter_matches_only_audio_sink_nodes() {
+        // The mpv `is_sink_node` rule (ao_pipewire.c:351-364).
+        assert!(is_sink_node("PipeWire:Interface:Node", Some("Audio/Sink")));
+        assert!(!is_sink_node("PipeWire:Interface:Node", Some("Audio/Source")));
+        assert!(!is_sink_node("PipeWire:Interface:Node", Some("Stream/Output/Audio")));
+        assert!(!is_sink_node("PipeWire:Interface:Node", None));
+        assert!(!is_sink_node("PipeWire:Interface:Client", Some("Audio/Sink")));
+        assert!(!is_sink_node("PipeWire:Interface:Port", Some("Audio/Sink")));
+        assert!(!is_sink_node("", Some("Audio/Sink")));
+    }
+
+    #[test]
+    fn sink_descriptor_needs_a_node_name() {
+        // Nameless globals yield no entry (mpv returns early too).
+        assert!(sink_device_info(None, None).is_none());
+        assert!(sink_device_info(None, Some("USB Audio")).is_none());
+        // The node name is the id (passed back as TARGET_OBJECT); the
+        // description replaces the display name when present.
+        let bare = sink_device_info(Some("alsa_output.usb"), None).unwrap();
+        assert_eq!(bare.id, "alsa_output.usb");
+        assert_eq!(bare.name, "alsa_output.usb");
+        assert!(!bare.is_default);
+        let full =
+            sink_device_info(Some("alsa_output.usb"), Some("USB Audio")).unwrap();
+        assert_eq!(full.id, "alsa_output.usb");
+        assert_eq!(full.name, "USB Audio");
+        assert!(!full.is_default);
+    }
+
+    #[test]
+    fn target_object_defaults_to_default_route() {
+        let mut b = PipewireBackend::new();
+        assert_eq!(b.target_object(), None);
+        b.set_target_object(Some("alsa_output.usb".to_owned()));
+        assert_eq!(b.target_object(), Some("alsa_output.usb"));
+        // Clearing restores the default route; neither state affects the
+        // headless contract (init still fails honestly, no device listed).
+        b.set_target_object(None);
+        assert_eq!(b.target_object(), None);
+        assert!(matches!(b.init(s16_format()), Err(AudioError::Init(_))));
+        assert!(b.list_devs().is_empty());
     }
 }

@@ -41,6 +41,7 @@ pub mod demux;
 pub mod hw_accel;
 pub mod hw_frame;
 pub mod packet_queue;
+pub mod subtitle;
 
 pub use audio::{AudioDecoder, AudioFrame};
 pub use decoder::VideoDecoder;
