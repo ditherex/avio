@@ -50,6 +50,10 @@ int main(int argc, char **argv)
           engine_state(ctx));
     CHECK(engine_position(ctx) == 0.0, "position 0.0 after load (got %.3f)",
           engine_position(ctx));
+    /* Facade audio-delay surface: the smoke fixture is video-only (testsrc2 +
+     * mpeg4, no audio track), so no pump is wired and delay is unavailable. */
+    CHECK(engine_audio_delay(ctx) == -1.0, "audio_delay -1.0 on video-only file (got %.3f)",
+          engine_audio_delay(ctx));
 
     CHECK(engine_play(ctx) == 0, "play rc=0");
 
@@ -144,6 +148,7 @@ int main(int argc, char **argv)
         CHECK(engine_get_time_ns(ctx) >= t_ns, "ns non-decreasing");
         CHECK(engine_get_time_us(NULL) == -1, "null ctx us -> -1");
         CHECK(engine_get_time_ns(NULL) == -1, "null ctx ns -> -1");
+        CHECK(engine_audio_delay(NULL) == -1.0, "null ctx audio_delay -> -1.0");
     }
 
     return finish(ctx, "smoke");

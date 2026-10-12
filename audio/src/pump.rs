@@ -61,6 +61,10 @@ pub struct AudioPump {
     /// headless tests (and later the `audio-delay` surface) can observe
     /// progress without touching the decode thread.
     progress: Arc<AtomicU64>,
+    /// Last polled sink delay in microseconds. Shared with the caller so the
+    /// `engine_audio_delay` surface can report it without touching the decode
+    /// thread (same lock-free mechanism as `progress`).
+    delay_us: Arc<AtomicU64>,
 }
 
 impl AudioPump {
@@ -79,6 +83,7 @@ impl AudioPump {
             warned_format: false,
             warned_write: false,
             progress: Arc::new(AtomicU64::new(0)),
+            delay_us: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -105,6 +110,12 @@ impl AudioPump {
     /// Shared handle on the written counter (session observability).
     pub fn progress_handle(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.progress)
+    }
+
+    /// Shared handle on the last polled sink delay in microseconds
+    /// (caller observability, same contract as [`AudioPump::progress_handle`]).
+    pub fn delay_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.delay_us)
     }
 
     /// Buffered audio in the sink, seconds (the `ao_get_delay` value).
@@ -214,6 +225,7 @@ impl AudioPump {
         self.backend.reset();
         self.queue.clear();
         self.sync = AvSync::new(Arc::clone(&self.clock));
+        self.delay_us.store(0, Ordering::Relaxed);
     }
 
     /// Refresh the sink delay from the backend and run the clock correction.
@@ -225,6 +237,12 @@ impl AudioPump {
         let delay = self.backend.get_state().delay_seconds;
         self.sync.audio_mut().set_sink_delay(delay);
         self.sync.correct_clock();
+        // Mirror the clamped sink value for the shared surface (`set_sink_delay`
+        // clamps identically; mpv `ao_get_delay` never reports negative).
+        self.delay_us.store(
+            (delay.max(0.0) * 1_000_000.0) as u64,
+            Ordering::Relaxed,
+        );
     }
 }
 

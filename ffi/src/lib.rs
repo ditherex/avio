@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_double, c_int, c_void};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 #[cfg(feature = "libplacebo")]
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -114,6 +114,11 @@ pub struct EngineCtx {
     clock: Arc<engine_core::MediaClock>,
     /// Active playback session (decode + render threads), if a file is loaded.
     session: Option<PlaybackSession>,
+    /// Shared sink-delay cell grabbed from the audio pump at load time (`None`
+    /// when the file carries no audio). Backs `engine_audio_delay`: the decode
+    /// thread refreshes it on every `AudioPump::poll_delay`, the caller reads
+    /// it lock-free (same mechanism as the pump's progress counter).
+    audio_delay_us: Option<Arc<AtomicU64>>,
     /// Property observation registry (mpv `mpv_observe_property` analog). Shared
     /// with the render thread so position ticks flush while playing, and
     /// flushed directly by the state-mutating FFI functions.
@@ -232,6 +237,7 @@ impl EngineCtx {
             last_error: Mutex::new(None),
             clock: Arc::new(engine_core::MediaClock::new()),
             session: None,
+            audio_delay_us: None,
             properties: Arc::new(Mutex::new(PropertyRegistry::new())),
             params: Arc::new(Mutex::new(PlaybackParams::default())),
             media: None,
@@ -2413,6 +2419,9 @@ impl EngineCtx {
         if let Some(mut old) = self.session.take() {
             old.shutdown();
         }
+        // The delay cell belongs to the session's pump: drop it with the old
+        // session so a video-only load never reports the previous file's delay.
+        self.audio_delay_us = None;
 
         let streams = decoder.streams().to_vec();
         let video_streams = streams.iter().filter(|s| s.is_video).count() as u32;
@@ -2504,6 +2513,7 @@ impl EngineCtx {
             let audio =
                 open_audio_pump(path, Arc::clone(&interrupt), Arc::clone(&self.clock));
             if let Some((audio_source, audio_pump)) = audio {
+                self.audio_delay_us = Some(audio_pump.delay_handle());
                 if let Some(session) = self.session.as_mut() {
                     session.attach_audio(audio_source, audio_pump);
                 }
@@ -2929,6 +2939,32 @@ pub unsafe extern "C" fn engine_duration(ctx: *const EngineCtx) -> c_double {
             &ctx.playlist,
             ctx.media.as_ref(),
         )
+    })
+}
+
+/// Buffered audio in the sink in seconds, or -1.0 if no file is loaded or the
+/// file carries no audio.
+///
+/// This is the `ao_get_delay` value (mpv `audio/out/buffer.c:295`): device
+/// delay from backend state (`:305`) plus queued samples over the sample rate
+/// (`:317`), clamped at zero (`:309`). It feeds the playing-PTS computation
+/// (`player/audio.c:624-629`: written PTS minus delay). It is NOT mpv's
+/// `audio-delay` user option (an A/V offset at `player/command.c:1952`) —
+/// this reports sink buffering only.
+///
+/// The decode thread refreshes the shared cell on every `AudioPump::poll_delay`;
+/// a loaded-but-never-played file reports the last polled value (0.0 fresh at
+/// load). Null-safe (returns -1.0), same contract as [`engine_position`].
+#[no_mangle]
+pub unsafe extern "C" fn engine_audio_delay(ctx: *const EngineCtx) -> c_double {
+    ffi_guard(ctx, -1.0, || {
+        let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+            return -1.0;
+        };
+        let Some(us) = ctx.audio_delay_us.as_ref() else {
+            return -1.0;
+        };
+        us.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1_000_000.0
     })
 }
 
@@ -10439,6 +10475,51 @@ mod tests {
             assert_eq!(engine_frame_rotation_degrees(&frame as *const _), 90);
             assert_eq!(engine_frame_flip_vertical(&frame as *const _), 1);
         }
+    }
+
+    #[test]
+    fn audio_delay_reports_unavailable_without_audio() {
+        unsafe {
+            assert_eq!(engine_audio_delay(std::ptr::null()), -1.0);
+        }
+        // Fresh ctx: no session, no pump — unavailable, never zero-as-data.
+        let ctx = EngineCtx::new(EngineBackend::Vulkan);
+        unsafe {
+            assert_eq!(engine_audio_delay(&ctx as *const _), -1.0);
+        }
+    }
+
+    #[test]
+    fn audio_delay_shares_pump_poll_value() {
+        use engine_audio::{AudioPump, NullBackend};
+        use engine_decode::AudioFrame;
+        let clock = Arc::new(engine_core::MediaClock::new());
+        let mut pump = AudioPump::new(Box::new(NullBackend::new()), Arc::clone(&clock));
+        let handle = pump.delay_handle();
+        // Same shape as the playback seek fixture: 48 kHz stereo S16, two
+        // 100 ms frames; the null sink buffers both, so the poll reports 0.2 s.
+        pump.sync_playing(true);
+        for (i, pts) in [0i64, 100_000].iter().enumerate() {
+            pump.feed(AudioFrame {
+                pts_us: *pts,
+                sample_rate: 48_000,
+                channels: 2,
+                sample_fmt: 1,
+                nb_samples: 4800,
+                data: vec![0u8; 4800 * 2 * 2],
+                frame_number: i as u64,
+            });
+        }
+        pump.poll_delay();
+        assert_eq!(
+            handle.load(std::sync::atomic::Ordering::Relaxed),
+            200_000
+        );
+        // Wiring the handle into the ctx (what `load_path` does) surfaces it.
+        let mut ctx = EngineCtx::new(EngineBackend::Vulkan);
+        ctx.audio_delay_us = Some(handle);
+        let got = unsafe { engine_audio_delay(&ctx as *const _) };
+        assert!((got - 0.2).abs() < 1e-9, "delay {got} ~= 0.2");
     }
 
     /// A panic inside an extern body must become an error, never cross the

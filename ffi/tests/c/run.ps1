@@ -183,7 +183,7 @@ foreach ($h in $harnesses) {
 }
 
 # --- summary ----------------------------------------------------------------
-# ASSERT ACCOUNTING: 470 on Windows, 472 on Unix. The 2-assert delta is
+# ASSERT ACCOUNTING: 472 on Windows, 474 on Unix. The 2-assert delta is
 # eof.c's deliberate platform branch at :197-222 -- `#ifdef __unix__` runs 3
 # CHECKs against a real pipe(2) via poll(), the `#else` runs 1 asserting the
 # documented -1 return. A Windows box cannot have that pipe, so it loses 2.
