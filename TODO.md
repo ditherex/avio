@@ -37,7 +37,8 @@
 
 - Wave 2026-10-12b (audio/subs, coordinator-merged locally, PUSH QUEUED
   on token): pipewire stub + auhal stub (both wired, darwin cross-check
-  exit 0 for auhal) + subtitle plumbing (trait/null/queue/blend).
+  exit 0 for auhal) + subtitle plumbing (trait/null/queue/blend) +
+  boxproof (`docs/18` executable runbook + lavapipe CI job, 0 hard).
   Matrix 411/411. Branches `agent/pipewire-stub`, `agent/auhal-stub`,
   `agent/subtitles-plumbing` merge locally, push when auth returns.
 - Wasapi/negotiation/boxproof relaunched after the restart killed their
