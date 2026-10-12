@@ -341,10 +341,6 @@ impl Renderer {
             )
         })?;
 
-        let vk_frame =
-            engine_interop::linux_vaapi_vulkan::import_vaapi_to_vulkan(&frame, &pipeline.device)
-                .map_err(EngineError::from)?;
-
         let params = engine_render::RenderParams {
             output_width: frame.width,
             output_height: frame.height,
@@ -352,6 +348,43 @@ impl Renderer {
             hdr_tonemapping: false,
             deband: true,
             scale_filter: String::new(),
+        };
+
+        // Tier-1 middle slot (docs/14 §7 rule 2): a failed zero-copy import
+        // falls back per-frame to readback + software upload on the same
+        // render thread (§8 — blocking calls stay here, no new threads).
+        // The fallback stays silent: `tracing::debug` only, never a bus
+        // warning (docs/14 §10.5). Readback errors propagate as `Err` into
+        // the existing warned-once render-loop path — no new warning state.
+        let vk_frame = match engine_interop::linux_vaapi_vulkan::import_vaapi_to_vulkan(
+            &frame,
+            &pipeline.device,
+        ) {
+            Ok(vk_frame) => vk_frame,
+            Err(import_err) => {
+                tracing::debug!(
+                    error = %import_err,
+                    "vaapi zero-copy import failed; falling back to readback upload"
+                );
+                let cpu =
+                    engine_interop::linux_vaapi_vulkan::readback_vaapi_to_cpu(&frame)
+                        .map_err(EngineError::from)?;
+                let out = pipeline
+                    .pipeline
+                    .render_software_upload(&cpu, &params)
+                    .map_err(|e| EngineError::GpuError {
+                        backend: "render".into(),
+                        msg: e.to_string(),
+                    })?;
+                return Ok(OutputFrame {
+                    native_handle: out.vk_image as *mut c_void,
+                    width: out.width,
+                    height: out.height,
+                    pts_seconds: frame.pts_seconds(),
+                    d3d_frame: None,
+                    recycle_drop: Some(Box::new(move || drop(out))),
+                });
+            }
         };
 
         // `vk_frame` drops here, before `frame` returns its surface to the
