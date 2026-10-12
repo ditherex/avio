@@ -2100,6 +2100,40 @@ fn open_video_decoder(
     Ok((dec, kind, tier_fallback_warning(tier, hw_attempted)))
 }
 
+/// Best-effort audio pump opener (no FFI, no C strings).
+///
+/// Opens the file's first audio stream and selects the default backend
+/// ([`engine_audio::open_default_backend`]: audible `cpal` where the build
+/// and the box allow, else the headless null backend). Returns `None` when
+/// there is no audio to pump — no audio stream, custom-protocol URL, stub
+/// (no-ffmpeg) build, or any open failure — and the session simply stays
+/// video-only. Audio must never break video.
+///
+/// The pump is driven from the session's existing decode thread (docs/04
+/// S10 — no new threads); see `ffi/src/playback.rs` (`service_audio`).
+fn open_audio_pump(
+    path: &str,
+    interrupt: Arc<AtomicBool>,
+    clock: Arc<engine_core::MediaClock>,
+) -> Option<(
+    Box<dyn playback::AudioDecodeSource + Send>,
+    engine_audio::AudioPump,
+)> {
+    let decoder = match engine_decode::AudioDecoder::open(path, interrupt) {
+        Ok(dec) => dec,
+        Err(e) => {
+            tracing::debug!(path, error = %e, "no audio pump for this load");
+            return None;
+        }
+    };
+    let backend = engine_audio::open_default_backend();
+    tracing::info!(path, backend = backend.name(), "audio pump wired");
+    Some((
+        Box::new(playback::AudioDecoderSource(decoder)),
+        engine_audio::AudioPump::new(backend, clock),
+    ))
+}
+
 impl EngineCtx {
     /// Load `path` as the current entry's media (no FFI, no C strings).
     ///
@@ -2443,10 +2477,25 @@ impl EngineCtx {
             video_streams,
             audio_streams,
             duration_us,
-            interrupt,
+            Arc::clone(&interrupt),
             Arc::clone(&self.clock),
             Arc::clone(&self.params),
         ));
+
+        // Audio pump at session start (demux→decode→backend on the decode
+        // thread, no new threads): best-effort — `None` keeps the session
+        // video-only and no code below may assume audio is wired. The audio
+        // demuxer shares the session interrupt flag so `shutdown` aborts a
+        // decode thread blocked in audio I/O exactly like video I/O.
+        if audio_streams > 0 {
+            let audio =
+                open_audio_pump(path, Arc::clone(&interrupt), Arc::clone(&self.clock));
+            if let Some((audio_source, audio_pump)) = audio {
+                if let Some(session) = self.session.as_mut() {
+                    session.attach_audio(audio_source, audio_pump);
+                }
+            }
+        }
 
         // New file → position 0, paused (mpv resets `playback_pts` on file load,
         // `playloop.c:266`). Without this, a loaded-but-not-yet-played file would

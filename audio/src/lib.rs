@@ -38,6 +38,9 @@ mod cpal_backend;
 #[cfg(feature = "cpal-output")]
 pub use cpal_backend::{probe_output_devices, CpalBackend, OutputPipeline};
 
+mod pump;
+pub use pump::AudioPump;
+
 use engine_core::EngineError;
 use engine_decode::AudioFrame;
 use thiserror::Error;

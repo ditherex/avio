@@ -622,6 +622,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
+ "engine-audio",
  "engine-core",
  "engine-decode",
  "engine-gpu-d3d",

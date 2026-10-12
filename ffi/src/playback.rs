@@ -44,16 +44,17 @@
 
 use std::collections::VecDeque;
 use std::os::raw::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crossbeam_channel::{bounded, Receiver, Sender};
+use engine_audio::AudioPump;
 use engine_core::{
     EngineError, EngineEvent, EventBus, MediaClock, PlaybackParams, PlaybackState, PropertyRegistry,
 };
-use engine_decode::{ColorMetadata, DecodeError, HwFrame, VideoDecoder};
+use engine_decode::{AudioDecoder, AudioFrame, ColorMetadata, DecodeError, HwFrame, VideoDecoder};
 use engine_gpu_d3d::{D3dDevice, D3dFrame};
 use parking_lot::Mutex;
 
@@ -273,6 +274,43 @@ pub(crate) struct DecoderSource(pub(crate) VideoDecoder);
 
 impl DecodeSource for DecoderSource {
     fn next_frame(&mut self) -> Result<Option<HwFrame>, DecodeError> {
+        self.0.decode_one_frame()
+    }
+
+    fn seek(&mut self, target_us: i64) -> Result<(), DecodeError> {
+        self.0.seek(target_us)
+    }
+}
+
+// ── Audio source ──────────────────────────────────────────────────────────
+
+// Audio frames drained per decode-loop iteration (before the one video
+// frame). Four AAC frames (~4 × 1024 samples ≈ 85 ms @ 48 kHz) keep the
+// sink fed without letting an audio backlog stall video. The bound is a
+// pacing constant, not a capacity: unwritten frames stay staged in the
+// pump's PTS queue for the next iteration.
+pub(crate) const AUDIO_FRAMES_PER_TICK: usize = 4;
+
+/// Anything that can produce decoded audio frames and seek: the audio mirror
+/// of [`DecodeSource`]. Decoded on the same decode thread (docs/04 S10 — no
+/// new threads); tests substitute a channel-backed source.
+pub(crate) trait AudioDecodeSource {
+    /// Decode and return the next audio frame. `Ok(None)` means end-of-stream
+    /// (drained); the source must remain seekable afterwards.
+    fn next_audio_frame(&mut self) -> Result<Option<AudioFrame>, DecodeError>;
+
+    /// Seek to `target_us` microseconds from the start. The next
+    /// [`next_audio_frame`](AudioDecodeSource::next_audio_frame) call decodes
+    /// from the target.
+    fn seek(&mut self, target_us: i64) -> Result<(), DecodeError>;
+}
+
+/// Production [`AudioDecodeSource`]: FFmpeg demux/decode via [`AudioDecoder`]
+/// (mpv `audio/decode/ad_lavc.c:183-207` send-packet / receive-frame loop).
+pub(crate) struct AudioDecoderSource(pub(crate) AudioDecoder);
+
+impl AudioDecodeSource for AudioDecoderSource {
+    fn next_audio_frame(&mut self) -> Result<Option<AudioFrame>, DecodeError> {
         self.0.decode_one_frame()
     }
 
@@ -589,13 +627,20 @@ struct SoftFramePayload {
 
 /// The decode loop. Lives for the whole session: it survives EOF so a later
 /// seek can restart decoding from the new position.
+///
+/// Audio rides this same thread (docs/04 S10 — no audio thread): every
+/// iteration services the [`AudioPump`] (gate mirror + bounded audio drain)
+/// before decoding its one video frame.
 struct DecodeThread {
     source: Box<dyn DecodeSource + Send>,
+    audio_source: Option<Box<dyn AudioDecodeSource + Send>>,
+    audio_pump: Option<AudioPump>,
     frame_tx: Sender<FrameMsg>,
     ctrl_rx: Receiver<PlaybackCommand>,
     state_rx: Receiver<()>,
     shared: Arc<Shared>,
     eof_reported: bool,
+    audio_eof_reported: bool,
 }
 
 impl DecodeThread {
@@ -604,6 +649,11 @@ impl DecodeThread {
             if self.shared.shutdown.load(Ordering::Acquire) {
                 return;
             }
+
+            // ── Audio: same thread, every pass (docs/04 S10). The gate
+            // mirror inside runs even while paused so pause/start reaches
+            // the backend promptly; the frame drain no-ops unless playing.
+            self.service_audio();
 
             // ── Gate: block while paused, waking on play/pause or commands ──
             if !self.shared.playing.load(Ordering::Acquire) {
@@ -692,6 +742,55 @@ impl DecodeThread {
         }
     }
 
+    /// Service the audio pump from this (decode) thread: mirror the playing
+    /// gate into the backend, then decode and feed a bounded run of audio
+    /// frames ahead of the video frame, then refresh the sink delay.
+    ///
+    /// Video-first: an audio decode error warns and unwires the audio
+    /// source — the session continues silent, never `Error`. `Interrupted`
+    /// (shutdown) just returns; the main loop observes it on the video
+    /// source next and exits cleanly.
+    fn service_audio(&mut self) {
+        let playing = self.shared.playing.load(Ordering::Acquire);
+        let Some(pump) = self.audio_pump.as_mut() else {
+            return;
+        };
+        pump.sync_playing(playing);
+        if !playing || self.audio_eof_reported || self.audio_source.is_none() {
+            pump.poll_delay();
+            return;
+        }
+        for _ in 0..AUDIO_FRAMES_PER_TICK {
+            let next = self.audio_source.as_mut().map(|s| s.next_audio_frame());
+            match next {
+                // Unreachable (pre-checked above): break rather than spin.
+                None => break,
+                Some(Ok(Some(frame))) => {
+                    if let Some(pump) = self.audio_pump.as_mut() {
+                        pump.feed(frame);
+                    }
+                }
+                Some(Ok(None)) => {
+                    self.audio_eof_reported = true;
+                    break;
+                }
+                Some(Err(e)) => {
+                    if matches!(e, DecodeError::Interrupted) {
+                        return;
+                    }
+                    self.shared
+                        .event_bus
+                        .push(EngineEvent::Warning(format!("audio decode error: {e}")));
+                    self.audio_source = None;
+                    break;
+                }
+            }
+        }
+        if let Some(pump) = self.audio_pump.as_mut() {
+            pump.poll_delay();
+        }
+    }
+
     /// Queue an `EndOfStream` marker behind the final decoded frame. Returns
     /// `true` when the thread should exit (render thread gone). The blocking
     /// send both enforces FIFO ordering (EOF cannot be reported before every
@@ -730,6 +829,23 @@ impl DecodeThread {
         match self.source.seek(target_us) {
             Ok(()) => {
                 self.eof_reported = false;
+                // Audio follows the same seek (mpv `mp_seek` →
+                // `clear_audio_output_buffers` + `reset_playback_state`,
+                // `player/playloop.c:418-422`): the audio decoder repositions
+                // best-effort — a failure warns, never fails the seek — and
+                // the pump drops pre-seek buffers so post-seek audio starts
+                // clean. Un-EOFs the audio side with the video side.
+                if let Some(src) = self.audio_source.as_mut() {
+                    if let Err(e) = src.seek(target_us) {
+                        self.shared
+                            .event_bus
+                            .push(EngineEvent::Warning(format!("audio seek failed: {e}")));
+                    }
+                }
+                if let Some(pump) = self.audio_pump.as_mut() {
+                    pump.on_seek();
+                }
+                self.audio_eof_reported = false;
                 // FIFO: the flush marker must precede every post-seek frame, so
                 // the render thread discards pre-seek output in order. A blocking
                 // send cannot be dropped when the frame channel is momentarily
@@ -757,15 +873,23 @@ impl DecodeThread {
     /// Returns `true` when the thread should exit (shutdown, or the caller
     /// dropped the channel). Returns `false` after a successful seek, which
     /// lets the main loop resume decoding from the new position.
+    ///
+    /// Parked at video EOF the loop still services audio on a short timeout
+    /// so the audio tail drains to its own EOF instead of stalling behind a
+    /// finished video stream (video-first: the video side is done, the sink
+    /// still has audio to play).
     fn wait_for_seek_or_shutdown(&mut self) -> bool {
         loop {
-            match self.ctrl_rx.recv() {
+            match self.ctrl_rx.recv_timeout(Duration::from_millis(10)) {
                 Ok(PlaybackCommand::Shutdown) => return true,
                 Ok(PlaybackCommand::Seek { target_us }) => {
                     self.do_seek(target_us);
                     return false;
                 }
-                Err(_) => return true, // channel disconnected
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                    self.service_audio();
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return true,
             }
         }
     }
@@ -1083,9 +1207,17 @@ impl RenderThread {
 // ── PlaybackSession ─────────────────────────────────────────────────────────
 
 /// Owns one decode thread + one render thread plus their queues and channels.
+///
+/// Audio (when wired via [`PlaybackSession::attach_audio`]) rides the decode
+/// thread — there is no third thread (docs/04 S10).
 pub(crate) struct PlaybackSession {
     shared: Arc<Shared>,
     source: Option<Box<dyn DecodeSource + Send>>,
+    audio_source: Option<Box<dyn AudioDecodeSource + Send>>,
+    audio_pump: Option<AudioPump>,
+    /// Shared written-frames counter, kept after the pump moves to the decode
+    /// thread so the caller can observe audio progress headlessly.
+    audio_progress: Option<Arc<AtomicU64>>,
     /// Cancellation flag shared with the decode source (installed as FFmpeg's
     /// `AVIOInterruptCB`). Set by [`PlaybackSession::shutdown`] so a decode
     /// thread blocked in demux I/O aborts promptly instead of hanging `join`.
@@ -1149,6 +1281,9 @@ impl PlaybackSession {
         Self {
             shared,
             source: Some(source),
+            audio_source: None,
+            audio_pump: None,
+            audio_progress: None,
             interrupt,
             frame_tx,
             frame_rx,
@@ -1215,6 +1350,35 @@ impl PlaybackSession {
         self.output.len()
     }
 
+    /// Attach the audio pump + source at session start (before [`spawn`](PlaybackSession::spawn)).
+    ///
+    /// Best-effort by construction: a session without audio simply has none
+    /// and every audio touch on the decode thread no-ops. The C layer calls
+    /// this once from `load_path` when the file carries an audio stream.
+    pub(crate) fn attach_audio(
+        &mut self,
+        source: Box<dyn AudioDecodeSource + Send>,
+        pump: AudioPump,
+    ) {
+        self.audio_progress = Some(pump.progress_handle());
+        self.audio_source = Some(source);
+        self.audio_pump = Some(pump);
+    }
+
+    /// Whether an audio pump is wired (an audio stream was found at load).
+    pub(crate) fn has_audio(&self) -> bool {
+        self.audio_pump.is_some()
+    }
+
+    /// Cumulative audio frames handed to the backend, if audio is wired.
+    /// Reads the pump's shared counter, so it works after `spawn` moved the
+    /// pump onto the decode thread.
+    pub(crate) fn audio_frames_written(&self) -> Option<u64> {
+        self.audio_progress
+            .as_ref()
+            .map(|p| p.load(Ordering::Relaxed))
+    }
+
     // ── Lifecycle ─────────────────────────────────────────────────────────
 
     /// Attach the render pipeline created by `engine_init_renderer` so it is
@@ -1263,11 +1427,14 @@ impl PlaybackSession {
 
         let decode = DecodeThread {
             source,
+            audio_source: self.audio_source.take(),
+            audio_pump: self.audio_pump.take(),
             frame_tx: self.frame_tx.clone(),
             ctrl_rx: self.ctrl_rx.clone(),
             state_rx: decode_wake_rx,
             shared: Arc::clone(&self.shared),
             eof_reported: false,
+            audio_eof_reported: false,
         };
         let render = RenderThread {
             frame_rx: self.frame_rx.clone(),
@@ -2188,6 +2355,220 @@ mod tests {
         );
 
         drop(src_tx);
+    }
+
+    /// Synthetic decoded audio frame: S16 stereo @ 48 kHz.
+    fn synth_audio_frame(pts_us: i64, nb_samples: u32) -> AudioFrame {
+        AudioFrame {
+            pts_us,
+            sample_rate: 48_000,
+            channels: 2,
+            sample_fmt: 1, // AV_SAMPLE_FMT_S16
+            nb_samples,
+            data: vec![0u8; (nb_samples * 2 * 2) as usize],
+            frame_number: 0,
+        }
+    }
+
+    /// [`AudioDecodeSource`] backed by a channel: blocks on
+    /// `next_audio_frame` like a real decoder, reports EOF when the channel
+    /// is disconnected. Tracks seeks like [`TestSource`] does for video.
+    struct TestAudioSource {
+        rx: Receiver<AudioFrame>,
+        seek_count: Arc<AtomicUsize>,
+    }
+
+    impl AudioDecodeSource for TestAudioSource {
+        fn next_audio_frame(&mut self) -> Result<Option<AudioFrame>, DecodeError> {
+            match self.rx.recv() {
+                Ok(frame) => Ok(Some(frame)),
+                Err(_) => Ok(None),
+            }
+        }
+
+        fn seek(&mut self, _target_us: i64) -> Result<(), DecodeError> {
+            self.seek_count.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    fn attach_null_audio(
+        session: &mut PlaybackSession,
+        rx: Receiver<AudioFrame>,
+        seek_count: Arc<AtomicUsize>,
+        clock: &Arc<MediaClock>,
+    ) {
+        use engine_audio::NullBackend;
+        let pump = AudioPump::new(Box::new(NullBackend::new()), Arc::clone(clock));
+        session.attach_audio(Box::new(TestAudioSource { rx, seek_count }), pump);
+    }
+
+    /// Audio without video wiring is a no-op session: no pump, no progress.
+    #[test]
+    fn session_without_audio_reports_no_progress() {
+        let (_src_tx, src_rx) = bounded::<HwFrame>(8);
+        let source = Box::new(TestSource {
+            rx: src_rx,
+            seek_count: Arc::new(AtomicUsize::new(0)),
+        });
+        let session = PlaybackSession::new(
+            source,
+            Arc::new(EventBus::new(64)),
+            Arc::new(Mutex::new(PlaybackState::Idle)),
+            Arc::new(Mutex::new(PropertyRegistry::new())),
+            1,
+            0,
+            Some(1_000_000),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(MediaClock::new()),
+            Arc::new(Mutex::new(PlaybackParams::default())),
+        );
+        assert!(!session.has_audio());
+        assert_eq!(session.audio_frames_written(), None);
+    }
+
+    /// End-to-end audio flow on the decode thread: decoded frames reach the
+    /// (null) backend, the progress counter observes them, and the audio
+    /// tail keeps draining after video already hit EOF (the parked loop
+    /// services audio while waiting for a seek or shutdown).
+    #[test]
+    fn session_pumps_audio_frames_to_backend() {
+        let (vid_tx, vid_rx) = bounded::<HwFrame>(8);
+        let (aud_tx, aud_rx) = bounded::<AudioFrame>(8);
+        let source = Box::new(TestSource {
+            rx: vid_rx,
+            seek_count: Arc::new(AtomicUsize::new(0)),
+        });
+
+        let event_bus = Arc::new(EventBus::new(64));
+        let state = Arc::new(Mutex::new(PlaybackState::Idle));
+        let clock = Arc::new(MediaClock::new());
+        let mut session = PlaybackSession::new(
+            source,
+            Arc::clone(&event_bus),
+            Arc::clone(&state),
+            Arc::new(Mutex::new(PropertyRegistry::new())),
+            1,
+            1,
+            Some(1_000_000),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&clock),
+            Arc::new(Mutex::new(PlaybackParams::default())),
+        );
+        attach_null_audio(&mut session, aud_rx, Arc::new(AtomicUsize::new(0)), &clock);
+        assert!(session.has_audio());
+
+        session.set_playing(true);
+        session.spawn();
+
+        // One video frame, then video EOF. Three 100 ms audio frames whose
+        // tail outlives the video stream.
+        vid_tx.send(synth_frame(0)).unwrap();
+        drop(vid_tx);
+        for i in 0..3 {
+            aud_tx
+                .send(synth_audio_frame((i as i64) * 100_000, 4800))
+                .unwrap();
+        }
+        drop(aud_tx);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if session.audio_frames_written() == Some(3) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "audio frames never reached the backend"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // No audio error may have fired (a decode error would warn and
+        // unwire audio, failing the count above — but assert the bus carries
+        // no audio warning explicitly).
+        while let Some(ev) = event_bus.try_recv() {
+            assert!(
+                !matches!(ev, EngineEvent::Warning(_)),
+                "unexpected warning during audio flow: {ev:?}"
+            );
+        }
+
+        session.shutdown();
+    }
+
+    /// `do_seek` repositions the audio source, resets the pump (delay back
+    /// to zero, queue empty), un-EOFs both sides, and still emits the
+    /// video `SeekFlush` marker first. Deterministic: no threads, the
+    /// decode thread under test is driven by hand.
+    #[test]
+    fn audio_seek_resets_pump_and_repositions_source() {
+        use engine_audio::NullBackend;
+
+        let (frame_tx, frame_rx) = bounded::<FrameMsg>(8);
+        let (_ctrl_tx, ctrl_rx) = bounded::<PlaybackCommand>(8);
+        let (_state_tx, state_rx) = bounded::<()>(1);
+        let (_aud_tx, aud_rx) = bounded::<AudioFrame>(8);
+        let event_bus = Arc::new(EventBus::new(64));
+        let state = Arc::new(Mutex::new(PlaybackState::Seeking));
+        let clock = Arc::new(MediaClock::new());
+        let shared = Arc::new(Shared {
+            playing: AtomicBool::new(true),
+            shutdown: AtomicBool::new(false),
+            state: Arc::clone(&state),
+            event_bus: Arc::clone(&event_bus),
+            seek_target_us: AtomicI64::new(500_000),
+            seek_in_flight: AtomicBool::new(true),
+            clock: Arc::clone(&clock),
+            properties: Arc::new(Mutex::new(PropertyRegistry::new())),
+            duration_us: Some(1_000_000),
+            params: Arc::new(Mutex::new(PlaybackParams::default())),
+        });
+
+        let video_seeks = Arc::new(AtomicUsize::new(0));
+        let audio_seeks = Arc::new(AtomicUsize::new(0));
+        let (_vid_tx, vid_rx) = bounded::<HwFrame>(8);
+
+        // Pre-fill the pump with 200 ms of audio so the reset is observable.
+        let mut pump = AudioPump::new(Box::new(NullBackend::new()), Arc::clone(&clock));
+        pump.sync_playing(true);
+        pump.feed(synth_audio_frame(0, 4800));
+        pump.feed(synth_audio_frame(100_000, 4800));
+        pump.poll_delay();
+        assert!((pump.delay_seconds() - 0.2).abs() < 1e-9);
+
+        let mut thread = DecodeThread {
+            source: Box::new(TestSource {
+                rx: vid_rx,
+                seek_count: Arc::clone(&video_seeks),
+            }),
+            audio_source: Some(Box::new(TestAudioSource {
+                rx: aud_rx,
+                seek_count: Arc::clone(&audio_seeks),
+            })),
+            audio_pump: Some(pump),
+            frame_tx,
+            ctrl_rx,
+            state_rx,
+            shared,
+            eof_reported: true,
+            audio_eof_reported: true,
+        };
+
+        thread.do_seek(500_000);
+
+        assert_eq!(video_seeks.load(Ordering::Relaxed), 1);
+        assert_eq!(audio_seeks.load(Ordering::Relaxed), 1);
+        assert!(!thread.eof_reported);
+        assert!(!thread.audio_eof_reported);
+        // Pump reset: device buffers cleared, queue empty, sync re-based.
+        let pump = thread.audio_pump.as_mut().expect("pump wired");
+        pump.poll_delay();
+        assert_eq!(pump.delay_seconds(), 0.0);
+        assert_eq!(pump.queued(), 0);
+        assert_eq!(pump.written_pts_us(), 0);
+        // The video flush marker still goes out on the FIFO channel.
+        assert!(matches!(frame_rx.try_recv(), Ok(FrameMsg::SeekFlush)));
     }
 
     /// Test [`DecodeSource`] backed by a channel: blocks on `next_frame` like a
