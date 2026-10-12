@@ -1,6 +1,6 @@
 # Box runbook — every hardware proof in one file
 
-> **DOCS-ONLY.** Branch `agent/boxproof` (worktree `../avio-boxproof`).
+> **DOCS-ONLY.** Branch `agent/boxproof2` (worktree `../avio-boxp2`).
 > This file runs nothing and implements nothing.
 > It is the single executable checklist for every box session.
 > The build VM cannot run any of it (see `docs/03-environment.md`
@@ -192,10 +192,11 @@ PASS: compare within tolerance, no stall, no fallback warning.
 ## §6 — VT, NVDEC, D3D11 rows — T2 (one case per row)
 
 Same shape as T1 when each Phase lands.
-Windows D3D11VA: staging texture plus `Map` readback (per
-`hwdec_dxva2dxgi.c:205-225,324`), `UpdateSubresource` upload.
+Windows D3D11VA: staging texture plus `Map` readback (staging desc
+per `hwdec_dxva2dxgi.c:211-225`, copy plus `Map` per `:324-334`), `UpdateSubresource` upload.
 macOS VideoToolbox: lock plus bytes readback, Metal buffer upload.
-Linux NVDEC: sync `cuMemcpy2D` readback (per `hwdec_cuda.c:260`).
+Linux NVDEC: sync `cuMemcpy2D` readback (per `hwdec_cuda.c:248-258`).
+Async variant deferred (see interop arm docs).
 Tolerance: zero-copy frame against readback frame pixel-compare on
 real silicon, same 8-bit rounding rule as T1.
 Artifact per row: compare log plus transcript plus envelope line.
@@ -258,6 +259,7 @@ vulkaninfo | grep -i lavapipe
 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
   phase1_lavapipe_smoke --frames 30
 ```
+(Command shape. The exact binary name follows the landing PR, same as T0.)
 
 Expected: the example binary exits 0 and acquires and releases N
 frames through decode, import, render, acquire, release on a software
