@@ -346,3 +346,8 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     WASAPI shared (primary) + exclusive (plumbed, box-gated) backend
     with `wasapi` feature (workspace-windows reuse, default off).
     Matrix 418/418 + C 10/10 + msvc zero.
+35. libass-real merged (coordinator, push queued): hand-declared minimal
+    libass FFI (no new crate; crates.io libass-sys stale 2020) +
+    `AssSubtitleRenderer` (mpv draw_ass_rgba math, one documented
+    premultiply deviation) + 17 headless + 3 box-gated raster tests.
+    Feature link needs system libass (absent here). Matrix 436/436.

@@ -35,6 +35,10 @@
 
 ## IN PROGRESS
 
+- libass-real (`agent/libass-real`) MERGED locally (push queued):
+  hand-declared minimal FFI (no new crate — crates.io libass-sys stale)
+  + `AssSubtitleRenderer` + 17 headless tests + 3 box-gated raster tests.
+  Feature link needs system libass (absent here, recorded).
 - Known flake (unrelated, filed 2026-10-12): full-feature `engine-ffi`
   `--lib` stalls 60s+ in `stream_load_dispatch_reaches_the_handler`
   (custom-protocol dispatch); outside CI's headless matrix. Investigate
