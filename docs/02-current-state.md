@@ -325,3 +325,10 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     decode (CUDA-arm follow-up filed in TODO), VT link-time + Mac compile
     box-gated, D3D feature-msvc needs the box (ffmpeg sysroot). Matrix:
     367/367 + C 10/10 + msvc zero (stub/feature-max).
+32. Audio pump merged (`agent/audio-pump`): decode-thread-driven `AudioPump`
+    (bounded drain, EOF tail drain, seek reset + AvSync re-base per
+    playloop rule), session wiring with video-only degrade, NullBackend
+    behavior identical. S10 zero-deviation (no new threads). Thrown-away
+    real-media proof: 87 AAC frames reached NullBackend with sane timing.
+    Follow-up filed: `engine_audio_delay` extern for the ≤40 ms assertion.
+    Audible proof stays box-gated.
