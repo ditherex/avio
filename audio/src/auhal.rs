@@ -642,10 +642,10 @@ pub mod device {
 
     use objc2::rc::Retained;
     use objc2_audio_toolbox::{
-        kAudioUnitManufacturer_Apple, kAudioUnitProperty_Latency,
-        kAudioUnitProperty_SetRenderCallback, kAudioUnitProperty_StreamFormat,
-        kAudioUnitScope_Global, kAudioUnitScope_Input, kAudioUnitSubType_DefaultOutput,
-        kAudioUnitSubType_HALOutput, kAudioUnitType_Output, kAudioOutputUnitProperty_CurrentDevice,
+        kAudioOutputUnitProperty_CurrentDevice, kAudioUnitManufacturer_Apple,
+        kAudioUnitProperty_Latency, kAudioUnitProperty_SetRenderCallback,
+        kAudioUnitProperty_StreamFormat, kAudioUnitScope_Global, kAudioUnitScope_Input,
+        kAudioUnitSubType_DefaultOutput, kAudioUnitSubType_HALOutput, kAudioUnitType_Output,
         AURenderCallbackStruct, AudioComponentDescription, AudioComponentFindNext,
         AudioComponentInstanceDispose, AudioComponentInstanceNew, AudioOutputUnitStart,
         AudioOutputUnitStop, AudioUnit, AudioUnitGetProperty, AudioUnitInitialize,
@@ -969,9 +969,10 @@ pub mod device {
         let params: AsbdParams = super::asbd_params(adopted);
         let explicit = device_id.filter(|s| !s.is_empty());
         let device = match explicit {
-            Some(id) => Some(resolve_device(id).ok_or_else(|| {
-                AudioError::Init(format!("AUHAL device '{id}' not found"))
-            })?),
+            Some(id) => Some(
+                resolve_device(id)
+                    .ok_or_else(|| AudioError::Init(format!("AUHAL device '{id}' not found")))?,
+            ),
             None => None,
         };
         let component_subtype = match super::output_component(device_id) {

@@ -50,7 +50,8 @@ fn cpal_probe_is_stable_across_calls() {
     // box run can rely on "the default device" being unambiguous.
     let defaults = first.iter().filter(|d| d.is_default).count();
     assert_eq!(
-        defaults, 1,
+        defaults,
+        1,
         "exactly one device must be flagged default, got {defaults} of {}",
         first.len()
     );

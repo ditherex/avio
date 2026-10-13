@@ -571,7 +571,11 @@ pub fn probe_output_devices() -> Vec<AudioDeviceInfo> {
             Some(want) => id == *want || name == *want,
             None => false,
         };
-        out.push(AudioDeviceInfo { id, name, is_default });
+        out.push(AudioDeviceInfo {
+            id,
+            name,
+            is_default,
+        });
     }
     if !out.is_empty() && !out.iter().any(|d| d.is_default) {
         out[0].is_default = true;
@@ -829,8 +833,12 @@ mod tests {
             range(2, 8000, 192_000, CpalFormat::F32),
             range(2, 8000, 192_000, CpalFormat::I16),
         ];
-        let n = negotiate(req(44_100, 2, SampleFormat::S16), &ranges, &defcfg(2, 48_000, CpalFormat::F32))
-            .unwrap();
+        let n = negotiate(
+            req(44_100, 2, SampleFormat::S16),
+            &ranges,
+            &defcfg(2, 48_000, CpalFormat::F32),
+        )
+        .unwrap();
         assert_eq!(n.sample_format, CpalFormat::F32);
         assert_eq!(n.config.channels, 2);
         assert_eq!(n.config.sample_rate, 44_100);
@@ -848,8 +856,12 @@ mod tests {
     fn negotiate_rate_fallback_keeps_channels_at_device_rate() {
         // Stereo only goes to 48 kHz; 44.1 kHz stereo must fall back in rate.
         let ranges = vec![range(2, 48_000, 48_000, CpalFormat::F32)];
-        let n = negotiate(req(44_100, 2, SampleFormat::S16), &ranges, &defcfg(2, 48_000, CpalFormat::F32))
-            .unwrap();
+        let n = negotiate(
+            req(44_100, 2, SampleFormat::S16),
+            &ranges,
+            &defcfg(2, 48_000, CpalFormat::F32),
+        )
+        .unwrap();
         assert_eq!(n.config.channels, 2);
         assert_eq!(n.config.sample_rate, 48_000);
         assert_eq!(n.adopted.sample_rate, 48_000);
@@ -879,8 +891,12 @@ mod tests {
     fn negotiate_channel_fallback_adopts_default_config() {
         // No 6-channel range anywhere; default is stereo @ 48 kHz.
         let ranges = vec![range(2, 8000, 192_000, CpalFormat::F32)];
-        let n = negotiate(req(48_000, 6, SampleFormat::FloatPlanar), &ranges, &defcfg(2, 48_000, CpalFormat::F32))
-            .unwrap();
+        let n = negotiate(
+            req(48_000, 6, SampleFormat::FloatPlanar),
+            &ranges,
+            &defcfg(2, 48_000, CpalFormat::F32),
+        )
+        .unwrap();
         assert_eq!(n.config.channels, 2);
         assert_eq!(n.config.sample_rate, 48_000);
         assert_eq!(n.adopted.channels, 2);
@@ -889,8 +905,12 @@ mod tests {
     #[test]
     fn negotiate_i16_only_device_builds_i16_stream() {
         let ranges = vec![range(2, 8000, 96_000, CpalFormat::I16)];
-        let n = negotiate(req(48_000, 2, SampleFormat::S16), &ranges, &defcfg(2, 48_000, CpalFormat::I16))
-            .unwrap();
+        let n = negotiate(
+            req(48_000, 2, SampleFormat::S16),
+            &ranges,
+            &defcfg(2, 48_000, CpalFormat::I16),
+        )
+        .unwrap();
         assert_eq!(n.sample_format, CpalFormat::I16);
         // The caller-facing adopted format is still Float (backend quantizes).
         assert_eq!(n.adopted.format, SampleFormat::Float);
@@ -980,10 +1000,7 @@ mod tests {
     fn short_data_pads_silence_and_unknown_format_errors() {
         // Header claims 4 frames but only 1 frame of bytes is present.
         let f = s16_frame_stereo(&[[32767, 32767]]);
-        let f = AudioFrame {
-            nb_samples: 4,
-            ..f
-        };
+        let f = AudioFrame { nb_samples: 4, ..f };
         let p = frame_to_planar_f32(&f).unwrap();
         assert_eq!(p[0].len(), 4);
         assert_eq!(&p[0][1..], &[0.0; 3]);
@@ -1007,10 +1024,7 @@ mod tests {
         let down = mix_channels(vec![vec![1.0f32, 1.0], vec![-1.0, -1.0]], 1);
         assert_eq!(down, vec![vec![0.0, 0.0]]);
         // 3 → 2 keeps the first two channels.
-        let keep = mix_channels(
-            vec![vec![1.0f32], vec![2.0], vec![3.0]],
-            2,
-        );
+        let keep = mix_channels(vec![vec![1.0f32], vec![2.0], vec![3.0]], 2);
         assert_eq!(keep, vec![vec![1.0], vec![2.0]]);
         // 1 → 1 and 2 → 2 are identity.
         let id = mix_channels(vec![vec![7.0f32], vec![8.0]], 2);

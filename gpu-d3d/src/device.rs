@@ -40,10 +40,7 @@ pub enum AdapterSelector {
 /// format from step 1b. Both are checked so a device that cannot do either
 /// fails at `engine_create` rather than producing a black screen.
 #[cfg(feature = "d3d11")]
-pub const REQUIRED_FORMATS: &[DXGI_FORMAT] = &[
-    DXGI_FORMAT_NV12,
-    DXGI_FORMAT_B8G8R8A8_UNORM,
-];
+pub const REQUIRED_FORMATS: &[DXGI_FORMAT] = &[DXGI_FORMAT_NV12, DXGI_FORMAT_B8G8R8A8_UNORM];
 
 // ── Static requirement facts (Mode-A requirements query, docs/24 §2.2) ──────
 //
@@ -129,8 +126,8 @@ impl D3dDevice {
             D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0,
         };
         use windows::Win32::Graphics::Direct3D11::{
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-            ID3D11Device, ID3D11DeviceContext,
+            ID3D11Device, ID3D11DeviceContext, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
         };
 
         // ---------------- wrap path: adopt the caller's device -------------
@@ -183,12 +180,11 @@ impl D3dDevice {
             // reference and release exactly ours on drop.
             // SAFETY: `device` is a live ID3D11Device (caller contract on the wrap path,
             // or one we just created). GetImmediateContext only reads the vtable.
-            let context = unsafe { device.GetImmediateContext() }.map_err(|e| {
-                GpuD3dError::DeviceCreate {
+            let context =
+                unsafe { device.GetImmediateContext() }.map_err(|e| GpuD3dError::DeviceCreate {
                     hresult: hr_to_u32(e.code().0),
                     msg: format!("GetImmediateContext failed: {e}"),
-                }
-            })?;
+                })?;
 
             // Read the feature level and arm the lock BEFORE `device` moves
             // into the struct — both take a borrow.
@@ -222,49 +218,48 @@ impl D3dDevice {
         //
         // FL 11.0 first, 10.1 as floor — the baseline Ivy Bridge box reports
         // FL 11.0 with no D3D12 (docs/archive/11-windows-workstation.md §2).
-        let levels: [D3D_FEATURE_LEVEL; 2] =
-            [D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1];
-        let flags =
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+        let levels: [D3D_FEATURE_LEVEL; 2] = [D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1];
+        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
         let sdk = windows::Win32::Graphics::Direct3D11::D3D11_SDK_VERSION;
 
-        let try_create = |driver_type| -> Result<(Self, windows::core::HRESULT), windows::core::HRESULT> {
-            let mut device: Option<ID3D11Device> = None;
-            let mut context: Option<ID3D11DeviceContext> = None;
-            let mut level = D3D_FEATURE_LEVEL_10_1;
+        let try_create =
+            |driver_type| -> Result<(Self, windows::core::HRESULT), windows::core::HRESULT> {
+                let mut device: Option<ID3D11Device> = None;
+                let mut context: Option<ID3D11DeviceContext> = None;
+                let mut level = D3D_FEATURE_LEVEL_10_1;
 
-            let res = unsafe {
-                windows::Win32::Graphics::Direct3D11::D3D11CreateDevice(
-                    None::<&windows::Win32::Graphics::Dxgi::IDXGIAdapter>,
-                    driver_type,
-                    HMODULE::default(),
-                    flags,
-                    Some(&levels),
-                    sdk,
-                    Some(&mut device),
-                    Some(&mut level),
-                    Some(&mut context),
-                )
+                let res = unsafe {
+                    windows::Win32::Graphics::Direct3D11::D3D11CreateDevice(
+                        None::<&windows::Win32::Graphics::Dxgi::IDXGIAdapter>,
+                        driver_type,
+                        HMODULE::default(),
+                        flags,
+                        Some(&levels),
+                        sdk,
+                        Some(&mut device),
+                        Some(&mut level),
+                        Some(&mut context),
+                    )
+                };
+
+                match (res, device, context) {
+                    (Ok(()), Some(d), Some(c)) => Ok((
+                        Self {
+                            device: d,
+                            context: c,
+                            adapter: selector,
+                            feature_level: level,
+                            device_lock: None, // armed after the struct exists
+                        },
+                        windows::core::HRESULT(0),
+                    )),
+                    (Err(e), _, _) => Err(e.code()),
+                    // The API contract is that Ok implies both out-params are
+                    // populated; treat a violation as a hard failure rather than
+                    // papering over it with a placeholder device.
+                    (Ok(()), _, _) => Err(windows::core::HRESULT(0x8000_4005u32 as i32)),
+                }
             };
-
-            match (res, device, context) {
-                (Ok(()), Some(d), Some(c)) => Ok((
-                    Self {
-                        device: d,
-                        context: c,
-                        adapter: selector,
-                        feature_level: level,
-                        device_lock: None, // armed after the struct exists
-                    },
-                    windows::core::HRESULT(0),
-                )),
-                (Err(e), _, _) => Err(e.code()),
-                // The API contract is that Ok implies both out-params are
-                // populated; treat a violation as a hard failure rather than
-                // papering over it with a placeholder device.
-                (Ok(()), _, _) => Err(windows::core::HRESULT(0x8000_4005u32 as i32)),
-            }
-        };
 
         let driver = match selector {
             AdapterSelector::Warp => D3D_DRIVER_TYPE_WARP,
@@ -290,7 +285,10 @@ impl D3dDevice {
                             msg: format!(
                                 "D3D11CreateDevice failed for {} at FL 11.0/10.1 \
                                  (WARP fallback also attempted)",
-                                match selector { AdapterSelector::Warp => "WARP", AdapterSelector::Hardware => "hardware" }
+                                match selector {
+                                    AdapterSelector::Warp => "WARP",
+                                    AdapterSelector::Hardware => "hardware",
+                                }
                             ),
                         });
                     }
@@ -316,9 +314,7 @@ impl D3dDevice {
         // packed i32. The encoding is monotonic: 10_0 = 0xA000, 10_1 = 0xA100,
         // 11_0 = 0xB000 (verified in the windows-rs 0.62.2 bindings), so a
         // plain `<` on .0 is a valid ordering.
-        if dev.feature_level.0 < D3D_FEATURE_LEVEL_11_0.0
-            && dev.adapter != AdapterSelector::Warp
-        {
+        if dev.feature_level.0 < D3D_FEATURE_LEVEL_11_0.0 && dev.adapter != AdapterSelector::Warp {
             return Err(GpuD3dError::UnsupportedFeatureLevel {
                 got: format!("{:?}", dev.feature_level),
                 need: "11_0".into(),
@@ -509,8 +505,8 @@ impl D3d12Device {
     /// anything else is undefined behaviour (a bogus COM pointer aborts in
     /// the `AddRef`, it does not error — docs/20 §3.2).
     pub unsafe fn wrap(device: *mut std::ffi::c_void) -> Result<Self, GpuD3dError> {
-        use windows::Win32::Graphics::Direct3D12::ID3D12Device;
         use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 
         if device.is_null() {
             return Err(GpuD3dError::DeviceCreate {
@@ -656,8 +652,7 @@ fn actual_level(
 fn device_lock(
     device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
     wrap_path: bool,
-) -> Result<Option<windows::Win32::Graphics::Direct3D11::ID3D11Multithread>, GpuD3dError>
-{
+) -> Result<Option<windows::Win32::Graphics::Direct3D11::ID3D11Multithread>, GpuD3dError> {
     use windows::core::Interface;
     use windows::Win32::Graphics::Direct3D11::ID3D11Multithread;
 

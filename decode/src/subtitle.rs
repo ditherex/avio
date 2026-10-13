@@ -180,9 +180,7 @@ impl DecodedBitmap {
     /// True when the rectangle can ever display (mirrors the render-side
     /// `SubtitleEvent::is_valid` bitmap arm).
     pub fn is_valid(&self) -> bool {
-        self.w > 0
-            && self.h > 0
-            && self.bgra.len() == self.w as usize * self.h as usize * 4
+        self.w > 0 && self.h > 0 && self.bgra.len() == self.w as usize * self.h as usize * 4
     }
 }
 
@@ -312,9 +310,7 @@ pub fn expand_paletted_rect(
     }
     let w = width as usize;
     let h = height as usize;
-    let last_row = (h - 1)
-        .checked_mul(index_stride)?
-        .checked_add(w)?;
+    let last_row = (h - 1).checked_mul(index_stride)?.checked_add(w)?;
     if indices.len() < last_row {
         return None;
     }
@@ -360,14 +356,8 @@ pub fn composite_bitmap_rects(rects: &[DecodedBitmap]) -> Option<DecodedBitmap> 
     }
     let min_x = valid.iter().map(|r| r.x as i64).min()?;
     let min_y = valid.iter().map(|r| r.y as i64).min()?;
-    let max_x = valid
-        .iter()
-        .map(|r| r.x as i64 + r.w as i64)
-        .max()?;
-    let max_y = valid
-        .iter()
-        .map(|r| r.y as i64 + r.h as i64)
-        .max()?;
+    let max_x = valid.iter().map(|r| r.x as i64 + r.w as i64).max()?;
+    let max_y = valid.iter().map(|r| r.y as i64 + r.h as i64).max()?;
     let cw = (max_x - min_x) as u64;
     let ch = (max_y - min_y) as u64;
     let total = cw.checked_mul(ch)?.checked_mul(4)?;
@@ -495,7 +485,9 @@ impl SubtitleDecoder {
 
             let codec_ctx = unsafe { avcodec_alloc_context3(codec) };
             if codec_ctx.is_null() {
-                return Err(SubtitleError::Init("avcodec_alloc_context3 failed (OOM)".into()));
+                return Err(SubtitleError::Init(
+                    "avcodec_alloc_context3 failed (OOM)".into(),
+                ));
             }
 
             let fmt_ctx = demuxer.as_ptr();
@@ -514,7 +506,9 @@ impl SubtitleDecoder {
             let ret = unsafe { avcodec_open2(codec_ctx, codec, std::ptr::null_mut()) };
             if ret < 0 {
                 unsafe { avcodec_free_context(&mut (codec_ctx as *mut _)) };
-                return Err(SubtitleError::Init(format!("avcodec_open2 failed (ret={ret})")));
+                return Err(SubtitleError::Init(format!(
+                    "avcodec_open2 failed (ret={ret})"
+                )));
             }
 
             tracing::info!(

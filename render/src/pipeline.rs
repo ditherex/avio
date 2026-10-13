@@ -63,14 +63,10 @@ pub const VK_FORMAT_P010_2PLANE_420: u32 = 1000156013;
 // drifted from the Tier-0 wrap path and uploads would misdescribe texels.
 #[cfg(has_libplacebo)]
 const _: () = {
-    assert!(
-        VK_FORMAT_NV12_2PLANE_420
-            == ash::vk::Format::G8_B8R8_2PLANE_420_UNORM.as_raw() as u32
-    );
+    assert!(VK_FORMAT_NV12_2PLANE_420 == ash::vk::Format::G8_B8R8_2PLANE_420_UNORM.as_raw() as u32);
     assert!(
         VK_FORMAT_P010_2PLANE_420
-            == ash::vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
-                .as_raw() as u32
+            == ash::vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16.as_raw() as u32
     );
 };
 
@@ -103,9 +99,7 @@ pub(crate) struct SoftwareUploadPlan {
 ///   `UnsupportedFormat`.
 ///
 /// The uploader never assumes `stride == width * bytes_per_pixel`.
-pub(crate) fn software_upload_plan(
-    frame: &CpuFrame,
-) -> Result<SoftwareUploadPlan, RenderError> {
+pub(crate) fn software_upload_plan(frame: &CpuFrame) -> Result<SoftwareUploadPlan, RenderError> {
     let bytes_per_sample = match frame.pix_fmt {
         AV_PIX_FMT_NV12 => 1usize,
         AV_PIX_FMT_P010 => 2usize,
@@ -245,8 +239,8 @@ unsafe impl Send for RenderOutput {}
 #[cfg(has_libplacebo)]
 struct PlaceboInner {
     ctx_ptr: *mut ffi::EnginePlCtx,
-    vk_ptr:  *mut ffi::EnginePlVk,
-    rr_ptr:  *mut ffi::EnginePlRenderer,
+    vk_ptr: *mut ffi::EnginePlVk,
+    rr_ptr: *mut ffi::EnginePlRenderer,
 }
 
 #[cfg(has_libplacebo)]
@@ -268,9 +262,7 @@ impl RenderPipeline {
     ///
     /// Requires the `libplacebo` Cargo feature to be enabled; without it
     /// this always returns [`RenderError::NotBuilt`].
-    pub fn create(
-        device: &engine_gpu_vulkan::VulkanDevice,
-    ) -> Result<Self, RenderError> {
+    pub fn create(device: &engine_gpu_vulkan::VulkanDevice) -> Result<Self, RenderError> {
         #[cfg(not(feature = "libplacebo"))]
         {
             let _ = device;
@@ -284,9 +276,7 @@ impl RenderPipeline {
     }
 
     #[cfg(feature = "libplacebo")]
-    fn create_placebo(
-        device: &engine_gpu_vulkan::VulkanDevice,
-    ) -> Result<Self, RenderError> {
+    fn create_placebo(device: &engine_gpu_vulkan::VulkanDevice) -> Result<Self, RenderError> {
         use ash::vk::Handle;
 
         // ── 1. libplacebo context ─────────────────────────────────────────
@@ -343,7 +333,11 @@ impl RenderPipeline {
         tracing::info!("libplacebo render pipeline created");
 
         Ok(Self {
-            inner: PlaceboInner { ctx_ptr, vk_ptr, rr_ptr },
+            inner: PlaceboInner {
+                ctx_ptr,
+                vk_ptr,
+                rr_ptr,
+            },
         })
     }
 
@@ -385,10 +379,18 @@ impl RenderPipeline {
         use ash::vk::Handle;
 
         let PlaceboInner { vk_ptr, .. } = &self.inner;
-        let vk  = *vk_ptr;
+        let vk = *vk_ptr;
 
-        let out_w = if params.output_width  == 0 { input.width  } else { params.output_width  };
-        let out_h = if params.output_height == 0 { input.height } else { params.output_height };
+        let out_w = if params.output_width == 0 {
+            input.width
+        } else {
+            params.output_width
+        };
+        let out_h = if params.output_height == 0 {
+            input.height
+        } else {
+            params.output_height
+        };
 
         // ── Wrap the input VkImage ────────────────────────────────────────
         //
@@ -402,7 +404,7 @@ impl RenderPipeline {
             ffi::engine_pl_wrap_vkimage(
                 vk,
                 input.vk_image_handle(),
-                input.width  as i32,
+                input.width as i32,
                 input.height as i32,
                 input.format,
                 vk_sampled_transfer_src,
@@ -419,17 +421,14 @@ impl RenderPipeline {
         // no pending semaphore.  libplacebo will transition it as needed.
         unsafe {
             ffi::engine_pl_tex_release(
-                vk,
-                src_tex,
-                /* VK_IMAGE_LAYOUT_UNDEFINED */ 0,
-                /* access: none              */ 0,
-                /* sem_in: none              */ 0,
+                vk, src_tex, /* VK_IMAGE_LAYOUT_UNDEFINED */ 0,
+                /* access: none              */ 0, /* sem_in: none              */ 0,
             );
         }
 
         self.render_tail(
             src_tex,
-            input.width  as i32,
+            input.width as i32,
             input.height as i32,
             params,
             out_w,
@@ -461,13 +460,11 @@ impl RenderPipeline {
         out_h: u32,
     ) -> Result<RenderOutput, RenderError> {
         let PlaceboInner { vk_ptr, rr_ptr, .. } = &self.inner;
-        let vk  = *vk_ptr;
-        let rr  = *rr_ptr;
+        let vk = *vk_ptr;
+        let rr = *rr_ptr;
 
         // ── Create the output texture ─────────────────────────────────────
-        let dst_tex = unsafe {
-            ffi::engine_pl_create_output_tex(vk, out_w as i32, out_h as i32)
-        };
+        let dst_tex = unsafe { ffi::engine_pl_create_output_tex(vk, out_w as i32, out_h as i32) };
 
         if dst_tex.is_null() {
             // Clean up the wrapped src before returning the error.
@@ -512,7 +509,9 @@ impl RenderPipeline {
 
         let ok = unsafe {
             ffi::engine_pl_render_image(
-                rr, vk, src_tex,
+                rr,
+                vk,
+                src_tex,
                 src_width,
                 src_height,
                 color.color_primaries,
@@ -537,9 +536,7 @@ impl RenderPipeline {
         if !ok {
             let mut d = dst_tex;
             unsafe { ffi::engine_pl_tex_destroy(vk, &mut d) };
-            return Err(RenderError::Placebo(
-                "engine_pl_render_image failed".into(),
-            ));
+            return Err(RenderError::Placebo("engine_pl_render_image failed".into()));
         }
 
         // ── Hold the output for the presenter ─────────────────────────────
@@ -556,15 +553,17 @@ impl RenderPipeline {
         }
 
         tracing::trace!(
-            src_w = src_width, src_h = src_height,
-            dst_w = out_w, dst_h = out_h,
+            src_w = src_width,
+            src_h = src_height,
+            dst_w = out_w,
+            dst_h = out_h,
             vk_image,
             "libplacebo render complete"
         );
 
         Ok(RenderOutput {
             vk_image,
-            width:  out_w,
+            width: out_w,
             height: out_h,
             drop_state: RenderOutputDrop {
                 vk_ptr: vk,
@@ -618,8 +617,16 @@ impl RenderPipeline {
         let PlaceboInner { vk_ptr, .. } = &self.inner;
         let vk = *vk_ptr;
 
-        let out_w = if params.output_width  == 0 { frame.width  } else { params.output_width  };
-        let out_h = if params.output_height == 0 { frame.height } else { params.output_height };
+        let out_w = if params.output_width == 0 {
+            frame.width
+        } else {
+            params.output_width
+        };
+        let out_h = if params.output_height == 0 {
+            frame.height
+        } else {
+            params.output_height
+        };
 
         // Plane pointers borrow the CpuFrame; the shim copies them during the
         // call (no async callback), so they are dead immediately after return
@@ -636,7 +643,7 @@ impl RenderPipeline {
         let src_tex = unsafe {
             ffi::engine_pl_upload_sw_frame(
                 vk,
-                frame.width  as i32,
+                frame.width as i32,
                 frame.height as i32,
                 plan.vk_format,
                 plane_ptrs.as_ptr(),
@@ -652,17 +659,14 @@ impl RenderPipeline {
 
         unsafe {
             ffi::engine_pl_tex_release(
-                vk,
-                src_tex,
-                /* VK_IMAGE_LAYOUT_UNDEFINED */ 0,
-                /* access: none              */ 0,
-                /* sem_in: none              */ 0,
+                vk, src_tex, /* VK_IMAGE_LAYOUT_UNDEFINED */ 0,
+                /* access: none              */ 0, /* sem_in: none              */ 0,
             );
         }
 
         self.render_tail(
             src_tex,
-            frame.width  as i32,
+            frame.width as i32,
             frame.height as i32,
             params,
             out_w,
@@ -735,10 +739,7 @@ mod tests {
             width: w,
             height: h,
             pix_fmt: AV_PIX_FMT_P010,
-            planes: [
-                vec![0xABu8; stride * uh],
-                vec![0xCDu8; stride * uh / 2],
-            ],
+            planes: [vec![0xABu8; stride * uh], vec![0xCDu8; stride * uh / 2]],
             strides: [stride, stride],
             color_metadata: ColorMetadata::default(),
             pts_us: 0,

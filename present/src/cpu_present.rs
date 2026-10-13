@@ -54,7 +54,9 @@
 
 use std::num::NonZeroU32;
 
-use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle};
+use raw_window_handle::{
+    DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
+};
 
 use crate::cpu::{convert_nv12_to_xrgb, convert_p010_to_xrgb, full_frame_damage, DamageRect};
 use crate::{BorrowedWindow, PresentError};
@@ -287,7 +289,9 @@ impl CpuPresenter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use raw_window_handle::{RawDisplayHandle, RawWindowHandle, XlibDisplayHandle, XlibWindowHandle};
+    use raw_window_handle::{
+        RawDisplayHandle, RawWindowHandle, XlibDisplayHandle, XlibWindowHandle,
+    };
 
     fn headless_window(width: u32, height: u32) -> BorrowedWindow {
         BorrowedWindow::new(
@@ -337,7 +341,10 @@ mod tests {
             width: NonZeroU32::new(full.width).expect("non-zero"),
             height: NonZeroU32::new(full.height).expect("non-zero"),
         };
-        assert_eq!((sb.x, sb.y, sb.width.get(), sb.height.get()), (0, 0, 640, 480));
+        assert_eq!(
+            (sb.x, sb.y, sb.width.get(), sb.height.get()),
+            (0, 0, 640, 480)
+        );
 
         let over = DamageRect {
             x: 600,
@@ -367,7 +374,11 @@ mod tests {
         }
         eprintln!(
             "SKIP-NOTE: to_softbuffer_rect on-window {}",
-            if ok_case { "asserted" } else { "skipped (no display)" }
+            if ok_case {
+                "asserted"
+            } else {
+                "skipped (no display)"
+            }
         );
     }
 }

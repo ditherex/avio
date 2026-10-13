@@ -30,9 +30,9 @@
 //! * Vulkan spec §47.2 "File Descriptor External Memory"
 //! * VA-API spec: `va/va_drmcommon.h` — `VADRMPRIMESurfaceDescriptor`
 
-use engine_decode::hw_frame::{CpuFrame, HwFrame, HwSurfaceHandle};
 #[cfg(all(target_os = "linux", any(test, feature = "linux-vaapi-vulkan")))]
 use engine_decode::hw_frame::ColorMetadata;
+use engine_decode::hw_frame::{CpuFrame, HwFrame, HwSurfaceHandle};
 use engine_gpu_vulkan::VulkanDevice;
 
 use crate::InteropError;
@@ -112,11 +112,7 @@ mod va_ffi {
         /// Open a VA display from a DRM file descriptor.
         pub fn vaGetDisplayDRM(fd: c_int) -> VADisplay;
         /// Initialise VA-API on a display; populates major/minor version.
-        pub fn vaInitialize(
-            dpy: VADisplay,
-            major: *mut c_int,
-            minor: *mut c_int,
-        ) -> i32;
+        pub fn vaInitialize(dpy: VADisplay, major: *mut c_int, minor: *mut c_int) -> i32;
         /// Terminate (and free) a VA display obtained from `vaGetDisplayDRM`.
         pub fn vaTerminate(dpy: VADisplay) -> i32;
         /// Export a surface as DRM PRIME 2 file descriptors.
@@ -268,8 +264,7 @@ pub fn import_vaapi_to_vulkan(
 
     if *drm_device_fd < 0 {
         return Err(InteropError::Other(
-            "drm_device_fd is -1; Phase 1 requires a real fd from av_hwdevice_ctx_create"
-                .into(),
+            "drm_device_fd is -1; Phase 1 requires a real fd from av_hwdevice_ctx_create".into(),
         ));
     }
 
@@ -419,8 +414,8 @@ pub fn import_vaapi_to_vulkan(
             _ => vk::ImageAspectFlags::MEMORY_PLANE_3_EXT,
         };
 
-        let mut plane_mem_req_info = vk::ImagePlaneMemoryRequirementsInfo::default()
-            .plane_aspect(plane_aspect);
+        let mut plane_mem_req_info =
+            vk::ImagePlaneMemoryRequirementsInfo::default().plane_aspect(plane_aspect);
         let mut mem_req2 = vk::MemoryRequirements2::default();
         let mem_req_info = vk::ImageMemoryRequirementsInfo2::default()
             .image(image)
@@ -439,9 +434,7 @@ pub fn import_vaapi_to_vulkan(
             // need host-visible access.
             vk::MemoryPropertyFlags::empty(),
         )
-        .ok_or_else(|| {
-            InteropError::Vulkan("no suitable memory type for DMA-BUF import".into())
-        })?;
+        .ok_or_else(|| InteropError::Vulkan("no suitable memory type for DMA-BUF import".into()))?;
 
         // Import the fd (duplicated by the kernel when vkAllocateMemory is
         // called; we keep our copy to close on drop).
@@ -491,7 +484,8 @@ pub fn import_vaapi_to_vulkan(
                     // vkBindImageMemory2 below.  The outer `&mut` is omitted
                     // because the unsafe block already returns `&mut T`.
                     unsafe {
-                        let ptr = bind_plane_infos.as_ptr().add(i) as *mut vk::BindImagePlaneMemoryInfo;
+                        let ptr =
+                            bind_plane_infos.as_ptr().add(i) as *mut vk::BindImagePlaneMemoryInfo;
                         &mut *ptr
                     },
                 )
@@ -515,9 +509,10 @@ pub fn import_vaapi_to_vulkan(
     }
 
     // Keep the primary DMA-BUF fd alive for the frame lifetime.
-    let primary_fd = owned_fds.into_iter().next().ok_or_else(|| {
-        InteropError::VaapiExport("no DMA-BUF fd in export descriptor".into())
-    })?;
+    let primary_fd = owned_fds
+        .into_iter()
+        .next()
+        .ok_or_else(|| InteropError::VaapiExport("no DMA-BUF fd in export descriptor".into()))?;
 
     tracing::debug!(
         vk_format = ?vk_format,
@@ -656,18 +651,21 @@ fn extract_plane_rows(
     let span = src_stride
         .checked_mul(rows)
         .ok_or_else(|| InteropError::VaapiExport("VAAPI readback: stride*rows overflow".into()))?;
-    let end = offset
-        .checked_add(span)
-        .ok_or_else(|| InteropError::VaapiExport("VAAPI readback: plane offset+span overflow".into()))?;
+    let end = offset.checked_add(span).ok_or_else(|| {
+        InteropError::VaapiExport("VAAPI readback: plane offset+span overflow".into())
+    })?;
     if end > data.len() {
         return Err(InteropError::VaapiExport(format!(
             "VAAPI readback: plane range [{offset}..{end}) overruns mapped buffer (len {})",
             data.len()
         )));
     }
-    let mut out = vec![0u8; row_bytes.checked_mul(rows).ok_or_else(|| {
-        InteropError::VaapiExport("VAAPI readback: row_bytes*rows overflow".into())
-    })?];
+    let mut out = vec![
+        0u8;
+        row_bytes.checked_mul(rows).ok_or_else(|| {
+            InteropError::VaapiExport("VAAPI readback: row_bytes*rows overflow".into())
+        })?
+    ];
     for y in 0..rows {
         let src = offset + y * src_stride;
         let dst = y * row_bytes;
@@ -891,8 +889,7 @@ impl VaDownload for LibvaDownload {
             if st == va_ffi::VA_STATUS_SUCCESS {
                 // Accept only gated fourccs at matching dims (mpv `:269-279`);
                 // anything else is destroyed and falls through to create+get.
-                if (image.format.fourcc == VA_FOURCC_NV12
-                    || image.format.fourcc == VA_FOURCC_P010)
+                if (image.format.fourcc == VA_FOURCC_NV12 || image.format.fourcc == VA_FOURCC_P010)
                     && image.width as u32 == width
                     && image.height as u32 == height
                     && image.num_planes >= 2
@@ -942,8 +939,7 @@ impl VaDownload for LibvaDownload {
                 )));
             }
             let data_size = image.data_size as usize;
-            let mapped_bytes =
-                std::slice::from_raw_parts(mapped as *const u8, data_size);
+            let mapped_bytes = std::slice::from_raw_parts(mapped as *const u8, data_size);
             // Validate plane extents against the mapped range *before* the
             // copy: a lying driver must not cause an out-of-bounds read.
             for plane in 0..2 {
@@ -962,9 +958,7 @@ impl VaDownload for LibvaDownload {
                             })?,
                     )
                     .ok_or_else(|| {
-                        InteropError::VaapiExport(
-                            "VAAPI readback: offset+span overflow".into(),
-                        )
+                        InteropError::VaapiExport("VAAPI readback: offset+span overflow".into())
                     })?;
                 if end > data_size {
                     va_ffi::vaUnmapBuffer(display, image.buf);
@@ -1017,7 +1011,8 @@ unsafe fn create_get_image(
             )));
         }
         let mut formats = vec![
-            std::mem::MaybeUninit::<va_ffi::VAImageFormat>::zeroed().assume_init();
+            std::mem::MaybeUninit::<va_ffi::VAImageFormat>::zeroed()
+                .assume_init();
             max as usize
         ];
         let mut count = 0;
@@ -1193,7 +1188,14 @@ mod readback_tests {
         assert!(validate_readback_dims(1920, 1080).is_ok());
         assert!(validate_readback_dims(3840, 2160).is_ok());
         assert!(validate_readback_dims(2, 2).is_ok());
-        for (w, h) in [(0, 1080), (1920, 0), (0, 0), (1920, 1081), (1921, 1080), (7, 5)] {
+        for (w, h) in [
+            (0, 1080),
+            (1920, 0),
+            (0, 0),
+            (1920, 1081),
+            (1921, 1080),
+            (7, 5),
+        ] {
             let err = validate_readback_dims(w, h).expect_err("must reject");
             assert!(
                 matches!(err, InteropError::UnsupportedFormat(_)),
@@ -1288,8 +1290,7 @@ mod readback_tests {
             offsets: [0, (stride * 4) as u32],
             data,
         };
-        let cpu =
-            assemble_cpu_frame(8, 4, 0, &ColorMetadata::default(), &img).expect("assemble");
+        let cpu = assemble_cpu_frame(8, 4, 0, &ColorMetadata::default(), &img).expect("assemble");
         assert_eq!(cpu.pix_fmt, CpuFrame::PIX_FMT_P010);
         assert_eq!(cpu.strides, [16, 16]);
         assert_eq!(cpu.planes[0].len(), 64);
@@ -1321,8 +1322,8 @@ mod readback_tests {
     fn assemble_rejects_small_image() {
         let mut img = mock_nv12_image();
         img.width = 4; // driver image smaller than the frame
-        let err = assemble_cpu_frame(8, 4, 0, &ColorMetadata::default(), &img)
-            .expect_err("must reject");
+        let err =
+            assemble_cpu_frame(8, 4, 0, &ColorMetadata::default(), &img).expect_err("must reject");
         assert!(matches!(err, InteropError::VaapiExport(_)), "msg: {err}");
     }
 
@@ -1406,8 +1407,8 @@ mod readback_tests {
     #[test]
     fn seam_propagates_driver_failure() {
         let mock = MockDownload::failing("vaSyncSurface failed (status=-1)");
-        let err = readback_vaapi_with_source(&vaapi_frame(8, 4), &mock)
-            .expect_err("must propagate");
+        let err =
+            readback_vaapi_with_source(&vaapi_frame(8, 4), &mock).expect_err("must propagate");
         assert_eq!(mock.calls.get(), 1);
         assert!(
             matches!(err, InteropError::VaapiExport(_)),

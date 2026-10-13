@@ -340,37 +340,40 @@ impl HwDeviceCtx {
             // can hand it to the interop layer later for vaExportSurfaceHandle.
             // FFmpeg opens its own fd internally; our copy is independent.
             #[cfg(target_os = "linux")]
-            let drm_render_fd: Option<std::os::unix::io::OwnedFd> = if kind == HwAccelKind::Vaapi
-                && !path_str.is_empty()
-            {
-                use std::os::unix::io::OwnedFd;
-                use std::os::fd::FromRawFd as _;
-                let c_path = CString::new(path_str).ok();
-                let fd = c_path
-                    .as_ref()
-                    .map(|p| {
-                        // SAFETY: p is a valid NUL-terminated C string.
-                        unsafe { libc::open(p.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) }
-                    })
-                    .unwrap_or(-1);
-                if fd >= 0 {
-                    tracing::debug!(path = path_str, fd, "opened DRM render node for VAAPI interop");
-                    // SAFETY: fd is a valid, open file descriptor we just created.
-                    Some(unsafe { OwnedFd::from_raw_fd(fd) })
-                } else {
-                    // Non-fatal: log a warning; the interop layer will fail at
-                    // export time with a clearer message.
-                    tracing::warn!(
-                        path = path_str,
-                        "failed to open DRM render node (errno={}); \
+            let drm_render_fd: Option<std::os::unix::io::OwnedFd> =
+                if kind == HwAccelKind::Vaapi && !path_str.is_empty() {
+                    use std::os::fd::FromRawFd as _;
+                    use std::os::unix::io::OwnedFd;
+                    let c_path = CString::new(path_str).ok();
+                    let fd = c_path
+                        .as_ref()
+                        .map(|p| {
+                            // SAFETY: p is a valid NUL-terminated C string.
+                            unsafe { libc::open(p.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) }
+                        })
+                        .unwrap_or(-1);
+                    if fd >= 0 {
+                        tracing::debug!(
+                            path = path_str,
+                            fd,
+                            "opened DRM render node for VAAPI interop"
+                        );
+                        // SAFETY: fd is a valid, open file descriptor we just created.
+                        Some(unsafe { OwnedFd::from_raw_fd(fd) })
+                    } else {
+                        // Non-fatal: log a warning; the interop layer will fail at
+                        // export time with a clearer message.
+                        tracing::warn!(
+                            path = path_str,
+                            "failed to open DRM render node (errno={}); \
                          VAAPI→Vulkan interop will not work",
-                        unsafe { *libc::__errno_location() }
-                    );
+                            unsafe { *libc::__errno_location() }
+                        );
+                        None
+                    }
+                } else {
                     None
-                }
-            } else {
-                None
-            };
+                };
 
             let mut av_hw_device_ctx: *mut AVBufferRef = std::ptr::null_mut();
 
@@ -414,10 +417,7 @@ impl HwDeviceCtx {
                          driver (Nouveau/NVIDIA); box proof needs VDPAU-capable hardware",
                     );
                 }
-                return Err(DecodeError::HwAccelInit {
-                    accel: kind,
-                    msg,
-                });
+                return Err(DecodeError::HwAccelInit { accel: kind, msg });
             }
 
             tracing::debug!(
@@ -545,7 +545,10 @@ impl HwDeviceCtx {
     #[cfg(all(feature = "ffmpeg", target_os = "linux"))]
     pub(crate) fn drm_fd(&self) -> std::os::unix::io::RawFd {
         use std::os::unix::io::AsRawFd;
-        self.drm_render_fd.as_ref().map(|f| f.as_raw_fd()).unwrap_or(-1)
+        self.drm_render_fd
+            .as_ref()
+            .map(|f| f.as_raw_fd())
+            .unwrap_or(-1)
     }
 
     /// Obtain a new reference to the underlying `AVBufferRef`.

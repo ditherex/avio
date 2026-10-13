@@ -122,9 +122,7 @@ impl D3dFrame {
     /// The owned decoder texture (the `AddRef` taken at import), if this
     /// frame was built by [`D3dFrame::wrap_d3d11va`].
     #[cfg(all(target_os = "windows", feature = "d3d11"))]
-    pub fn texture(
-        &self,
-    ) -> Option<&windows::Win32::Graphics::Direct3D11::ID3D11Texture2D> {
+    pub fn texture(&self) -> Option<&windows::Win32::Graphics::Direct3D11::ID3D11Texture2D> {
         self.owned_texture.as_ref()
     }
 
@@ -141,9 +139,7 @@ impl D3dFrame {
     /// The owned D3D12 committed resource (the upload written at import), if
     /// this frame was built by [`D3dFrame::upload_cpu_frame_d3d12`].
     #[cfg(all(target_os = "windows", feature = "d3d12"))]
-    pub fn resource_d3d12(
-        &self,
-    ) -> Option<&windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    pub fn resource_d3d12(&self) -> Option<&windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
         self.owned_resource.as_ref()
     }
 
@@ -170,15 +166,15 @@ impl D3dFrame {
         device_ptr: *mut c_void,
         source_guard: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) -> Result<Self, GpuD3dError> {
+        use windows::core::Interface as _;
         use windows::Win32::Graphics::Direct3D11::{
-            D3D11_BIND_FLAG, D3D11_BIND_SHADER_RESOURCE, ID3D11Device, ID3D11Texture2D,
+            ID3D11Device, ID3D11Texture2D, D3D11_BIND_FLAG, D3D11_BIND_SHADER_RESOURCE,
         };
         use windows::Win32::Graphics::Dxgi::Common::{
             DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_P016,
-            DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R16G16_UNORM,
-            DXGI_FORMAT_R16_UNORM,
+            DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R8G8_UNORM,
+            DXGI_FORMAT_R8_UNORM,
         };
-        use windows::core::Interface as _;
 
         // ── Adopt (AddRef exactly once) ──────────────────────────────────
         // Same pattern as `adopt_device` in `device.rs`: `from_raw_borrowed`
@@ -187,13 +183,12 @@ impl D3dFrame {
         // docs/20 §1.3).
         //
         // SAFETY: caller contract — live texture or null.
-        let borrowed =
-            unsafe { ID3D11Texture2D::from_raw_borrowed(&texture_ptr) }.ok_or(
-                GpuD3dError::DeviceCreate {
-                    hresult: crate::E_INVALIDARG,
-                    msg: "d3d11va import given a null texture pointer".into(),
-                },
-            )?;
+        let borrowed = unsafe { ID3D11Texture2D::from_raw_borrowed(&texture_ptr) }.ok_or(
+            GpuD3dError::DeviceCreate {
+                hresult: crate::E_INVALIDARG,
+                msg: "d3d11va import given a null texture pointer".into(),
+            },
+        )?;
         // `borrowed` is a live borrow, so cloning AddRefs a reference that
         // exists. This one clone is the only reference ever released.
         let texture: ID3D11Texture2D = borrowed.clone();
@@ -263,13 +258,12 @@ impl D3dFrame {
         // `CreateShaderResourceView` only reads the vtable.
         //
         // SAFETY: caller contract — live device or null.
-        let device_borrowed =
-            unsafe { ID3D11Device::from_raw_borrowed(&device_ptr) }.ok_or(
-                GpuD3dError::DeviceCreate {
-                    hresult: crate::E_INVALIDARG,
-                    msg: "d3d11va import given a null device pointer".into(),
-                },
-            )?;
+        let device_borrowed = unsafe { ID3D11Device::from_raw_borrowed(&device_ptr) }.ok_or(
+            GpuD3dError::DeviceCreate {
+                hresult: crate::E_INVALIDARG,
+                msg: "d3d11va import given a null device pointer".into(),
+            },
+        )?;
 
         // ── Per-plane SRVs at import ─────────────────────────────────────
         // mpv `ra_d3d11.c:300-342`: explicit plane format plus
@@ -351,15 +345,14 @@ impl D3dFrame {
         device: &crate::D3dDevice,
         cpu: &CpuFrame,
     ) -> Result<Self, GpuD3dError> {
+        use windows::core::Interface as _;
         use windows::Win32::Graphics::Direct3D11::{
-            D3D11_BIND_DECODER, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
-            D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11Texture2D,
+            ID3D11Device, ID3D11Texture2D, D3D11_BIND_DECODER, D3D11_BIND_SHADER_RESOURCE,
+            D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
         };
         use windows::Win32::Graphics::Dxgi::Common::{
-            DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_UNKNOWN,
-            DXGI_SAMPLE_DESC,
+            DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
         };
-        use windows::core::Interface as _;
 
         // Gate first: a rejected pixfmt must never allocate (same
         // gate-before-copy ordering as the staging arm).
@@ -405,12 +398,11 @@ impl D3dFrame {
         }
         // SAFETY: `raw` is a live `ID3D11Device *` borrowed from `device`
         // (`device_ptr` contract), valid for the `&D3dDevice` borrow.
-        let borrowed = unsafe { ID3D11Device::from_raw_borrowed(&raw) }.ok_or(
-            GpuD3dError::DeviceCreate {
+        let borrowed =
+            unsafe { ID3D11Device::from_raw_borrowed(&raw) }.ok_or(GpuD3dError::DeviceCreate {
                 hresult: crate::E_INVALIDARG,
                 msg: "cpu upload given a null device pointer".into(),
-            },
-        )?;
+            })?;
         let d3d: ID3D11Device = borrowed.clone();
 
         // Single-slice texture at container dims (the readback already
@@ -448,10 +440,12 @@ impl D3dFrame {
         // finding). `UpdateSubresource` is queue-synchronous: it returns
         // after the copy is queued behind decoder writes on the single shared
         // device — no fence (docs/22 §1f).
-        let _guard = device.enter_device_lock().ok_or_else(|| GpuD3dError::DeviceCreate {
-            hresult: crate::E_FAIL,
-            msg: "cpu upload refused: device exposes no ID3D11Multithread lock".into(),
-        })?;
+        let _guard = device
+            .enter_device_lock()
+            .ok_or_else(|| GpuD3dError::DeviceCreate {
+                hresult: crate::E_FAIL,
+                msg: "cpu upload refused: device exposes no ID3D11Multithread lock".into(),
+            })?;
         let ctx = device.context();
         // SAFETY: `texture` is a live `DEFAULT`-usage texture; `bytes`
         // holds the validated contiguous upload range for its lifetime;
@@ -571,18 +565,16 @@ impl D3dFrame {
         device: &crate::D3d12Device,
         cpu: &CpuFrame,
     ) -> Result<Self, GpuD3dError> {
+        use windows::core::Interface as _;
         use windows::Win32::Graphics::Direct3D12::{
-            D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_HEAP_FLAG_NONE,
-            D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_UPLOAD,
-            D3D12_MEMORY_POOL_UNKNOWN, D3D12_RESOURCE_DESC,
-            D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE,
+            ID3D12Device, ID3D12Resource, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_HEAP_FLAG_NONE,
+            D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_UPLOAD, D3D12_MEMORY_POOL_UNKNOWN,
+            D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE,
             D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_TEXTURE_LAYOUT_UNKNOWN,
-            ID3D12Device, ID3D12Resource,
         };
         use windows::Win32::Graphics::Dxgi::Common::{
             DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010,
         };
-        use windows::core::Interface as _;
 
         // Gate first: a rejected pixfmt must never allocate (same
         // gate-before-copy ordering as the D3D11 upload and the staging arm).
@@ -628,15 +620,19 @@ impl D3dFrame {
         // touched (same cast-is-the-gate rule as the `u32` row-pitch gate).
         let luma_depth_u32: u32 = luma_len.try_into().map_err(|_| GpuD3dError::DeviceCreate {
             hresult: crate::E_INVALIDARG,
-            msg: format!("d3d12 cpu upload luma plane {luma_len} bytes does not fit u32 depth pitch"),
+            msg: format!(
+                "d3d12 cpu upload luma plane {luma_len} bytes does not fit u32 depth pitch"
+            ),
         })?;
         let chroma_depth_u32: u32 =
-            chroma_len.try_into().map_err(|_| GpuD3dError::DeviceCreate {
-                hresult: crate::E_INVALIDARG,
-                msg: format!(
+            chroma_len
+                .try_into()
+                .map_err(|_| GpuD3dError::DeviceCreate {
+                    hresult: crate::E_INVALIDARG,
+                    msg: format!(
                     "d3d12 cpu upload chroma plane {chroma_len} bytes does not fit u32 depth pitch"
                 ),
-            })?;
+                })?;
 
         // Borrow the shared device (no refcount change — `device` stays owned
         // by the caller; `CreateCommittedResource` only reads the vtable).
@@ -650,12 +646,11 @@ impl D3dFrame {
         }
         // SAFETY: `raw` is a live `ID3D12Device *` borrowed from `device`
         // (`device_ptr` contract), valid for the `&D3d12Device` borrow.
-        let borrowed = unsafe { ID3D12Device::from_raw_borrowed(&raw) }.ok_or(
-            GpuD3dError::DeviceCreate {
+        let borrowed =
+            unsafe { ID3D12Device::from_raw_borrowed(&raw) }.ok_or(GpuD3dError::DeviceCreate {
                 hresult: crate::E_INVALIDARG,
                 msg: "d3d12 cpu upload given a null device pointer".into(),
-            },
-        )?;
+            })?;
         let d3d: ID3D12Device = borrowed.clone();
 
         // Single-slice texture at container dims (the readback already
@@ -743,16 +738,12 @@ impl D3dFrame {
         // D3D11 `wrap_d3d11va` precedent — the texture size is authoritative).
         // SAFETY: `resource` is live; `GetDesc` only reads it.
         let got = unsafe { resource.GetDesc() };
-        if got.Format != dxgi_format
-            || got.Width != cpu.width as u64
-            || got.Height != cpu.height
-        {
+        if got.Format != dxgi_format || got.Width != cpu.width as u64 || got.Height != cpu.height {
             return Err(GpuD3dError::DeviceCreate {
                 hresult: crate::E_FAIL,
                 msg: format!(
                     "d3d12 cpu upload GetDesc mismatch: want {:?} {}x{}, got {:?} {}x{}",
-                    dxgi_format, cpu.width, cpu.height,
-                    got.Format, got.Width, got.Height,
+                    dxgi_format, cpu.width, cpu.height, got.Format, got.Width, got.Height,
                 ),
             });
         }
@@ -802,14 +793,12 @@ fn create_plane_views(
     texture: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
     plane_formats: [windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT; 2],
     subresource: u32,
-) -> Result<
-    [Option<windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView>; 2],
-    GpuD3dError,
-> {
+) -> Result<[Option<windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView>; 2], GpuD3dError>
+{
     use windows::Win32::Graphics::Direct3D::D3D_SRV_DIMENSION_TEXTURE2DARRAY;
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
-        D3D11_TEX2D_ARRAY_SRV, ID3D11ShaderResourceView,
+        ID3D11ShaderResourceView, D3D11_SHADER_RESOURCE_VIEW_DESC,
+        D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_ARRAY_SRV,
     };
 
     let mut plane_views: [Option<ID3D11ShaderResourceView>; 2] = [None, None];
@@ -1045,8 +1034,14 @@ mod upload_tests {
         // `u32` pitch gate (the `UpdateSubresource` cast): ordinary widths
         // fit; a `u32::MAX`-wide P010 frame has a `usize`-valid but
         // `u32`-invalid pitch on 64-bit and must fail closed here.
-        assert_eq!(upload_row_pitch_u32(1920, CpuFrame::PIX_FMT_NV12), Some(1920));
-        assert_eq!(upload_row_pitch_u32(1920, CpuFrame::PIX_FMT_P010), Some(3840));
+        assert_eq!(
+            upload_row_pitch_u32(1920, CpuFrame::PIX_FMT_NV12),
+            Some(1920)
+        );
+        assert_eq!(
+            upload_row_pitch_u32(1920, CpuFrame::PIX_FMT_P010),
+            Some(3840)
+        );
         assert_eq!(
             upload_row_pitch_u32(u32::MAX, CpuFrame::PIX_FMT_P010),
             None,

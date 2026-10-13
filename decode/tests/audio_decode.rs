@@ -78,8 +78,16 @@ fn audio_decoder_decodes_pcm_and_compressed_audio() {
     std::fs::create_dir_all(&dir).unwrap();
 
     for (name, src, codec_args) in [
-        ("pcm.wav", "sine=frequency=440:duration=1:sample_rate=44100", &["-ac", "2", "-c:a", "pcm_s16le"][..]),
-        ("aac.m4a", "sine=frequency=440:duration=1", &["-c:a", "aac"][..]),
+        (
+            "pcm.wav",
+            "sine=frequency=440:duration=1:sample_rate=44100",
+            &["-ac", "2", "-c:a", "pcm_s16le"][..],
+        ),
+        (
+            "aac.m4a",
+            "sine=frequency=440:duration=1",
+            &["-c:a", "aac"][..],
+        ),
     ] {
         let mut args: Vec<&str> = vec!["-f", "lavfi", "-i", src];
         args.extend_from_slice(codec_args);
@@ -93,13 +101,19 @@ fn audio_decoder_decodes_pcm_and_compressed_audio() {
             Err(e) => panic!("{name}: {e}"),
         };
 
-        assert!(count >= 10, "{name}: expected many audio frames, got {count}");
+        assert!(
+            count >= 10,
+            "{name}: expected many audio frames, got {count}"
+        );
         let mut prev = i64::MIN;
         for p in &pts {
             assert!(p >= &prev, "{name}: PTS not monotonic ({prev} → {p})");
             prev = *p;
         }
-        assert!(prev <= 1_200_000, "{name}: last PTS {prev} beyond clip duration");
+        assert!(
+            prev <= 1_200_000,
+            "{name}: last PTS {prev} beyond clip duration"
+        );
 
         // 44.1kHz × 1s → ~44100 samples per channel. Compressed codecs add
         // encoder priming + padding (AAC pads to 1024-sample frames), so allow
@@ -129,7 +143,16 @@ fn audio_frame_metadata_and_sample_bytes_are_consistent() {
     let path = generate(
         &dir,
         "stereo.wav",
-        &["-f", "lavfi", "-i", "sine=frequency=440:duration=0.5:sample_rate=48000", "-ac", "2", "-c:a", "pcm_s16le"],
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=0.5:sample_rate=48000",
+            "-ac",
+            "2",
+            "-c:a",
+            "pcm_s16le",
+        ],
     );
 
     let mut dec = match open_decoder(&path) {
@@ -184,7 +207,14 @@ fn audio_decoder_seek_resumes_after_target() {
     let path = generate(
         &dir,
         "seek.wav",
-        &["-f", "lavfi", "-i", "sine=frequency=440:duration=3:sample_rate=44100", "-c:a", "pcm_s16le"],
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=3:sample_rate=44100",
+            "-c:a",
+            "pcm_s16le",
+        ],
     );
 
     let mut dec = match open_decoder(&path) {
@@ -232,7 +262,16 @@ fn video_only_container_reports_no_audio_stream() {
     let path = generate(
         &dir,
         "video_only.mp4",
-        &["-f", "lavfi", "-i", "testsrc=size=160x120:rate=10:duration=1", "-c:v", "libx264", "-preset", "veryfast"],
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x120:rate=10:duration=1",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+        ],
     );
 
     let interrupt = Arc::new(AtomicBool::new(false));

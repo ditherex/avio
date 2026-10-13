@@ -1055,19 +1055,14 @@ mod live {
 
         let fail = |why: &str| AudioError::Init(format!("PipeWire sink walk failed: {why}"));
         let context = pw::context::ContextRc::new(loop_, None).map_err(|e| fail(&e.to_string()))?;
-        let core = context
-            .connect_rc(None)
-            .map_err(|e| fail(&e.to_string()))?;
-        let collected: Arc<
-            Mutex<Vec<pw::registry::GlobalObject<pw::properties::PropertiesBox>>>,
-        > = Arc::new(Mutex::new(Vec::new()));
+        let core = context.connect_rc(None).map_err(|e| fail(&e.to_string()))?;
+        let collected: Arc<Mutex<Vec<pw::registry::GlobalObject<pw::properties::PropertiesBox>>>> =
+            Arc::new(Mutex::new(Vec::new()));
         let done = Arc::new(AtomicBool::new(false));
         // The loop lock guards every PipeWire call below (same rule as the
         // stream worker); `timed_wait` releases it while parked.
         let guard = loop_.lock();
-        let registry = core
-            .get_registry_rc()
-            .map_err(|e| fail(&e.to_string()))?;
+        let registry = core.get_registry_rc().map_err(|e| fail(&e.to_string()))?;
         let _registry_listener = {
             let collected = Arc::clone(&collected);
             registry
@@ -1224,7 +1219,11 @@ impl PipewireBackend {
         use std::time::Duration;
         // The properties builder panics on interior NUL bytes; reject an
         // unusable target here with an honest error instead.
-        if self.target_object.as_deref().is_some_and(|t| t.contains('\0')) {
+        if self
+            .target_object
+            .as_deref()
+            .is_some_and(|t| t.contains('\0'))
+        {
             return Err(AudioError::Init(
                 "PipeWire target object contains NUL bytes".to_owned(),
             ));
@@ -1655,10 +1654,19 @@ mod tests {
     fn sink_filter_matches_only_audio_sink_nodes() {
         // The mpv `is_sink_node` rule (ao_pipewire.c:351-364).
         assert!(is_sink_node("PipeWire:Interface:Node", Some("Audio/Sink")));
-        assert!(!is_sink_node("PipeWire:Interface:Node", Some("Audio/Source")));
-        assert!(!is_sink_node("PipeWire:Interface:Node", Some("Stream/Output/Audio")));
+        assert!(!is_sink_node(
+            "PipeWire:Interface:Node",
+            Some("Audio/Source")
+        ));
+        assert!(!is_sink_node(
+            "PipeWire:Interface:Node",
+            Some("Stream/Output/Audio")
+        ));
         assert!(!is_sink_node("PipeWire:Interface:Node", None));
-        assert!(!is_sink_node("PipeWire:Interface:Client", Some("Audio/Sink")));
+        assert!(!is_sink_node(
+            "PipeWire:Interface:Client",
+            Some("Audio/Sink")
+        ));
         assert!(!is_sink_node("PipeWire:Interface:Port", Some("Audio/Sink")));
         assert!(!is_sink_node("", Some("Audio/Sink")));
     }
@@ -1674,8 +1682,7 @@ mod tests {
         assert_eq!(bare.id, "alsa_output.usb");
         assert_eq!(bare.name, "alsa_output.usb");
         assert!(!bare.is_default);
-        let full =
-            sink_device_info(Some("alsa_output.usb"), Some("USB Audio")).unwrap();
+        let full = sink_device_info(Some("alsa_output.usb"), Some("USB Audio")).unwrap();
         assert_eq!(full.id, "alsa_output.usb");
         assert_eq!(full.name, "USB Audio");
         assert!(!full.is_default);

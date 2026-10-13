@@ -198,7 +198,11 @@ impl MediaInfo {
     /// `\` separate, so foreign paths still resolve. Falls back to the full
     /// path when there is no trailing component.
     pub fn filename(&self) -> &str {
-        let base = self.path.rsplit(&['/', '\\'][..]).next().unwrap_or(&self.path);
+        let base = self
+            .path
+            .rsplit(&['/', '\\'][..])
+            .next()
+            .unwrap_or(&self.path);
         if base.is_empty() {
             &self.path
         } else {
@@ -491,14 +495,28 @@ mod tests {
         let (clock, state, duration_us) = fresh();
         let mut reg = PropertyRegistry::new();
         assert!(reg.observe(1, PropertyKind::State));
-        let changes = reg.pump(&clock, &state, duration_us, &PlaybackParams::default(), None, None);
+        let changes = reg.pump(
+            &clock,
+            &state,
+            duration_us,
+            &PlaybackParams::default(),
+            None,
+            None,
+        );
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].id, 1);
         assert_eq!(changes[0].kind, PropertyKind::State);
         assert_eq!(changes[0].value, PlaybackState::Idle.to_c_code() as f64);
         // Second pump: value unchanged -> no duplicate event.
         assert!(reg
-            .pump(&clock, &state, duration_us, &PlaybackParams::default(), None, None)
+            .pump(
+                &clock,
+                &state,
+                duration_us,
+                &PlaybackParams::default(),
+                None,
+                None
+            )
             .is_empty());
     }
 
@@ -508,20 +526,41 @@ mod tests {
         let mut reg = PropertyRegistry::new();
         reg.observe(1, PropertyKind::State);
         assert_eq!(
-            reg.pump(&clock, &state, duration_us, &PlaybackParams::default(), None, None)
-                .len(),
+            reg.pump(
+                &clock,
+                &state,
+                duration_us,
+                &PlaybackParams::default(),
+                None,
+                None
+            )
+            .len(),
             1
         );
         state = PlaybackState::Paused;
         // Changed -> event.
         assert_eq!(
-            reg.pump(&clock, &state, duration_us, &PlaybackParams::default(), None, None)
-                .len(),
+            reg.pump(
+                &clock,
+                &state,
+                duration_us,
+                &PlaybackParams::default(),
+                None,
+                None
+            )
+            .len(),
             1
         );
         // Unchanged -> no event.
         assert!(reg
-            .pump(&clock, &state, duration_us, &PlaybackParams::default(), None, None)
+            .pump(
+                &clock,
+                &state,
+                duration_us,
+                &PlaybackParams::default(),
+                None,
+                None
+            )
             .is_empty());
     }
 
@@ -534,11 +573,25 @@ mod tests {
         let state = PlaybackState::Playing;
         let mut reg = PropertyRegistry::new();
         reg.observe(1, PropertyKind::Position);
-        let changes = reg.pump(&clock, &state, Some(10_000_000), &PlaybackParams::default(), None, None);
+        let changes = reg.pump(
+            &clock,
+            &state,
+            Some(10_000_000),
+            &PlaybackParams::default(),
+            None,
+            None,
+        );
         assert_eq!(changes[0].value, 3.0);
         // Clamped to duration.
         clock.seek(Duration::from_secs(99));
-        let changes = reg.pump(&clock, &state, Some(10_000_000), &PlaybackParams::default(), None, None);
+        let changes = reg.pump(
+            &clock,
+            &state,
+            Some(10_000_000),
+            &PlaybackParams::default(),
+            None,
+            None,
+        );
         assert_eq!(changes[0].value, 10.0);
     }
 
@@ -549,7 +602,14 @@ mod tests {
         reg.observe(1, PropertyKind::Duration);
         let changes = reg.pump(&clock, &state, None, &PlaybackParams::default(), None, None);
         assert_eq!(changes[0].value, -1.0);
-        let changes = reg.pump(&clock, &state, Some(5_500_000), &PlaybackParams::default(), None, None);
+        let changes = reg.pump(
+            &clock,
+            &state,
+            Some(5_500_000),
+            &PlaybackParams::default(),
+            None,
+            None,
+        );
         assert_eq!(changes[0].value, 5.5);
     }
 
@@ -561,13 +621,27 @@ mod tests {
         reg.observe(2, PropertyKind::State);
         assert_eq!(reg.unobserve(1), 1);
         state = PlaybackState::Playing;
-        let changes = reg.pump(&clock, &state, duration_us, &PlaybackParams::default(), None, None);
+        let changes = reg.pump(
+            &clock,
+            &state,
+            duration_us,
+            &PlaybackParams::default(),
+            None,
+            None,
+        );
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].id, 2);
         // Id 0 removes all.
         assert_eq!(reg.unobserve(0), 1);
         assert!(reg
-            .pump(&clock, &state, duration_us, &PlaybackParams::default(), None, None)
+            .pump(
+                &clock,
+                &state,
+                duration_us,
+                &PlaybackParams::default(),
+                None,
+                None
+            )
             .is_empty());
     }
 
@@ -581,11 +655,23 @@ mod tests {
 
     #[test]
     fn from_name_recognises_supported_properties() {
-        assert_eq!(PropertyKind::from_name("position"), Some(PropertyKind::Position));
-        assert_eq!(PropertyKind::from_name("time-pos"), Some(PropertyKind::Position));
-        assert_eq!(PropertyKind::from_name("duration"), Some(PropertyKind::Duration));
+        assert_eq!(
+            PropertyKind::from_name("position"),
+            Some(PropertyKind::Position)
+        );
+        assert_eq!(
+            PropertyKind::from_name("time-pos"),
+            Some(PropertyKind::Position)
+        );
+        assert_eq!(
+            PropertyKind::from_name("duration"),
+            Some(PropertyKind::Duration)
+        );
         assert_eq!(PropertyKind::from_name("state"), Some(PropertyKind::State));
-        assert_eq!(PropertyKind::from_name("volume"), Some(PropertyKind::Volume));
+        assert_eq!(
+            PropertyKind::from_name("volume"),
+            Some(PropertyKind::Volume)
+        );
         assert_eq!(PropertyKind::from_name("speed"), Some(PropertyKind::Speed));
         assert_eq!(
             PropertyKind::from_name("playback-speed"),
@@ -650,24 +736,64 @@ mod tests {
             mute: true,
         };
         assert_eq!(
-            value_for(PropertyKind::Volume, &clock, &state, duration_us, &params, &PlaylistQueue::new(), None),
+            value_for(
+                PropertyKind::Volume,
+                &clock,
+                &state,
+                duration_us,
+                &params,
+                &PlaylistQueue::new(),
+                None
+            ),
             75.0
         );
         assert_eq!(
-            value_for(PropertyKind::Speed, &clock, &state, duration_us, &params, &PlaylistQueue::new(), None),
+            value_for(
+                PropertyKind::Speed,
+                &clock,
+                &state,
+                duration_us,
+                &params,
+                &PlaylistQueue::new(),
+                None
+            ),
             2.0
         );
         assert_eq!(
-            value_for(PropertyKind::Mute, &clock, &state, duration_us, &params, &PlaylistQueue::new(), None),
+            value_for(
+                PropertyKind::Mute,
+                &clock,
+                &state,
+                duration_us,
+                &params,
+                &PlaylistQueue::new(),
+                None
+            ),
             1.0
         );
         let unmuted = PlaybackParams::default();
         assert_eq!(
-            value_for(PropertyKind::Volume, &clock, &state, duration_us, &unmuted, &PlaylistQueue::new(), None),
+            value_for(
+                PropertyKind::Volume,
+                &clock,
+                &state,
+                duration_us,
+                &unmuted,
+                &PlaylistQueue::new(),
+                None
+            ),
             100.0
         );
         assert_eq!(
-            value_for(PropertyKind::Mute, &clock, &state, duration_us, &unmuted, &PlaylistQueue::new(), None),
+            value_for(
+                PropertyKind::Mute,
+                &clock,
+                &state,
+                duration_us,
+                &unmuted,
+                &PlaylistQueue::new(),
+                None
+            ),
             0.0
         );
     }
@@ -709,7 +835,15 @@ mod tests {
         // Empty queue: pos -1.0 (mpv parity), count 0.0.
         let empty = PlaylistQueue::new();
         assert_eq!(
-            value_for(PropertyKind::PlaylistPos, &clock, &state, duration_us, &params, &empty, None),
+            value_for(
+                PropertyKind::PlaylistPos,
+                &clock,
+                &state,
+                duration_us,
+                &params,
+                &empty,
+                None
+            ),
             -1.0
         );
         assert_eq!(
@@ -729,16 +863,40 @@ mod tests {
         q.append("a".into());
         q.append("b".into());
         assert_eq!(
-            value_for(PropertyKind::PlaylistPos, &clock, &state, duration_us, &params, &q, None),
+            value_for(
+                PropertyKind::PlaylistPos,
+                &clock,
+                &state,
+                duration_us,
+                &params,
+                &q,
+                None
+            ),
             0.0
         );
         assert_eq!(
-            value_for(PropertyKind::PlaylistCount, &clock, &state, duration_us, &params, &q, None),
+            value_for(
+                PropertyKind::PlaylistCount,
+                &clock,
+                &state,
+                duration_us,
+                &params,
+                &q,
+                None
+            ),
             2.0
         );
         q.move_to(1);
         assert_eq!(
-            value_for(PropertyKind::PlaylistPos, &clock, &state, duration_us, &params, &q, None),
+            value_for(
+                PropertyKind::PlaylistPos,
+                &clock,
+                &state,
+                duration_us,
+                &params,
+                &q,
+                None
+            ),
             1.0
         );
         // Typed reads agree (both are Double kinds).
@@ -1103,7 +1261,18 @@ mod tests {
             PropertyKind::VideoCodec,
             PropertyKind::AudioCodec,
         ] {
-            assert_eq!(value_for(kind, &clock, &state, duration_us, &params, &PlaylistQueue::new(), None), 0.0);
+            assert_eq!(
+                value_for(
+                    kind,
+                    &clock,
+                    &state,
+                    duration_us,
+                    &params,
+                    &PlaylistQueue::new(),
+                    None
+                ),
+                0.0
+            );
         }
     }
 

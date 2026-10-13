@@ -67,7 +67,12 @@ fn generate_av(dir: &Path) -> Result<PathBuf, String> {
     let out = dir.join("av.mp4");
     let status = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y"])
-        .args(["-f", "lavfi", "-i", "testsrc=size=160x120:rate=10:duration=1"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x120:rate=10:duration=1",
+        ])
         .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=1"])
         .args(["-c:v", "mpeg4", "-bf", "0", "-g", "5", "-c:a", "aac"])
         .args(["-metadata:s:a:0", "language=eng", "-shortest"])
@@ -191,7 +196,10 @@ fn multistream_probe_reports_audio_video_tracks() {
     );
     // Track ids are the FFmpeg stream indices.
     let streams = demux.streams();
-    assert_eq!(video[0].index, streams.iter().find(|s| s.is_video).unwrap().index);
+    assert_eq!(
+        video[0].index,
+        streams.iter().find(|s| s.is_video).unwrap().index
+    );
     // `"und"` never surfaces as a language (mpv demux_lavf.c:885-887).
     assert!(
         tracks.iter().all(|t| t.language.as_deref() != Some("und")),
@@ -228,7 +236,10 @@ fn chaptered_file_reports_ordered_chapters_with_titles() {
     assert_eq!((chapters[0].start_us, chapters[0].end_us), (0, 500_000));
     assert_eq!(chapters[1].id, 1);
     assert_eq!(chapters[1].title.as_deref(), Some("Main"));
-    assert_eq!((chapters[1].start_us, chapters[1].end_us), (500_000, 1_000_000));
+    assert_eq!(
+        (chapters[1].start_us, chapters[1].end_us),
+        (500_000, 1_000_000)
+    );
 
     // The mov chapter track is a `data` stream: visible in `streams()` but
     // never in the track list (mirroring mpv `add_new_streams`).

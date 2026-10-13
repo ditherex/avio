@@ -51,7 +51,8 @@ fn run() -> anyhow::Result<()> {
     let budget: u64 = std::env::args()
         .nth(1)
         .map(|a| {
-            a.parse().with_context(|| format!("frame budget must be an integer, got {a:?}"))
+            a.parse()
+                .with_context(|| format!("frame budget must be an integer, got {a:?}"))
         })
         .transpose()?
         .unwrap_or(300);
@@ -59,7 +60,9 @@ fn run() -> anyhow::Result<()> {
     let event_loop =
         winit::event_loop::EventLoop::new().context("EventLoop::new (no Win32 event loop?)")?;
     let mut app = Pixel0::new(budget);
-    event_loop.run_app(&mut app).map_err(|e| anyhow::anyhow!("{e}"))?;
+    event_loop
+        .run_app(&mut app)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(())
 }
 
@@ -183,9 +186,7 @@ impl Pixel0 {
         let attrs = winit::window::Window::default_attributes()
             .with_title("avio pixel-0 (D3D11 swapchain)")
             .with_inner_size(winit::dpi::PhysicalSize::new(1280u32, 720u32));
-        let window = event_loop
-            .create_window(attrs)
-            .context("create_window")?;
+        let window = event_loop.create_window(attrs).context("create_window")?;
         let size = window.inner_size();
 
         // SAFETY: `D3dDevice::create_d3d11(None)` creates its own device
@@ -198,12 +199,9 @@ impl Pixel0 {
         // Mode-B window helper (`present/src/window.rs`): the library never
         // names toolkit types, so the harness converts the winit window to
         // a borrowed raw pair plus size, then passes the plain `HWND`.
-        let borrowed = engine_present::BorrowedWindow::from_toolkit(
-            &window,
-            size.width,
-            size.height,
-        )
-        .context("raw window handles")?;
+        let borrowed =
+            engine_present::BorrowedWindow::from_toolkit(&window, size.width, size.height)
+                .context("raw window handles")?;
         let hwnd = borrowed.expect_hwnd_ptr()?;
 
         let swapchain = engine_gpu_d3d::swapchain::DxgiSwapchain::create_or_resize(

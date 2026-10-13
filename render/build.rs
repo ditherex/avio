@@ -108,10 +108,6 @@ fn main() {
     build.compile("engine_placebo_shim");
 
     // Re-run if the C sources change.
-    println!(
-        "cargo:rerun-if-changed={manifest_dir}/src/engine_placebo_shim.c"
-    );
-    println!(
-        "cargo:rerun-if-changed={manifest_dir}/include/engine_placebo.h"
-    );
+    println!("cargo:rerun-if-changed={manifest_dir}/src/engine_placebo_shim.c");
+    println!("cargo:rerun-if-changed={manifest_dir}/include/engine_placebo.h");
 }

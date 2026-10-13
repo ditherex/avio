@@ -20,8 +20,8 @@
 //! never a silent pass.
 
 use engine_render::subtitle::{
-    blend_bgra_over_rgba, NullSubtitleRenderer, SubtitleBbox, SubtitleEvent,
-    SubtitleEventKind, SubtitleOverlay, SubtitleRenderer,
+    blend_bgra_over_rgba, NullSubtitleRenderer, SubtitleBbox, SubtitleEvent, SubtitleEventKind,
+    SubtitleOverlay, SubtitleRenderer,
 };
 
 fn text_event(start: i64, end: i64, text: &str) -> SubtitleEvent {
@@ -81,7 +81,12 @@ fn overlay_composite_byte_math_is_exact() {
             128, 0, 0, 128, // half blue, premultiplied (B=128 @ a=128)
             255, 255, 255, 255, // opaque white
         ],
-        bbox: SubtitleBbox { x: 1, y: 1, w: 2, h: 2 },
+        bbox: SubtitleBbox {
+            x: 1,
+            y: 1,
+            w: 2,
+            h: 2,
+        },
         pts_us: 0,
         duration_us: 0,
     };

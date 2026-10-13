@@ -120,7 +120,9 @@ fn run() -> anyhow::Result<()> {
     // The window is created in `resumed` (winit 0.30 suspend/resume
     // lifecycle, same as the `d3d11_window` harness).
     let mut app = Player::new(path);
-    event_loop.run_app(&mut app).map_err(|e| anyhow::anyhow!("{e}"))?;
+    event_loop
+        .run_app(&mut app)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(())
 }
 
@@ -148,10 +150,7 @@ impl Player {
     /// Create the window, the engine, and start playback. Runs once from
     /// `resumed`; any failure exits the loop loudly (a windowless or
     /// engineless run would fake green evidence).
-    fn init(
-        &mut self,
-        event_loop: &winit::event_loop::ActiveEventLoop,
-    ) -> anyhow::Result<()> {
+    fn init(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) -> anyhow::Result<()> {
         use anyhow::Context as _;
 
         let window = event_loop.create_window(

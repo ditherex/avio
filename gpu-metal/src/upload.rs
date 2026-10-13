@@ -175,8 +175,7 @@ pub fn upload_plan_for_frame(
     })?;
     let mut buffer_len = [0usize; 2];
     for plane in 0..2 {
-        let rows =
-            UploadPixelFormat::plane_rows(height, plane).expect("plane < 2") as usize;
+        let rows = UploadPixelFormat::plane_rows(height, plane).expect("plane < 2") as usize;
         buffer_len[plane] = row.checked_mul(rows).ok_or_else(|| {
             GpuMetalError::Metal(format!(
                 "metal upload: plane {plane} staging overflow ({row}x{rows})"
@@ -264,8 +263,8 @@ pub unsafe fn upload_plane_to_texture(
 ) -> Result<(), GpuMetalError> {
     use objc2::runtime::ProtocolObject;
     use objc2_metal::{
-        MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
-        MTLDevice, MTLOrigin, MTLResourceOptions, MTLSize, MTLTexture,
+        MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLDevice,
+        MTLOrigin, MTLResourceOptions, MTLSize, MTLTexture,
     };
     use std::ptr::NonNull;
 
@@ -298,9 +297,9 @@ pub unsafe fn upload_plane_to_texture(
         )
     }
     .ok_or_else(|| GpuMetalError::Metal("metal upload: newBufferWithBytes returned nil".into()))?;
-    let cmd = queue.commandBuffer().ok_or_else(|| {
-        GpuMetalError::Metal("metal upload: commandBuffer returned nil".into())
-    })?;
+    let cmd = queue
+        .commandBuffer()
+        .ok_or_else(|| GpuMetalError::Metal("metal upload: commandBuffer returned nil".into()))?;
     let blit = cmd.blitCommandEncoder().ok_or_else(|| {
         GpuMetalError::Metal("metal upload: blitCommandEncoder returned nil".into())
     })?;
@@ -368,7 +367,10 @@ mod tests {
     fn plane_format_names_are_the_import_seed() {
         // Exactly the UNORM biplanar pairs mpv instantiates
         // (`hwdec_vt_pl.m:162-165`): NV12 luma + chroma, P010 luma + chroma.
-        assert_eq!(UploadPixelFormat::Nv12.plane_format_name(0), Some("R8Unorm"));
+        assert_eq!(
+            UploadPixelFormat::Nv12.plane_format_name(0),
+            Some("R8Unorm")
+        );
         assert_eq!(
             UploadPixelFormat::Nv12.plane_format_name(1),
             Some("RG8Unorm")
@@ -408,16 +410,14 @@ mod tests {
 
     #[test]
     fn plan_math_nv12_1080p() {
-        let plan =
-            upload_plan_for_frame(UploadPixelFormat::Nv12, 1920, 1080).expect("plan");
+        let plan = upload_plan_for_frame(UploadPixelFormat::Nv12, 1920, 1080).expect("plan");
         assert_eq!(plan.row_bytes, [1920, 1920]);
         assert_eq!(plan.buffer_len, [1920 * 1080, 1920 * 540]);
     }
 
     #[test]
     fn plan_math_p010_4k() {
-        let plan =
-            upload_plan_for_frame(UploadPixelFormat::P010, 3840, 2160).expect("plan");
+        let plan = upload_plan_for_frame(UploadPixelFormat::P010, 3840, 2160).expect("plan");
         assert_eq!(plan.row_bytes, [7680, 7680]);
         assert_eq!(plan.buffer_len, [7680 * 2160, 7680 * 1080]);
     }
@@ -425,8 +425,8 @@ mod tests {
     #[test]
     fn plan_rejects_bad_dims() {
         for (w, h) in [(0, 1080), (1920, 0), (0, 0), (1920, 1081), (1921, 1080)] {
-            let err = upload_plan_for_frame(UploadPixelFormat::Nv12, w, h)
-                .expect_err("must reject");
+            let err =
+                upload_plan_for_frame(UploadPixelFormat::Nv12, w, h).expect_err("must reject");
             assert!(
                 matches!(err, GpuMetalError::Metal(_)),
                 "{w}x{h}: wrong variant: {err}"

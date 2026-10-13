@@ -49,14 +49,13 @@ fn run(file_path: &str) -> anyhow::Result<()> {
 
     // ── 1. Create Vulkan device ───────────────────────────────────────────
     tracing::info!("Creating Vulkan device ...");
-    let device = engine_gpu_vulkan::VulkanDevice::create(None)
-        .context("VulkanDevice::create")?;
+    let device = engine_gpu_vulkan::VulkanDevice::create(None).context("VulkanDevice::create")?;
     tracing::info!("Vulkan device created");
 
     // ── 2. Create libplacebo render pipeline ──────────────────────────────
     tracing::info!("Creating libplacebo render pipeline ...");
-    let pipeline = engine_render::RenderPipeline::create(&device)
-        .context("RenderPipeline::create")?;
+    let pipeline =
+        engine_render::RenderPipeline::create(&device).context("RenderPipeline::create")?;
     tracing::info!("libplacebo pipeline ready");
 
     // ── 3. Decode + import ────────────────────────────────────────────────
@@ -93,9 +92,9 @@ fn decode_and_render(
         .ok_or_else(|| anyhow::anyhow!("no frame decoded (EOF?)"))?;
 
     tracing::info!(
-        pts_s        = frame.pts_seconds(),
-        width        = frame.width,
-        height       = frame.height,
+        pts_s = frame.pts_seconds(),
+        width = frame.width,
+        height = frame.height,
         frame_number = frame.frame_number,
         "decoded hw frame"
     );
@@ -103,9 +102,8 @@ fn decode_and_render(
     // ── VAAPI → Vulkan import (Linux only, linux-vaapi-vulkan feature) ────
     #[cfg(all(feature = "linux-vaapi-vulkan", target_os = "linux"))]
     {
-        let vk_frame =
-            engine_interop::linux_vaapi_vulkan::import_vaapi_to_vulkan(&frame, device)
-                .context("import_vaapi_to_vulkan")?;
+        let vk_frame = engine_interop::linux_vaapi_vulkan::import_vaapi_to_vulkan(&frame, device)
+            .context("import_vaapi_to_vulkan")?;
 
         tracing::info!(
             vk_image = vk_frame.vk_image_handle(),
@@ -114,12 +112,12 @@ fn decode_and_render(
 
         // ── libplacebo render ─────────────────────────────────────────────
         let render_params = engine_render::RenderParams {
-            output_width:    frame.width,
-            output_height:   frame.height,
-            color:           frame.color_metadata.clone(),
+            output_width: frame.width,
+            output_height: frame.height,
+            color: frame.color_metadata.clone(),
             hdr_tonemapping: false, // disable for SDR test content
-            deband:          true,
-            scale_filter:    String::new(),
+            deband: true,
+            scale_filter: String::new(),
         };
 
         let output = pipeline
@@ -128,8 +126,8 @@ fn decode_and_render(
 
         tracing::info!(
             vk_image = output.vk_image,
-            width    = output.width,
-            height   = output.height,
+            width = output.width,
+            height = output.height,
             "frame rendered through libplacebo; VkImage ready for present"
         );
     }

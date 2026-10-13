@@ -544,10 +544,7 @@ impl Renderer {
     /// lands.
     #[cfg(feature = "cpu-present")]
     #[allow(dead_code)]
-    pub(crate) fn attach_cpu_presenter(
-        &mut self,
-        presenter: Option<engine_present::CpuPresenter>,
-    ) {
+    pub(crate) fn attach_cpu_presenter(&mut self, presenter: Option<engine_present::CpuPresenter>) {
         self.cpu_presenter = presenter;
     }
 
@@ -645,9 +642,8 @@ impl Renderer {
                     error = %import_err,
                     "vaapi zero-copy import failed; falling back to readback upload"
                 );
-                let cpu =
-                    engine_interop::linux_vaapi_vulkan::readback_vaapi_to_cpu(&frame)
-                        .map_err(EngineError::from)?;
+                let cpu = engine_interop::linux_vaapi_vulkan::readback_vaapi_to_cpu(&frame)
+                    .map_err(EngineError::from)?;
                 let out = pipeline
                     .pipeline
                     .render_software_upload(&cpu, &params)
@@ -743,12 +739,11 @@ impl Renderer {
             cuda_context: layout.cuda_context,
         };
 
-        let vk_frame =
-            engine_interop::linux_nvdec_vulkan::import_nvdec_to_vulkan_with_layout(
-                &frame,
-                &pipeline.device,
-                &rb_layout,
-            );
+        let vk_frame = engine_interop::linux_nvdec_vulkan::import_nvdec_to_vulkan_with_layout(
+            &frame,
+            &pipeline.device,
+            &rb_layout,
+        );
         let vk_frame = match vk_frame {
             Ok(vk_frame) => vk_frame,
             Err(import_err) => {
@@ -756,11 +751,10 @@ impl Renderer {
                     error = %import_err,
                     "nvdec zero-copy import failed; falling back to readback upload"
                 );
-                let cpu =
-                    engine_interop::linux_nvdec_vulkan::readback_nvdec_to_cpu_with_layout(
-                        &frame, &rb_layout,
-                    )
-                    .map_err(EngineError::from)?;
+                let cpu = engine_interop::linux_nvdec_vulkan::readback_nvdec_to_cpu_with_layout(
+                    &frame, &rb_layout,
+                )
+                .map_err(EngineError::from)?;
                 let out = pipeline
                     .pipeline
                     .render_software_upload(&cpu, &params)
@@ -851,30 +845,30 @@ impl Renderer {
             )
         })?;
 
-        let d3d_frame = match engine_interop::windows_d3d11va_d3d::import_d3d11va_to_d3d(
-            &frame, device,
-        ) {
-            Ok(native) => native,
-            Err(import_err) => {
-                if !engine_interop::windows_d3d11va_d3d::should_stage_after_import_error(
-                    &import_err,
-                ) {
-                    return Err(EngineError::from(import_err));
+        let d3d_frame =
+            match engine_interop::windows_d3d11va_d3d::import_d3d11va_to_d3d(&frame, device) {
+                Ok(native) => native,
+                Err(import_err) => {
+                    if !engine_interop::windows_d3d11va_d3d::should_stage_after_import_error(
+                        &import_err,
+                    ) {
+                        return Err(EngineError::from(import_err));
+                    }
+                    tracing::debug!(
+                        error = %import_err,
+                        "d3d11va zero-copy import failed; falling back to staging readback upload"
+                    );
+                    let cpu = engine_interop::windows_d3d11va_d3d::readback_d3d11va_to_cpu(
+                        &frame, device,
+                    )
+                    .map_err(EngineError::from)?;
+                    // `frame` (and its decoder-pool surface) releases when it
+                    // drops at function end — the synchronous copy above already
+                    // holds no reference, so Tier 1 pins the slot for less time
+                    // than Tier 0 holds the import (docs/14 §5).
+                    D3dFrame::upload_cpu_frame(device, &cpu).map_err(EngineError::from)?
                 }
-                tracing::debug!(
-                    error = %import_err,
-                    "d3d11va zero-copy import failed; falling back to staging readback upload"
-                );
-                let cpu =
-                    engine_interop::windows_d3d11va_d3d::readback_d3d11va_to_cpu(&frame, device)
-                        .map_err(EngineError::from)?;
-                // `frame` (and its decoder-pool surface) releases when it
-                // drops at function end — the synchronous copy above already
-                // holds no reference, so Tier 1 pins the slot for less time
-                // than Tier 0 holds the import (docs/14 §5).
-                D3dFrame::upload_cpu_frame(device, &cpu).map_err(EngineError::from)?
-            }
-        };
+            };
 
         Ok(OutputFrame {
             native_handle: d3d_frame.resource_ptr,
@@ -927,11 +921,9 @@ impl Renderer {
                     .into(),
             )
         })?;
-        let cpu =
-            engine_interop::windows_d3d11va_d3d::readback_d3d11va_to_cpu(&frame, d3d11)
-                .map_err(EngineError::from)?;
-        let d3d_frame =
-            D3dFrame::upload_cpu_frame_d3d12(d3d12, &cpu).map_err(EngineError::from)?;
+        let cpu = engine_interop::windows_d3d11va_d3d::readback_d3d11va_to_cpu(&frame, d3d11)
+            .map_err(EngineError::from)?;
+        let d3d_frame = D3dFrame::upload_cpu_frame_d3d12(d3d12, &cpu).map_err(EngineError::from)?;
 
         Ok(OutputFrame {
             native_handle: d3d_frame.resource_ptr,
@@ -1115,8 +1107,7 @@ impl Renderer {
         cpu: &engine_decode::CpuFrame,
     ) -> Result<OutputFrame, EngineError> {
         use engine_gpu_metal::upload::{
-            blit_copy_for_plane, upload_plan_for_frame, upload_plane_to_texture,
-            UploadPixelFormat,
+            blit_copy_for_plane, upload_plan_for_frame, upload_plane_to_texture, UploadPixelFormat,
         };
 
         let format = match cpu.pix_fmt {
@@ -1199,9 +1190,7 @@ impl Renderer {
         feature = "cpu-present",
         any(feature = "linux-vaapi-vulkan", feature = "linux-nvdec-vulkan")
     ))]
-    fn materialize_tier3_cpu(
-        frame: &HwFrame,
-    ) -> Result<engine_decode::CpuFrame, EngineError> {
+    fn materialize_tier3_cpu(frame: &HwFrame) -> Result<engine_decode::CpuFrame, EngineError> {
         frame.to_cpu_frame().map_err(EngineError::from)
     }
 
@@ -1212,13 +1201,10 @@ impl Renderer {
         feature = "cpu-present",
         not(any(feature = "linux-vaapi-vulkan", feature = "linux-nvdec-vulkan"))
     ))]
-    fn materialize_tier3_cpu(
-        frame: &HwFrame,
-    ) -> Result<engine_decode::CpuFrame, EngineError> {
+    fn materialize_tier3_cpu(frame: &HwFrame) -> Result<engine_decode::CpuFrame, EngineError> {
         let _ = frame;
         Err(EngineError::InteropError(
-            "Tier-3 CPU present needs software frame bytes (build without FFmpeg decode)"
-                .into(),
+            "Tier-3 CPU present needs software frame bytes (build without FFmpeg decode)".into(),
         ))
     }
 
@@ -2604,8 +2590,7 @@ mod tests {
         use engine_gpu_vulkan::VulkanDevice;
         use engine_render::{RenderParams, RenderPipeline};
 
-        let device =
-            VulkanDevice::create(None).expect("lavapipe box must create a device");
+        let device = VulkanDevice::create(None).expect("lavapipe box must create a device");
         let pipeline =
             RenderPipeline::create(&device).expect("lavapipe box must create a pipeline");
 
@@ -2642,8 +2627,8 @@ mod tests {
     #[test]
     fn pool_inputs_match_channel_bounds() {
         use engine_decode::decoder::{
-            d3d11_pool_size, D3D11_MAX_EMBEDDER_HELD, D3D11_OUTPUT_QUEUE_DEPTH,
-            D3D11_RENDER_HELD, D3D11_RENDER_QUEUE_DEPTH, D3D11_TRANSIENT_HEADROOM,
+            d3d11_pool_size, D3D11_MAX_EMBEDDER_HELD, D3D11_OUTPUT_QUEUE_DEPTH, D3D11_RENDER_HELD,
+            D3D11_RENDER_QUEUE_DEPTH, D3D11_TRANSIENT_HEADROOM,
         };
         assert_eq!(
             FRAME_CHANNEL_DEPTH, D3D11_OUTPUT_QUEUE_DEPTH as usize,
@@ -3894,19 +3879,13 @@ mod tests {
             PresentTier::GpuUpload,
             "a GPU path never sinks to the CPU presenter"
         );
-        assert_eq!(
-            probe_present_tier(true, false),
-            PresentTier::GpuUpload
-        );
+        assert_eq!(probe_present_tier(true, false), PresentTier::GpuUpload);
         assert_eq!(
             probe_present_tier(false, true),
             PresentTier::CpuPresent,
             "no pipeline + attached presenter selects Tier 3"
         );
-        assert_eq!(
-            probe_present_tier(false, false),
-            PresentTier::Passthrough
-        );
+        assert_eq!(probe_present_tier(false, false), PresentTier::Passthrough);
     }
 
     /// Tier-3 format gate (docs/14 §5 v1 gate): NV12/P010 accepted, everything
@@ -4025,8 +4004,7 @@ mod tests {
     #[test]
     fn metal_upload_helper_nulls_fail_closed() {
         use engine_gpu_metal::upload::{
-            blit_copy_for_plane, upload_plan_for_frame, upload_plane_to_texture,
-            UploadPixelFormat,
+            blit_copy_for_plane, upload_plan_for_frame, upload_plane_to_texture, UploadPixelFormat,
         };
 
         let plan =

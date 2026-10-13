@@ -19,9 +19,9 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_double, c_int, c_void};
-use std::sync::atomic::{AtomicBool, AtomicU64};
 #[cfg(feature = "libplacebo")]
 use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
 use std::sync::{Condvar, Mutex as StdMutex};
 use std::time::Duration;
@@ -1870,10 +1870,7 @@ fn vaapi_no_profile(codec: &str) -> bool {
 ///
 /// Deliberately keyed on the runtime `EngineBackend` value, never a bare
 /// `cfg` — same reasoning as `hw_kind_for_backend`.
-fn tier_plan_for_backend(
-    backend: EngineBackend,
-    codec: Option<&str>,
-) -> &'static [DecodeTier] {
+fn tier_plan_for_backend(backend: EngineBackend, codec: Option<&str>) -> &'static [DecodeTier] {
     // Windows + d3d11: D3D11VA is a real hardware tier.
     #[cfg(all(target_os = "windows", feature = "d3d11"))]
     let win_d3d11 = matches!(backend, EngineBackend::D3D11);
@@ -1941,7 +1938,9 @@ fn tier_fallback_warning(won: DecodeTier, hw_attempted: bool) -> Option<String> 
         target_os = "linux"
     ));
     match (won, hw_attempted, stack) {
-        (DecodeTier::Tier2, true, true) => Some("VAAPI decode unavailable; using software decode".to_owned()),
+        (DecodeTier::Tier2, true, true) => {
+            Some("VAAPI decode unavailable; using software decode".to_owned())
+        }
         _ => None,
     }
 }
@@ -1962,12 +1961,9 @@ fn video_codec_of(dec: &engine_decode::VideoDecoder) -> Option<String> {
     target_os = "linux"
 ))]
 fn probe_video_codec_name(path: &str, interrupt: Arc<AtomicBool>) -> Option<String> {
-    let demuxer = engine_decode::demux::Demuxer::open(
-        path,
-        engine_decode::HwAccelKind::Software,
-        interrupt,
-    )
-    .ok()?;
+    let demuxer =
+        engine_decode::demux::Demuxer::open(path, engine_decode::HwAccelKind::Software, interrupt)
+            .ok()?;
     demuxer
         .streams()
         .iter()
@@ -2089,7 +2085,6 @@ fn open_video_decoder(
                                 source,
                                 hw_kind,
                                 None,
-
                                 native_device,
                                 Arc::clone(&interrupt),
                             )
@@ -2121,17 +2116,16 @@ fn open_video_decoder(
                     code: -1,
                     msg: "no hardware decoder vehicle for Tier-1 readback".into(),
                 }),
-                DecodeTier::Tier2 => open_source()
-                    .and_then(|source| {
-                        VideoDecoder::open_custom(
-                            &display,
-                            source,
-                            HwAccelKind::Software,
-                            None,
-                            Arc::clone(&interrupt),
-                        )
-                        .map_err(EngineError::from)
-                    }),
+                DecodeTier::Tier2 => open_source().and_then(|source| {
+                    VideoDecoder::open_custom(
+                        &display,
+                        source,
+                        HwAccelKind::Software,
+                        None,
+                        Arc::clone(&interrupt),
+                    )
+                    .map_err(EngineError::from)
+                }),
             })?;
             if let Some(codec) = video_codec_of(&dec) {
                 record_tier(&codec, tier);
@@ -2168,7 +2162,6 @@ fn open_video_decoder(
             path,
             hw_kind,
             None,
-
             native_device,
             Arc::clone(&interrupt),
         ) {
@@ -2185,13 +2178,10 @@ fn open_video_decoder(
             code: -1,
             msg: "no hardware decoder vehicle for Tier-1 readback".into(),
         }),
-        DecodeTier::Tier2 => VideoDecoder::open(
-            path,
-            HwAccelKind::Software,
-            None,
-            Arc::clone(&interrupt),
-        )
-        .map_err(EngineError::from),
+        DecodeTier::Tier2 => {
+            VideoDecoder::open(path, HwAccelKind::Software, None, Arc::clone(&interrupt))
+                .map_err(EngineError::from)
+        }
     })?;
     if let Some(codec) = video_codec_of(&dec) {
         record_tier(&codec, tier);
@@ -2485,36 +2475,32 @@ impl EngineCtx {
         // `d3d11` stack there is no device field — pass `None` so the tier
         // plan probes without a native device.
         #[cfg(all(target_os = "windows", feature = "d3d11"))]
-        let native_device = self
-            .d3d11_device
-            .lock()
-            .as_ref()
-            .map(|d| d.device_ptr());
+        let native_device = self.d3d11_device.lock().as_ref().map(|d| d.device_ptr());
         #[cfg(not(all(target_os = "windows", feature = "d3d11")))]
         let native_device: Option<*mut std::ffi::c_void> = None;
 
-            let (decoder, hw_kind, fallback_warning) = match open_video_decoder(
-                path,
-                Arc::clone(&interrupt),
-                &self.protocols,
-                self.backend,
-                native_device,
-            ) {
-                Ok(x) => x,
-                Err(e) => {
-                    // S12a producer: load failures are log-visible (the tap only
-                    // adds visibility — `last_error` + the return code are
-                    // unchanged). Paths redact to scheme+host when they are URLs
-                    // (S12b rule: never log userinfo/query credentials).
-                    self.push_log(
-                        "demux",
-                        LogLevel::Error,
-                        &format!("open failed: {}", redact_url(path)),
-                    );
-                    self.set_error(&e);
-                    return e.c_code();
-                }
-            };
+        let (decoder, hw_kind, fallback_warning) = match open_video_decoder(
+            path,
+            Arc::clone(&interrupt),
+            &self.protocols,
+            self.backend,
+            native_device,
+        ) {
+            Ok(x) => x,
+            Err(e) => {
+                // S12a producer: load failures are log-visible (the tap only
+                // adds visibility — `last_error` + the return code are
+                // unchanged). Paths redact to scheme+host when they are URLs
+                // (S12b rule: never log userinfo/query credentials).
+                self.push_log(
+                    "demux",
+                    LogLevel::Error,
+                    &format!("open failed: {}", redact_url(path)),
+                );
+                self.set_error(&e);
+                return e.c_code();
+            }
+        };
 
         // Replace any previous session (stops and joins its threads first).
         if let Some(mut old) = self.session.take() {
@@ -2611,8 +2597,7 @@ impl EngineCtx {
         // demuxer shares the session interrupt flag so `shutdown` aborts a
         // decode thread blocked in audio I/O exactly like video I/O.
         if audio_streams > 0 {
-            let audio =
-                open_audio_pump(path, Arc::clone(&interrupt), Arc::clone(&self.clock));
+            let audio = open_audio_pump(path, Arc::clone(&interrupt), Arc::clone(&self.clock));
             if let Some((audio_source, audio_pump)) = audio {
                 self.audio_delay_us = Some(audio_pump.delay_handle());
                 if let Some(session) = self.session.as_mut() {
@@ -10679,10 +10664,7 @@ mod tests {
             });
         }
         pump.poll_delay();
-        assert_eq!(
-            handle.load(std::sync::atomic::Ordering::Relaxed),
-            200_000
-        );
+        assert_eq!(handle.load(std::sync::atomic::Ordering::Relaxed), 200_000);
         // Wiring the handle into the ctx (what `load_path` does) surfaces it.
         let mut ctx = EngineCtx::new(EngineBackend::Vulkan);
         ctx.audio_delay_us = Some(handle);
@@ -10816,7 +10798,8 @@ mod tests {
     }
 
     /// Full script: every tier fails except Tier 2.
-    fn failing_script() -> std::collections::HashMap<DecodeTier, Result<&'static str, &'static str>> {
+    fn failing_script() -> std::collections::HashMap<DecodeTier, Result<&'static str, &'static str>>
+    {
         std::collections::HashMap::from([
             (DecodeTier::Tier0, Err("t0-down")),
             (DecodeTier::Tier1, Err("t1-no-vehicle")),
@@ -10835,7 +10818,11 @@ mod tests {
         let full = [Tier0, Tier1, Tier2];
         assert_eq!(tier_plan_for_backend(EngineBackend::Vulkan, None), &full);
         for codec in ["h264", "hevc", "vp9", "av1", "vvc", "weird-future-codec"] {
-            assert_eq!(tier_plan_for_backend(EngineBackend::Vulkan, Some(codec)), &full, "codec {codec}");
+            assert_eq!(
+                tier_plan_for_backend(EngineBackend::Vulkan, Some(codec)),
+                &full,
+                "codec {codec}"
+            );
         }
     }
 
@@ -10846,8 +10833,20 @@ mod tests {
     ))]
     #[test]
     fn tier_plan_sw_only_skips_hw_tiers() {
-        for codec in ["vp8", "mpeg4", "mpeg1video", "mpeg2video", "vc1", "wmv3", "theora"] {
-            assert_eq!(tier_plan_for_backend(EngineBackend::Vulkan, Some(codec)), &[DecodeTier::Tier2], "codec {codec}");
+        for codec in [
+            "vp8",
+            "mpeg4",
+            "mpeg1video",
+            "mpeg2video",
+            "vc1",
+            "wmv3",
+            "theora",
+        ] {
+            assert_eq!(
+                tier_plan_for_backend(EngineBackend::Vulkan, Some(codec)),
+                &[DecodeTier::Tier2],
+                "codec {codec}"
+            );
         }
     }
 
@@ -10859,9 +10858,16 @@ mod tests {
     )))]
     #[test]
     fn tier_plan_stub_is_tier2_only() {
-        assert_eq!(tier_plan_for_backend(EngineBackend::Vulkan, None), &[DecodeTier::Tier2]);
+        assert_eq!(
+            tier_plan_for_backend(EngineBackend::Vulkan, None),
+            &[DecodeTier::Tier2]
+        );
         for codec in ["h264", "vp8", "weird-future-codec"] {
-            assert_eq!(tier_plan_for_backend(EngineBackend::Vulkan, Some(codec)), &[DecodeTier::Tier2], "codec {codec}");
+            assert_eq!(
+                tier_plan_for_backend(EngineBackend::Vulkan, Some(codec)),
+                &[DecodeTier::Tier2],
+                "codec {codec}"
+            );
         }
     }
 
@@ -10906,7 +10912,10 @@ mod tests {
         // A recorded Tier 2 consults to a Tier-2-only plan: the next open of
         // the same codec never attempts the hardware tiers.
         record_tier("tier1-test-codec-swall", DecodeTier::Tier2);
-        assert_eq!(cached_tier("tier1-test-codec-swall"), Some(DecodeTier::Tier2));
+        assert_eq!(
+            cached_tier("tier1-test-codec-swall"),
+            Some(DecodeTier::Tier2)
+        );
         let plan = cached_trial_plan(EngineBackend::Vulkan, Some("tier1-test-codec-swall"));
         assert_eq!(plan, vec![DecodeTier::Tier2]);
         let script = failing_script();

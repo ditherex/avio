@@ -333,7 +333,10 @@ mod tests {
 
     #[test]
     fn availability_contract_matches_build() {
-        assert_eq!(is_available(), cfg!(all(target_os = "macos", feature = "metal")));
+        assert_eq!(
+            is_available(),
+            cfg!(all(target_os = "macos", feature = "metal"))
+        );
         let reason = unavailable_reason();
         assert!(!reason.is_empty());
         #[cfg(not(all(target_os = "macos", feature = "metal")))]

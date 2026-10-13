@@ -60,12 +60,11 @@ fn borrow_device(
     // SAFETY: `raw` is a live `ID3D11Device *` borrowed from `device`
     // (`device_ptr` contract), valid for the `&D3dDevice` borrow held by the
     // caller. One scoped AddRef/Release pair nets zero.
-    let borrowed = unsafe { ID3D11Device::from_raw_borrowed(&raw) }.ok_or(
-        GpuD3dError::DeviceCreate {
+    let borrowed =
+        unsafe { ID3D11Device::from_raw_borrowed(&raw) }.ok_or(GpuD3dError::DeviceCreate {
             hresult: crate::E_INVALIDARG,
             msg: "device pointer was null".into(),
-        },
-    )?;
+        })?;
     Ok(borrowed.clone())
 }
 
@@ -94,32 +93,30 @@ pub fn probe_video_support(device: &D3dDevice) -> Result<(), GpuD3dError> {
     use windows::Win32::Graphics::Direct3D11::{ID3D11VideoContext, ID3D11VideoDevice};
 
     let d3d = borrow_device(device)?;
-    let video_dev = d3d.cast::<ID3D11VideoDevice>().map_err(|e| {
-        GpuD3dError::DeviceCreate {
+    let video_dev = d3d
+        .cast::<ID3D11VideoDevice>()
+        .map_err(|e| GpuD3dError::DeviceCreate {
             hresult: hr_to_u32(e.code().0),
             msg: format!(
                 "ID3D11VideoDevice QI failed ({e}); D3D11 video processing \
                  needs Windows 8+ with video-capable drivers"
             ),
-        }
-    })?;
+        })?;
     // SAFETY: `d3d` borrows the live device; `GetImmediateContext` only reads
     // the vtable (never QI the context — `docs/20` §1.2).
-    let imm = unsafe { d3d.GetImmediateContext() }.map_err(|e| {
-        GpuD3dError::DeviceCreate {
-            hresult: hr_to_u32(e.code().0),
-            msg: format!("GetImmediateContext failed during video probe: {e}"),
-        }
+    let imm = unsafe { d3d.GetImmediateContext() }.map_err(|e| GpuD3dError::DeviceCreate {
+        hresult: hr_to_u32(e.code().0),
+        msg: format!("GetImmediateContext failed during video probe: {e}"),
     })?;
-    let _video_ctx = imm.cast::<ID3D11VideoContext>().map_err(|e| {
-        GpuD3dError::DeviceCreate {
+    let _video_ctx = imm
+        .cast::<ID3D11VideoContext>()
+        .map_err(|e| GpuD3dError::DeviceCreate {
             hresult: hr_to_u32(e.code().0),
             msg: format!(
                 "ID3D11VideoContext QI failed ({e}); D3D11 video processing \
                  needs Windows 8+ with video-capable drivers"
             ),
-        }
-    })?;
+        })?;
     drop(video_dev);
     Ok(())
 }
@@ -195,10 +192,9 @@ impl VideoConverter {
     ) -> Result<Self, GpuD3dError> {
         use windows::core::Interface;
         use windows::Win32::Graphics::Direct3D11::{
-            D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-            D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
-            D3D11_VIDEO_PROCESSOR_OUTPUT_RATE_NORMAL, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
-            ID3D11VideoContext, ID3D11VideoDevice,
+            ID3D11VideoContext, ID3D11VideoDevice, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_RATE_NORMAL,
+            D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
         };
         use windows::Win32::Graphics::Dxgi::Common::DXGI_RATIONAL;
 
@@ -210,26 +206,24 @@ impl VideoConverter {
         );
 
         let d3d = borrow_device(device)?;
-        let video_dev = d3d.cast::<ID3D11VideoDevice>().map_err(|e| {
-            GpuD3dError::DeviceCreate {
+        let video_dev = d3d
+            .cast::<ID3D11VideoDevice>()
+            .map_err(|e| GpuD3dError::DeviceCreate {
                 hresult: hr_to_u32(e.code().0),
                 msg: format!("converter: ID3D11VideoDevice QI failed: {e}"),
-            }
-        })?;
+            })?;
         // SAFETY: `d3d` borrows the live device; `GetImmediateContext` only
         // reads the vtable.
-        let imm = unsafe { d3d.GetImmediateContext() }.map_err(|e| {
-            GpuD3dError::DeviceCreate {
-                hresult: hr_to_u32(e.code().0),
-                msg: format!("converter: GetImmediateContext failed: {e}"),
-            }
+        let imm = unsafe { d3d.GetImmediateContext() }.map_err(|e| GpuD3dError::DeviceCreate {
+            hresult: hr_to_u32(e.code().0),
+            msg: format!("converter: GetImmediateContext failed: {e}"),
         })?;
-        let video_ctx = imm.cast::<ID3D11VideoContext>().map_err(|e| {
-            GpuD3dError::DeviceCreate {
-                hresult: hr_to_u32(e.code().0),
-                msg: format!("converter: ID3D11VideoContext QI failed: {e}"),
-            }
-        })?;
+        let video_ctx =
+            imm.cast::<ID3D11VideoContext>()
+                .map_err(|e| GpuD3dError::DeviceCreate {
+                    hresult: hr_to_u32(e.code().0),
+                    msg: format!("converter: ID3D11VideoContext QI failed: {e}"),
+                })?;
 
         // mpv `recreate_video_proc` sets only frame format + the four
         // extents; rates stay zeroed. `Usage` zeroes to `DEFAULT`, whose
@@ -252,15 +246,16 @@ impl VideoConverter {
             Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
         };
         // SAFETY: `video_dev` is live; `desc` is a fully initialised local.
-        let proc_enum = unsafe { video_dev.CreateVideoProcessorEnumerator(&desc) }.map_err(|e| {
-            GpuD3dError::DeviceCreate {
-                hresult: hr_to_u32(e.code().0),
-                msg: format!(
-                    "CreateVideoProcessorEnumerator failed for \
+        let proc_enum =
+            unsafe { video_dev.CreateVideoProcessorEnumerator(&desc) }.map_err(|e| {
+                GpuD3dError::DeviceCreate {
+                    hresult: hr_to_u32(e.code().0),
+                    msg: format!(
+                        "CreateVideoProcessorEnumerator failed for \
                      {in_w}x{in_h} -> {out_w}x{out_h}: {e}"
-                ),
-            }
-        })?;
+                    ),
+                }
+            })?;
         // Rate index 0 is the default (NORMAL) slot; the stream is pinned to
         // NORMAL explicitly below, so a driver that orders extra rates first
         // still converts progressively.
@@ -345,11 +340,11 @@ impl VideoConverter {
     ) -> Result<(), GpuD3dError> {
         use windows::core::Interface;
         use windows::Win32::Graphics::Direct3D11::{
-            D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
-            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
-            D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
-            D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Resource,
-            ID3D11Texture2D,
+            ID3D11Resource, ID3D11Texture2D, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
+            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
+            D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
+            D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VPIV_DIMENSION_TEXTURE2D,
+            D3D11_VPOV_DIMENSION_TEXTURE2D,
         };
 
         // Every immediate-context call below runs inside this guard (Track-B
@@ -387,20 +382,19 @@ impl VideoConverter {
         }
         // SAFETY: caller contract — live texture or null (null checked
         // above). Scoped AddRef/Release pair nets zero (borrow pattern above).
-        let backbuffer_borrowed =
-            unsafe { ID3D11Texture2D::from_raw_borrowed(&backbuffer) }.ok_or(
-                GpuD3dError::DeviceCreate {
-                    hresult: crate::E_INVALIDARG,
-                    msg: "converter: backbuffer was null".into(),
-                },
-            )?;
+        let backbuffer_borrowed = unsafe { ID3D11Texture2D::from_raw_borrowed(&backbuffer) }
+            .ok_or(GpuD3dError::DeviceCreate {
+                hresult: crate::E_INVALIDARG,
+                msg: "converter: backbuffer was null".into(),
+            })?;
         let backbuffer_tex: ID3D11Texture2D = backbuffer_borrowed.clone();
 
         // The backbuffer must be exactly the output geometry — no rects are
         // set, so anything else would Blt out of bounds or letterbox by
         // accident. `GetDesc` is authoritative (frame.rs precedent).
-        let mut bb_desc =
-            std::mem::MaybeUninit::<windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC>::zeroed();
+        let mut bb_desc = std::mem::MaybeUninit::<
+            windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC,
+        >::zeroed();
         // SAFETY: `backbuffer_tex` is live; `GetDesc` fully initialises it.
         unsafe { backbuffer_tex.GetDesc(bb_desc.as_mut_ptr()) };
         // SAFETY: initialised by the `GetDesc` call above.
@@ -419,18 +413,18 @@ impl VideoConverter {
         // Explicit `Resource` casts (rather than relying on `Param`
         // conversions): the view-creation methods take `Param<ID3D11Resource>`
         // and a QI'd handle leaves no doubt about the type.
-        let src_resource: ID3D11Resource = texture.cast().map_err(|e| {
-            GpuD3dError::DeviceCreate {
+        let src_resource: ID3D11Resource =
+            texture.cast().map_err(|e| GpuD3dError::DeviceCreate {
                 hresult: hr_to_u32(e.code().0),
                 msg: format!("converter: input texture QI ID3D11Resource failed: {e}"),
-            }
-        })?;
-        let dst_resource: ID3D11Resource = backbuffer_tex.cast().map_err(|e| {
-            GpuD3dError::DeviceCreate {
-                hresult: hr_to_u32(e.code().0),
-                msg: format!("converter: backbuffer QI ID3D11Resource failed: {e}"),
-            }
-        })?;
+            })?;
+        let dst_resource: ID3D11Resource =
+            backbuffer_tex
+                .cast()
+                .map_err(|e| GpuD3dError::DeviceCreate {
+                    hresult: hr_to_u32(e.code().0),
+                    msg: format!("converter: backbuffer QI ID3D11Resource failed: {e}"),
+                })?;
 
         // mpv `:505-523`: `ViewDimension = TEXTURE2D`,
         // `Texture2D.ArraySlice = planes[1]` (our `subresource`).

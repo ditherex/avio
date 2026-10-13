@@ -18,8 +18,8 @@
 //! when the feature is on. No ffmpeg CLI or media file is needed.
 
 use engine_audio::{
-    AudioBackend, AudioFormat, CpalBackend, OutputPipeline, SampleFormat,
-    open_default_backend, probe_output_devices,
+    open_default_backend, probe_output_devices, AudioBackend, AudioFormat, CpalBackend,
+    OutputPipeline, SampleFormat,
 };
 use engine_core::sync::SYNC_TOLERANCE_US;
 use engine_core::{AvSync, ClockMaster};
@@ -62,8 +62,7 @@ fn total_samples() -> u64 {
 fn feed_all(pipe: &mut OutputPipeline, sync: &mut AvSync) {
     for i in 0..N_FRAMES {
         let f = sine_frame(i);
-        sync.audio_mut()
-            .on_write(f.pts_us, f.duration_seconds());
+        sync.audio_mut().on_write(f.pts_us, f.duration_seconds());
         pipe.push_frame(&f).unwrap();
     }
 }
@@ -132,8 +131,7 @@ fn partial_playback_leaves_sync_within_tolerance() {
     let half = total_samples() / 2;
     let delay = play_frames(&mut pipe, half, CHANNELS as usize);
     sync.audio_mut().set_sink_delay(delay);
-    let expected_speaker =
-        ((total_samples() - half) as f64 / SRC_RATE as f64 * 1_000_000.0) as i64;
+    let expected_speaker = ((total_samples() - half) as f64 / SRC_RATE as f64 * 1_000_000.0) as i64;
     let speaker = sync.playing_audio_pts_us();
     assert!(
         (speaker - expected_speaker).abs() <= 1_000,

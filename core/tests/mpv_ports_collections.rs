@@ -117,7 +117,10 @@ fn queue_navigation_covers_upstream_longest_order() {
         assert_eq!(queue.pos(), Some(i));
         assert_eq!(queue.current().map(|e| e.path.as_str()), Some(*want));
     }
-    assert!(queue.move_to(6).is_none(), "move_to past the tail is rejected");
+    assert!(
+        queue.move_to(6).is_none(),
+        "move_to past the tail is rejected"
+    );
     assert_eq!(queue.pos(), Some(5), "failed move must not move pos");
     assert!(queue.get(6).is_none(), "get past the tail is None");
 }

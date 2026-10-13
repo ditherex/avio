@@ -42,11 +42,25 @@ fn generate_tagged(dir: &std::path::Path) -> Result<std::path::PathBuf, String> 
     let out = dir.join("tagged.mp4");
     let status = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y"])
-        .args(["-f", "lavfi", "-i", "testsrc=size=160x120:rate=10:duration=1"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x120:rate=10:duration=1",
+        ])
         .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=1"])
         .args([
-            "-c:v", "libx264", "-preset", "veryfast", "-bf", "0", "-g", "5",
-            "-c:a", "aac", "-shortest",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-bf",
+            "0",
+            "-g",
+            "5",
+            "-c:a",
+            "aac",
+            "-shortest",
         ])
         .args([
             "-metadata",

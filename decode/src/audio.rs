@@ -15,10 +15,7 @@
 //!   the same send/receive loop, with `avcodec_send_packet(NULL)` on EOF.
 //! * `demux/demux.c` — stream selection via the best-audio-stream heuristic.
 
-use crate::{
-    demux::Demuxer,
-    DecodeError,
-};
+use crate::{demux::Demuxer, DecodeError};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -124,10 +121,10 @@ fn bytes_per_sample(fmt: i32) -> i32 {
 #[cfg(not(feature = "ffmpeg"))]
 fn bytes_per_sample(fmt: i32) -> i32 {
     match fmt {
-        0 | 5 => 1, // U8 / U8P
-        1 | 6 => 2, // S16 / S16P
+        0 | 5 => 1,         // U8 / U8P
+        1 | 6 => 2,         // S16 / S16P
         2 | 3 | 7 | 8 => 4, // S32 / FLT / S32P / FLTP
-        4 | 9 => 8, // DBL / DBLP
+        4 | 9 => 8,         // DBL / DBLP
         _ => 0,
     }
 }
@@ -461,7 +458,10 @@ fn copy_audio_samples(
                     "packed sample plane is null".into(),
                 ));
             }
-            out.extend_from_slice(std::slice::from_raw_parts(src, per_plane * channels as usize));
+            out.extend_from_slice(std::slice::from_raw_parts(
+                src,
+                per_plane * channels as usize,
+            ));
         }
         Ok(out)
     }

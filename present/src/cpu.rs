@@ -248,7 +248,8 @@ pub fn convert_p010_to_xrgb(
         for x in 0..width as usize {
             let yy = word_at(y_row, x);
             let pair = x / 2;
-            let (r, g, b) = yuv_to_rgb_601(yy, word_at(uv_row, pair * 2), word_at(uv_row, pair * 2 + 1));
+            let (r, g, b) =
+                yuv_to_rgb_601(yy, word_at(uv_row, pair * 2), word_at(uv_row, pair * 2 + 1));
             out.push(pack_xrgb(r, g, b));
         }
     }
@@ -297,7 +298,10 @@ impl DamageRect {
 ///
 /// Rejects zero-size surfaces (a zero-size surface cannot back a present,
 /// mirroring `Surface::new`).
-pub fn full_frame_damage(surface_width: u32, surface_height: u32) -> Result<DamageRect, PresentError> {
+pub fn full_frame_damage(
+    surface_width: u32,
+    surface_height: u32,
+) -> Result<DamageRect, PresentError> {
     if surface_width == 0 || surface_height == 0 {
         return Err(PresentError::InvalidFrame(format!(
             "Tier-3 damage: zero-size surface {surface_width}x{surface_height}"

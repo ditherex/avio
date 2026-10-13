@@ -70,15 +70,23 @@ fn decoded_audio_buffered_by_pts_and_clock_follows_speaker() {
         &dir,
         "sync_1s.wav",
         &[
-            "-f", "lavfi",
-            "-i", "sine=frequency=440:sample_rate=48000:duration=1",
-            "-ac", "2",
-            "-c:a", "pcm_s16le",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=1",
+            "-ac",
+            "2",
+            "-c:a",
+            "pcm_s16le",
         ],
     );
 
     let frames = decode_all(&path);
-    assert!(frames.len() >= 2, "expected several frames, got {}", frames.len());
+    assert!(
+        frames.len() >= 2,
+        "expected several frames, got {}",
+        frames.len()
+    );
     let rate = frames[0].sample_rate;
     let total_samples: u64 = frames.iter().map(|f| f.nb_samples as u64).sum();
 
@@ -130,8 +138,7 @@ fn decoded_audio_buffered_by_pts_and_clock_follows_speaker() {
 
     // Drain everything into the sink and let the backend "play" it all.
     for f in queue.drain_upto(i64::MAX) {
-        sync.audio_mut()
-            .on_write(f.pts_us, f.duration_seconds());
+        sync.audio_mut().on_write(f.pts_us, f.duration_seconds());
         sink.write(&f).unwrap();
     }
     let played = sink.advance(10.0);
@@ -141,7 +148,8 @@ fn decoded_audio_buffered_by_pts_and_clock_follows_speaker() {
         "sink should consume the whole file: played {played:.4}s vs expected {expected:.4}s (total {total_samples} @ {rate})"
     );
     // Sink drained → delay 0 → speaker PTS == end of the stream.
-    sync.audio_mut().set_sink_delay(sink.get_state().delay_seconds);
+    sync.audio_mut()
+        .set_sink_delay(sink.get_state().delay_seconds);
     assert!(sync.audio().sink_delay_seconds().abs() < 1e-9);
 
     let written_end = sync.audio().written_pts_us();
@@ -174,10 +182,14 @@ fn sink_delay_pulls_speaker_back_and_correction_reanchors_clock() {
         &dir,
         "sync_delay.wav",
         &[
-            "-f", "lavfi",
-            "-i", "sine=frequency=220:sample_rate=48000:duration=1",
-            "-ac", "1",
-            "-c:a", "pcm_s16le",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=220:sample_rate=48000:duration=1",
+            "-ac",
+            "1",
+            "-c:a",
+            "pcm_s16le",
         ],
     );
     let frames = decode_all(&path);
@@ -198,16 +210,14 @@ fn sink_delay_pulls_speaker_back_and_correction_reanchors_clock() {
     sync.set_master(ClockMaster::Audio);
 
     for f in &frames {
-        sync.audio_mut()
-            .on_write(f.pts_us, f.duration_seconds());
+        sync.audio_mut().on_write(f.pts_us, f.duration_seconds());
         sink.write(f).unwrap();
     }
 
     // Half the file is still buffered in the sink → speaker is at 0.5 s.
     let half = total_samples as f64 / rate as f64 / 2.0;
     sync.audio_mut().set_sink_delay(half);
-    let expected_speaker =
-        ((total_samples as f64 / rate as f64 - half) * 1_000_000.0) as i64;
+    let expected_speaker = ((total_samples as f64 / rate as f64 - half) * 1_000_000.0) as i64;
     assert_eq!(sync.playing_audio_pts_us(), expected_speaker);
 
     // Clock thinks it's at end-of-file (0.0-based it has run to written_end) —

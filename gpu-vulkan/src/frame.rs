@@ -21,10 +21,7 @@ const VK_FORMAT_P010_2PLANE_420: u32 = 1000156013;
 
 #[cfg(feature = "vulkan")]
 const _: () = {
-    assert!(
-        VK_FORMAT_NV12_2PLANE_420
-            == ash::vk::Format::G8_B8R8_2PLANE_420_UNORM.as_raw() as u32
-    );
+    assert!(VK_FORMAT_NV12_2PLANE_420 == ash::vk::Format::G8_B8R8_2PLANE_420_UNORM.as_raw() as u32);
     assert!(
         VK_FORMAT_P010_2PLANE_420
             == ash::vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16.as_raw() as u32
@@ -70,7 +67,8 @@ fn compact_upload_buffer(cpu: &CpuFrame) -> Result<(Vec<u8>, usize), GpuVulkanEr
     })?;
     upload_dims_gate(cpu.width, cpu.height)?;
     let row_bytes = cpu.width as usize * bpp;
-    let mut out = Vec::with_capacity(row_bytes * cpu.height as usize + row_bytes * cpu.height as usize / 2);
+    let mut out =
+        Vec::with_capacity(row_bytes * cpu.height as usize + row_bytes * cpu.height as usize / 2);
     for plane in 0..2 {
         if cpu.strides[plane] < row_bytes {
             return Err(GpuVulkanError::UnsupportedFormat(format!(
@@ -179,10 +177,8 @@ impl VulkanFrame {
         device: ash::Device,
         image: ash::vk::Image,
         memory: ash::vk::DeviceMemory,
-        #[cfg(unix)]
-        handle: std::os::unix::io::OwnedFd,
-        #[cfg(windows)]
-        handle: std::os::windows::io::OwnedHandle,
+        #[cfg(unix)] handle: std::os::unix::io::OwnedFd,
+        #[cfg(windows)] handle: std::os::windows::io::OwnedHandle,
         width: u32,
         height: u32,
         format: ash::vk::Format,
@@ -236,7 +232,11 @@ impl VulkanFrame {
     /// Placeholder constructor used when the `vulkan` feature is not enabled.
     #[cfg(not(feature = "vulkan"))]
     pub fn new_stub() -> Self {
-        Self { width: 0, height: 0, format: 0 }
+        Self {
+            width: 0,
+            height: 0,
+            format: 0,
+        }
     }
 
     /// Tier-2/SW re-upload: [`CpuFrame`] bytes → owned `OPTIMAL`-tiling
@@ -273,7 +273,11 @@ impl VulkanFrame {
         let image_ci = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(vk::Format::from_raw(vk_format_raw as i32))
-            .extent(vk::Extent3D { width: cpu.width, height: cpu.height, depth: 1 })
+            .extent(vk::Extent3D {
+                width: cpu.width,
+                height: cpu.height,
+                depth: 1,
+            })
             .mip_levels(1)
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
@@ -287,12 +291,20 @@ impl VulkanFrame {
             .initial_layout(vk::ImageLayout::UNDEFINED);
         // SAFETY: fully initialised create-info; no pNext chain.
         let image = unsafe {
-            d.create_image(&image_ci, None)
-                .map_err(|e| GpuVulkanError::DeviceCreate(format!("cpu upload vkCreateImage: {e}")))?
+            d.create_image(&image_ci, None).map_err(|e| {
+                GpuVulkanError::DeviceCreate(format!("cpu upload vkCreateImage: {e}"))
+            })?
         };
         // Guard tears down partial allocations on every error path below.
-        let mut guard = UploadGuard { device: d, image: Some(image), memory: None,
-            staging_buffer: None, staging_memory: None, pool: None, fence: None };
+        let mut guard = UploadGuard {
+            device: d,
+            image: Some(image),
+            memory: None,
+            staging_buffer: None,
+            staging_memory: None,
+            pool: None,
+            fence: None,
+        };
 
         let mem_req = unsafe { d.get_image_memory_requirements(image) };
         let mem_type = find_memory_type(
@@ -300,20 +312,24 @@ impl VulkanFrame {
             mem_req.memory_type_bits,
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
         )
-        .ok_or_else(|| GpuVulkanError::Allocation("cpu upload: no DEVICE_LOCAL memory type".into()))?;
+        .ok_or_else(|| {
+            GpuVulkanError::Allocation("cpu upload: no DEVICE_LOCAL memory type".into())
+        })?;
         let alloc_info = vk::MemoryAllocateInfo::default()
             .allocation_size(mem_req.size)
             .memory_type_index(mem_type);
         // SAFETY: size/type from live requirements query.
         let memory = unsafe {
-            d.allocate_memory(&alloc_info, None)
-                .map_err(|e| GpuVulkanError::Allocation(format!("cpu upload vkAllocateMemory: {e}")))?
+            d.allocate_memory(&alloc_info, None).map_err(|e| {
+                GpuVulkanError::Allocation(format!("cpu upload vkAllocateMemory: {e}"))
+            })?
         };
         guard.memory = Some(memory);
         // SAFETY: fresh image + fresh allocation, offset 0.
         unsafe {
-            d.bind_image_memory(image, memory, 0)
-                .map_err(|e| GpuVulkanError::DeviceCreate(format!("cpu upload vkBindImageMemory: {e}")))?;
+            d.bind_image_memory(image, memory, 0).map_err(|e| {
+                GpuVulkanError::DeviceCreate(format!("cpu upload vkBindImageMemory: {e}"))
+            })?;
         }
 
         // ── Staging buffer (host-visible, holds the compact bytes) ──────
@@ -323,8 +339,9 @@ impl VulkanFrame {
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         // SAFETY: fully initialised create-info.
         let staging = unsafe {
-            d.create_buffer(&buf_ci, None)
-                .map_err(|e| GpuVulkanError::DeviceCreate(format!("cpu upload staging vkCreateBuffer: {e}")))?
+            d.create_buffer(&buf_ci, None).map_err(|e| {
+                GpuVulkanError::DeviceCreate(format!("cpu upload staging vkCreateBuffer: {e}"))
+            })?
         };
         guard.staging_buffer = Some(staging);
         let buf_req = unsafe { d.get_buffer_memory_requirements(staging) };
@@ -333,21 +350,31 @@ impl VulkanFrame {
             buf_req.memory_type_bits,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
         )
-        .ok_or_else(|| GpuVulkanError::Allocation("cpu upload: no HOST_VISIBLE memory type".into()))?;
+        .ok_or_else(|| {
+            GpuVulkanError::Allocation("cpu upload: no HOST_VISIBLE memory type".into())
+        })?;
         let buf_alloc = vk::MemoryAllocateInfo::default()
             .allocation_size(buf_req.size)
             .memory_type_index(buf_type);
         // SAFETY: size/type from live requirements query.
         let staging_mem = unsafe {
-            d.allocate_memory(&buf_alloc, None)
-                .map_err(|e| GpuVulkanError::Allocation(format!("cpu upload staging vkAllocateMemory: {e}")))?
+            d.allocate_memory(&buf_alloc, None).map_err(|e| {
+                GpuVulkanError::Allocation(format!("cpu upload staging vkAllocateMemory: {e}"))
+            })?
         };
         guard.staging_memory = Some(staging_mem);
         // SAFETY: fresh buffer + fresh allocation, offset 0.
         unsafe {
-            d.bind_buffer_memory(staging, staging_mem, 0)
-                .map_err(|e| GpuVulkanError::DeviceCreate(format!("cpu upload staging vkBindBufferMemory: {e}")))?;
-            let dst = d.map_memory(staging_mem, 0, bytes.len() as u64, vk::MemoryMapFlags::empty())
+            d.bind_buffer_memory(staging, staging_mem, 0).map_err(|e| {
+                GpuVulkanError::DeviceCreate(format!("cpu upload staging vkBindBufferMemory: {e}"))
+            })?;
+            let dst = d
+                .map_memory(
+                    staging_mem,
+                    0,
+                    bytes.len() as u64,
+                    vk::MemoryMapFlags::empty(),
+                )
                 .map_err(|e| GpuVulkanError::DeviceCreate(format!("cpu upload vkMapMemory: {e}")))?
                 as *mut u8;
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
@@ -362,8 +389,9 @@ impl VulkanFrame {
             .flags(vk::CommandPoolCreateFlags::TRANSIENT);
         // SAFETY: queue family index comes from the live device.
         let pool = unsafe {
-            d.create_command_pool(&pool_ci, None)
-                .map_err(|e| GpuVulkanError::DeviceCreate(format!("cpu upload vkCreateCommandPool: {e}")))?
+            d.create_command_pool(&pool_ci, None).map_err(|e| {
+                GpuVulkanError::DeviceCreate(format!("cpu upload vkCreateCommandPool: {e}"))
+            })?
         };
         guard.pool = Some(pool);
         let cmd_alloc = vk::CommandBufferAllocateInfo::default()
@@ -372,12 +400,15 @@ impl VulkanFrame {
             .command_buffer_count(1);
         // SAFETY: pool just created on the same device.
         let cmd = unsafe {
-            d.allocate_command_buffers(&cmd_alloc)
-                .map_err(|e| GpuVulkanError::DeviceCreate(format!("cpu upload vkAllocateCommandBuffers: {e}")))?
+            d.allocate_command_buffers(&cmd_alloc).map_err(|e| {
+                GpuVulkanError::DeviceCreate(format!("cpu upload vkAllocateCommandBuffers: {e}"))
+            })?
         }[0];
         let fence = unsafe {
             d.create_fence(&vk::FenceCreateInfo::default(), None)
-                .map_err(|e| GpuVulkanError::DeviceCreate(format!("cpu upload vkCreateFence: {e}")))?
+                .map_err(|e| {
+                    GpuVulkanError::DeviceCreate(format!("cpu upload vkCreateFence: {e}"))
+                })?
         };
         guard.fence = Some(fence);
 
@@ -395,7 +426,11 @@ impl VulkanFrame {
                     layer_count: 1,
                 })
                 .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
-                .image_extent(vk::Extent3D { width: cpu.width, height: cpu.height, depth: 1 }),
+                .image_extent(vk::Extent3D {
+                    width: cpu.width,
+                    height: cpu.height,
+                    depth: 1,
+                }),
             vk::BufferImageCopy::default()
                 .buffer_offset(chroma_offset)
                 .buffer_row_length(0)
@@ -407,7 +442,11 @@ impl VulkanFrame {
                     layer_count: 1,
                 })
                 .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
-                .image_extent(vk::Extent3D { width: cpu.width, height: chroma_height, depth: 1 }),
+                .image_extent(vk::Extent3D {
+                    width: cpu.width,
+                    height: chroma_height,
+                    depth: 1,
+                }),
         ];
         let range = vk::ImageSubresourceRange {
             aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -418,16 +457,22 @@ impl VulkanFrame {
         };
         // SAFETY: one-shot cmd on a live pool; image/buffer just created.
         unsafe {
-            d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default()
-                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
-                .map_err(|e| GpuVulkanError::DeviceCreate(format!("cpu upload vkBeginCommandBuffer: {e}")))?;
+            d.begin_command_buffer(
+                cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .map_err(|e| {
+                GpuVulkanError::DeviceCreate(format!("cpu upload vkBeginCommandBuffer: {e}"))
+            })?;
             // UNDEFINED → TRANSFER_DST_OPTIMAL.
             d.cmd_pipeline_barrier(
                 cmd,
                 vk::PipelineStageFlags::TOP_OF_PIPE,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
-                &[], &[],
+                &[],
+                &[],
                 &[vk::ImageMemoryBarrier::default()
                     .old_layout(vk::ImageLayout::UNDEFINED)
                     .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
@@ -439,8 +484,11 @@ impl VulkanFrame {
                     .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)],
             );
             d.cmd_copy_buffer_to_image(
-                cmd, staging, image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL, &regions,
+                cmd,
+                staging,
+                image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &regions,
             );
             // TRANSFER_DST_OPTIMAL → TRANSFER_SRC_OPTIMAL (Tier-0 end state).
             d.cmd_pipeline_barrier(
@@ -448,7 +496,8 @@ impl VulkanFrame {
                 vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
-                &[], &[],
+                &[],
+                &[],
                 &[vk::ImageMemoryBarrier::default()
                     .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
                     .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
@@ -459,13 +508,17 @@ impl VulkanFrame {
                     .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                     .dst_access_mask(vk::AccessFlags::TRANSFER_READ)],
             );
-            d.end_command_buffer(cmd)
-                .map_err(|e| GpuVulkanError::DeviceCreate(format!("cpu upload vkEndCommandBuffer: {e}")))?;
+            d.end_command_buffer(cmd).map_err(|e| {
+                GpuVulkanError::DeviceCreate(format!("cpu upload vkEndCommandBuffer: {e}"))
+            })?;
             let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cmd));
             d.queue_submit(device.graphics_queue(), &[submit], fence)
-                .map_err(|e| GpuVulkanError::DeviceCreate(format!("cpu upload vkQueueSubmit: {e}")))?;
-            d.wait_for_fences(&[fence], true, u64::MAX)
-                .map_err(|e| GpuVulkanError::DeviceCreate(format!("cpu upload vkWaitForFences: {e}")))?;
+                .map_err(|e| {
+                    GpuVulkanError::DeviceCreate(format!("cpu upload vkQueueSubmit: {e}"))
+                })?;
+            d.wait_for_fences(&[fence], true, u64::MAX).map_err(|e| {
+                GpuVulkanError::DeviceCreate(format!("cpu upload vkWaitForFences: {e}"))
+            })?;
         }
 
         // Success: disarm the image/memory guard (they move into the frame);
@@ -506,7 +559,10 @@ impl VulkanFrame {
     /// report "not built" (the D3D stub + render `stub_upload_validates`
     /// pattern).
     #[cfg(not(feature = "vulkan"))]
-    pub fn upload_cpu_frame(_device: &VulkanDevice, cpu: &CpuFrame) -> Result<Self, GpuVulkanError> {
+    pub fn upload_cpu_frame(
+        _device: &VulkanDevice,
+        cpu: &CpuFrame,
+    ) -> Result<Self, GpuVulkanError> {
         let _ = upload_plan(cpu)?;
         Err(GpuVulkanError::NotBuilt)
     }
@@ -564,7 +620,9 @@ fn find_memory_type(
 ) -> Option<u32> {
     for i in 0..mem_props.memory_type_count {
         if type_bits & (1 << i) != 0
-            && mem_props.memory_types[i as usize].property_flags.contains(props)
+            && mem_props.memory_types[i as usize]
+                .property_flags
+                .contains(props)
         {
             return Some(i);
         }
@@ -629,8 +687,13 @@ mod upload_tests {
             }
         }
         CpuFrame::new(
-            w, h, CpuFrame::PIX_FMT_NV12, [y, uv], [stride, stride],
-            ColorMetadata::default(), 0,
+            w,
+            h,
+            CpuFrame::PIX_FMT_NV12,
+            [y, uv],
+            [stride, stride],
+            ColorMetadata::default(),
+            0,
         )
         .expect("synthetic NV12 must validate")
     }
@@ -652,7 +715,11 @@ mod upload_tests {
     #[test]
     fn format_gate_rejects_matrix() {
         for bad in [0, 1, 24, 25, 28, -1, 999] {
-            assert_eq!(upload_vk_format(bad), None, "pix_fmt {bad} must be rejected");
+            assert_eq!(
+                upload_vk_format(bad),
+                None,
+                "pix_fmt {bad} must be rejected"
+            );
         }
     }
 
@@ -662,7 +729,10 @@ mod upload_tests {
         assert!(upload_dims_gate(2, 2).is_ok());
         for (w, h) in [(0, 48), (64, 0), (0, 0), (63, 48), (64, 47), (7, 5)] {
             let err = upload_dims_gate(w, h).expect_err("must reject");
-            assert!(matches!(err, GpuVulkanError::UnsupportedFormat(_)), "{w}x{h}: {err}");
+            assert!(
+                matches!(err, GpuVulkanError::UnsupportedFormat(_)),
+                "{w}x{h}: {err}"
+            );
         }
     }
 

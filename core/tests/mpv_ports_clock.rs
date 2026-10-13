@@ -51,7 +51,10 @@ const NS_PER_MS: i64 = 1_000_000;
 /// negative or zero time — upstream `mp_assert(time_ns > 0)` precondition,
 /// kept here as `debug_assert`).
 fn time_ns_add(time_ns: i64, timeout_sec: f64) -> i64 {
-    debug_assert!(time_ns > 0, "mpv precondition: time_ns is strictly positive");
+    debug_assert!(
+        time_ns > 0,
+        "mpv precondition: time_ns is strictly positive"
+    );
     const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0; // 0x1p63
     let t = (timeout_sec * 1_000_000_000.0).clamp(-TWO_POW_63, TWO_POW_63);
     let ti = if t >= TWO_POW_63 { i64::MAX } else { t as i64 };

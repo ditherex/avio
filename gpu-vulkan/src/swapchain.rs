@@ -96,10 +96,8 @@ impl Drop for VulkanSwapchainInner {
             // Destroy the swapchain before the surface (spec §34.10).
             // ash 0.38: extension loaders store the device/instance handle
             // internally — callers no longer pass it as the first argument.
-            self.swapchain_fn
-                .destroy_swapchain(self.swapchain, None);
-            self.surface_fn
-                .destroy_surface(self.surface, None);
+            self.swapchain_fn.destroy_swapchain(self.swapchain, None);
+            self.surface_fn.destroy_surface(self.surface, None);
         }
     }
 }
@@ -188,7 +186,10 @@ impl VulkanSwapchain {
             Ok((idx, false)) => Ok(idx),
             Ok((idx, true)) => {
                 // Suboptimal — still usable this frame but should recreate soon.
-                tracing::debug!(idx, "swapchain suboptimal; should recreate after this frame");
+                tracing::debug!(
+                    idx,
+                    "swapchain suboptimal; should recreate after this frame"
+                );
                 Ok(idx)
             }
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Err(GpuVulkanError::Swapchain(
@@ -217,9 +218,7 @@ impl VulkanSwapchain {
             .swapchains(&swapchains)
             .image_indices(&image_indices);
 
-        let result = unsafe {
-            self.inner.swapchain_fn.queue_present(queue, &present_info)
-        };
+        let result = unsafe { self.inner.swapchain_fn.queue_present(queue, &present_info) };
         match result {
             Ok(false) => Ok(()),
             Ok(true) => {
@@ -276,14 +275,18 @@ fn create_surface_from_window(
         (D::Xcb(dpy), W::Xcb(win)) => {
             let surface_fn = ash::khr::xcb_surface::Instance::new(entry, instance);
             let create_info = vk::XcbSurfaceCreateInfoKHR::default()
-                .connection(dpy.connection.map(|p| p.as_ptr()).unwrap_or(std::ptr::null_mut()))
+                .connection(
+                    dpy.connection
+                        .map(|p| p.as_ptr())
+                        .unwrap_or(std::ptr::null_mut()),
+                )
                 .window(win.window.into());
             unsafe {
                 surface_fn
                     .create_xcb_surface(&create_info, None)
-                    .map_err(|e| GpuVulkanError::Swapchain(format!(
-                        "vkCreateXcbSurfaceKHR failed: {e}"
-                    )))
+                    .map_err(|e| {
+                        GpuVulkanError::Swapchain(format!("vkCreateXcbSurfaceKHR failed: {e}"))
+                    })
             }
         }
 
@@ -292,14 +295,18 @@ fn create_surface_from_window(
         (D::Xlib(dpy), W::Xlib(win)) => {
             let surface_fn = ash::khr::xlib_surface::Instance::new(entry, instance);
             let create_info = vk::XlibSurfaceCreateInfoKHR::default()
-                .dpy(dpy.display.map(|p| p.as_ptr()).unwrap_or(std::ptr::null_mut()) as *mut _)
+                .dpy(
+                    dpy.display
+                        .map(|p| p.as_ptr())
+                        .unwrap_or(std::ptr::null_mut()) as *mut _,
+                )
                 .window(win.window);
             unsafe {
                 surface_fn
                     .create_xlib_surface(&create_info, None)
-                    .map_err(|e| GpuVulkanError::Swapchain(format!(
-                        "vkCreateXlibSurfaceKHR failed: {e}"
-                    )))
+                    .map_err(|e| {
+                        GpuVulkanError::Swapchain(format!("vkCreateXlibSurfaceKHR failed: {e}"))
+                    })
             }
         }
 
@@ -313,9 +320,9 @@ fn create_surface_from_window(
             unsafe {
                 surface_fn
                     .create_wayland_surface(&create_info, None)
-                    .map_err(|e| GpuVulkanError::Swapchain(format!(
-                        "vkCreateWaylandSurfaceKHR failed: {e}"
-                    )))
+                    .map_err(|e| {
+                        GpuVulkanError::Swapchain(format!("vkCreateWaylandSurfaceKHR failed: {e}"))
+                    })
             }
         }
 
@@ -362,9 +369,11 @@ fn build_swapchain(
     let supported = unsafe {
         surface_fn
             .get_physical_device_surface_support(*physical_device, queues.graphics, surface)
-            .map_err(|e| GpuVulkanError::Swapchain(format!(
-                "vkGetPhysicalDeviceSurfaceSupportKHR failed: {e}"
-            )))?
+            .map_err(|e| {
+                GpuVulkanError::Swapchain(format!(
+                    "vkGetPhysicalDeviceSurfaceSupportKHR failed: {e}"
+                ))
+            })?
     };
     if !supported {
         return Err(GpuVulkanError::Swapchain(
@@ -376,9 +385,11 @@ fn build_swapchain(
     let available_formats = unsafe {
         surface_fn
             .get_physical_device_surface_formats(*physical_device, surface)
-            .map_err(|e| GpuVulkanError::Swapchain(format!(
-                "vkGetPhysicalDeviceSurfaceFormatsKHR failed: {e}"
-            )))?
+            .map_err(|e| {
+                GpuVulkanError::Swapchain(format!(
+                    "vkGetPhysicalDeviceSurfaceFormatsKHR failed: {e}"
+                ))
+            })?
     };
 
     let chosen_format = available_formats
@@ -410,15 +421,15 @@ fn build_swapchain(
     let present_modes = unsafe {
         surface_fn
             .get_physical_device_surface_present_modes(*physical_device, surface)
-            .map_err(|e| GpuVulkanError::Swapchain(format!(
-                "vkGetPhysicalDeviceSurfacePresentModesKHR failed: {e}"
-            )))?
+            .map_err(|e| {
+                GpuVulkanError::Swapchain(format!(
+                    "vkGetPhysicalDeviceSurfacePresentModesKHR failed: {e}"
+                ))
+            })?
     };
 
     // MAILBOX (triple buffering, lowest latency without tearing) > FIFO.
-    let chosen_present_mode = if present_modes
-        .contains(&vk::PresentModeKHR::MAILBOX)
-    {
+    let chosen_present_mode = if present_modes.contains(&vk::PresentModeKHR::MAILBOX) {
         vk::PresentModeKHR::MAILBOX
     } else {
         vk::PresentModeKHR::FIFO // always supported per spec
@@ -430,9 +441,11 @@ fn build_swapchain(
     let caps = unsafe {
         surface_fn
             .get_physical_device_surface_capabilities(*physical_device, surface)
-            .map_err(|e| GpuVulkanError::Swapchain(format!(
-                "vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed: {e}"
-            )))?
+            .map_err(|e| {
+                GpuVulkanError::Swapchain(format!(
+                    "vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed: {e}"
+                ))
+            })?
     };
 
     // Clamp extent to caps.
@@ -480,19 +493,15 @@ fn build_swapchain(
         // ash 0.38: device handle stored in loader, not passed as first arg.
         swapchain_fn
             .create_swapchain(&swapchain_ci, None)
-            .map_err(|e| GpuVulkanError::Swapchain(format!(
-                "vkCreateSwapchainKHR failed: {e}"
-            )))?
+            .map_err(|e| GpuVulkanError::Swapchain(format!("vkCreateSwapchainKHR failed: {e}")))?
     };
 
     // ── 6. Retrieve swapchain images ──────────────────────────────────────
     let images = unsafe {
         // ash 0.38: device handle stored in loader, not passed as first arg.
-        swapchain_fn
-            .get_swapchain_images(swapchain)
-            .map_err(|e| GpuVulkanError::Swapchain(format!(
-                "vkGetSwapchainImagesKHR failed: {e}"
-            )))?
+        swapchain_fn.get_swapchain_images(swapchain).map_err(|e| {
+            GpuVulkanError::Swapchain(format!("vkGetSwapchainImagesKHR failed: {e}"))
+        })?
     };
 
     tracing::info!(

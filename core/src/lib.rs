@@ -39,10 +39,10 @@ pub mod sync;
 pub use async_req::{unavailable_placeholder, AsyncOp, AsyncRequest, AsyncRequestTable};
 pub use clock::{monotonic_ns, monotonic_us, MediaClock};
 pub use error::EngineError;
-pub use event::{EngineEvent, EventBus, MaskError, event_name};
+pub use event::{event_name, EngineEvent, EventBus, MaskError};
 pub use lang::{
-    GuessFlags, LangGuess, canonicalize_tag, guess_from_filename, match_lang, match_lang_best,
-    normalize_tag,
+    canonicalize_tag, guess_from_filename, match_lang, match_lang_best, normalize_tag, GuessFlags,
+    LangGuess,
 };
 pub use log::{DrainedLogs, LogEntry, LogLevel, LogMessage, LogRegistry, LogRequestError};
 pub use node::{
@@ -57,7 +57,7 @@ pub use property::{
     PropertyRegistry, PropertyValue,
 };
 pub use protocols::{
-    ByteSource, ProtocolError, ProtocolHandler, ProtocolRegistry, split_scheme, validate_scheme,
+    split_scheme, validate_scheme, ByteSource, ProtocolError, ProtocolHandler, ProtocolRegistry,
 };
 pub use state::PlaybackState;
 pub use sync::{AudioSync, AvSync, ClockMaster, PtsQueue, TimedChunk};

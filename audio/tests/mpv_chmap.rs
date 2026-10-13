@@ -168,11 +168,21 @@ impl ChMap {
         match n {
             1 => ChMap { sp: vec![FC] },
             2 => ChMap { sp: vec![FL, FR] },
-            3 => ChMap { sp: vec![FL, FR, LFE] },
-            4 => ChMap { sp: vec![FL, FR, FC, BC] },
-            5 => ChMap { sp: vec![FL, FR, FC, BL, BR] },
-            6 => ChMap { sp: vec![FL, FR, FC, LFE, BL, BR] },
-            7 => ChMap { sp: vec![FL, FR, FC, LFE, BC, SL, SR] },
+            3 => ChMap {
+                sp: vec![FL, FR, LFE],
+            },
+            4 => ChMap {
+                sp: vec![FL, FR, FC, BC],
+            },
+            5 => ChMap {
+                sp: vec![FL, FR, FC, BL, BR],
+            },
+            6 => ChMap {
+                sp: vec![FL, FR, FC, LFE, BL, BR],
+            },
+            7 => ChMap {
+                sp: vec![FL, FR, FC, LFE, BC, SL, SR],
+            },
             8 => ChMap {
                 sp: vec![FL, FR, FC, LFE, BL, BR, SL, SR],
             },
@@ -185,10 +195,7 @@ impl ChMap {
 
 /// `speaker_replacements` (chmap_sel.c:24-31): 5.1 <-> 5.1(side),
 /// 7.1 <-> 7.1(rear-ext, SDL/SDR).
-const REPLACEMENTS: [([u8; 2], [u8; 2]); 2] = [
-    ([SL, SR], [BL, BR]),
-    ([SL, SR], [SDL, SDR]),
-];
+const REPLACEMENTS: [([u8; 2], [u8; 2]); 2] = [([SL, SR], [BL, BR]), ([SL, SR], [SDL, SDR])];
 
 fn replace_speakers(map: &ChMap, from: &[u8], to: &[u8]) -> Option<ChMap> {
     if !map.is_valid() {

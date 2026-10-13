@@ -110,9 +110,9 @@ mod tests {
     fn win32_window() -> BorrowedWindow {
         BorrowedWindow::new(
             RawDisplayHandle::Windows(WindowsDisplayHandle::new()),
-            RawWindowHandle::Win32(
-                Win32WindowHandle::new(NonZeroIsize::new(0x1234).expect("non-zero")),
-            ),
+            RawWindowHandle::Win32(Win32WindowHandle::new(
+                NonZeroIsize::new(0x1234).expect("non-zero"),
+            )),
             1280,
             720,
         )

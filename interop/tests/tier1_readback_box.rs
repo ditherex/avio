@@ -126,7 +126,10 @@ fn compare_helpers_pin_tolerances() {
     assert_eq!(mean_abs_diff(&[], &[]), 0.0);
     assert!(within_8bit_rounding_strict(&[10, 20], &[11, 19]));
     assert!(!within_8bit_rounding_strict(&[10, 20], &[12, 20]));
-    assert!(within_8bit_rounding_relaxed(&[10, 20, 30, 40], &[12, 20, 30, 40]));
+    assert!(within_8bit_rounding_relaxed(
+        &[10, 20, 30, 40],
+        &[12, 20, 30, 40]
+    ));
     assert!(!within_8bit_rounding_relaxed(&[10, 20], &[13, 20]));
 }
 
@@ -137,7 +140,10 @@ fn compare_cpu_frames_pins_geometry_first() {
             w,
             h,
             CpuFrame::PIX_FMT_NV12,
-            [vec![fill; (w * h) as usize], vec![fill; (w * h / 2) as usize]],
+            [
+                vec![fill; (w * h) as usize],
+                vec![fill; (w * h / 2) as usize],
+            ],
             [w as usize, w as usize],
             engine_decode::ColorMetadata::default(),
             0,
@@ -172,7 +178,12 @@ fn regen_fixture(tag: &str) -> Option<std::path::PathBuf> {
     let path = dir.join("t1.mp4");
     let status = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y"])
-        .args(["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30:duration=2"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x240:rate=30:duration=2",
+        ])
         .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "12"])
         .arg(path.to_str().unwrap())
         .output()
@@ -202,7 +213,10 @@ fn decode_n(
             Err(e) => panic!("box decode failed (real bug per docs/18 §10): {e}"),
         }
     }
-    assert!(!dec.hwdec_failed(), "no HW→SW fallback warning may fire on HW (docs/18 §10)");
+    assert!(
+        !dec.hwdec_failed(),
+        "no HW→SW fallback warning may fire on HW (docs/18 §10)"
+    );
     assert!(!frames.is_empty(), "fixture must yield frames on HW");
     frames
 }
@@ -232,7 +246,9 @@ fn t1_vaapi_forced_readback_row() {
         eprintln!("SKIP: no /dev/dri/renderD128 (docs/18 §10: triage the machine, not the code)");
         return;
     }
-    let Some(path) = regen_fixture("vaapi") else { return };
+    let Some(path) = regen_fixture("vaapi") else {
+        return;
+    };
     let frames = decode_n(&path, HwAccelKind::Vaapi, None, 4);
     // V9 record: every frame must ride the HW handle (silent SW fallback
     // would surface here, not in a transcript footnote).
@@ -301,12 +317,18 @@ fn t2_nvdec_readback_row() {
     use std::time::Instant;
 
     let has_gpu = std::path::Path::new("/dev/nvidia0").exists()
-        || Command::new("nvidia-smi").arg("-L").output().map(|o| o.status.success()).unwrap_or(false);
+        || Command::new("nvidia-smi")
+            .arg("-L")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
     if !has_gpu {
         eprintln!("SKIP: no NVIDIA device (`nvidia-smi` + `/dev/dri` per docs/18 §1 Linux-NVIDIA)");
         return;
     }
-    let Some(path) = regen_fixture("nvdec") else { return };
+    let Some(path) = regen_fixture("nvdec") else {
+        return;
+    };
     let frames = decode_n(&path, HwAccelKind::Nvdec, None, 4);
     for f in &frames {
         match &f.handle {
@@ -334,8 +356,14 @@ fn t2_nvdec_readback_row() {
         assert_eq!((a.width, a.height), (320, 240));
         assert_eq!(a.pts_us, f.pts_us);
         let (max, mean) = compare_cpu_frames(&a, &b);
-        assert!(max <= 1, "NVDEC determinism within strict rounding (max {max}, mean {mean:.4})");
-        eprintln!("T2-nvdec: pix_fmt={} pts={} max_diff={max} mean_diff={mean:.4}", a.pix_fmt, a.pts_us);
+        assert!(
+            max <= 1,
+            "NVDEC determinism within strict rounding (max {max}, mean {mean:.4})"
+        );
+        eprintln!(
+            "T2-nvdec: pix_fmt={} pts={} max_diff={max} mean_diff={mean:.4}",
+            a.pix_fmt, a.pts_us
+        );
     }
     let rb_median_ms = median_us(times_us);
     eprintln!("T2-nvdec: readback median {rb_median_ms:.3} ms/frame (compare against the Tier-0 median in the PR transcript)");
@@ -360,7 +388,9 @@ fn t2_videotoolbox_readback_row() {
     use engine_interop::macos_videotoolbox_metal::readback_videotoolbox_to_cpu;
     use std::time::Instant;
 
-    let Some(path) = regen_fixture("vt") else { return };
+    let Some(path) = regen_fixture("vt") else {
+        return;
+    };
     let frames = decode_n(&path, HwAccelKind::VideoToolbox, None, 4);
     for f in &frames {
         match &f.handle {
@@ -378,8 +408,14 @@ fn t2_videotoolbox_readback_row() {
         assert_eq!((a.width, a.height), (320, 240));
         assert_eq!(a.pts_us, f.pts_us);
         let (max, mean) = compare_cpu_frames(&a, &b);
-        assert!(max <= 1, "VT determinism within strict rounding (max {max}, mean {mean:.4})");
-        eprintln!("T2-vt: pix_fmt={} pts={} max_diff={max} mean_diff={mean:.4}", a.pix_fmt, a.pts_us);
+        assert!(
+            max <= 1,
+            "VT determinism within strict rounding (max {max}, mean {mean:.4})"
+        );
+        eprintln!(
+            "T2-vt: pix_fmt={} pts={} max_diff={max} mean_diff={mean:.4}",
+            a.pix_fmt, a.pts_us
+        );
     }
     eprintln!("T2-vt: readback median {:.3} ms/frame", median_us(times_us));
 }
@@ -417,7 +453,9 @@ fn t2_d3d11va_readback_row() {
             return;
         }
     };
-    let Some(path) = regen_fixture("d3d11") else { return };
+    let Some(path) = regen_fixture("d3d11") else {
+        return;
+    };
     // Decode on our own device so the staging copy below stays intra-device.
     let interrupt = Arc::new(AtomicBool::new(false));
     let mut dec = VideoDecoder::open_with_native_device(
@@ -436,7 +474,10 @@ fn t2_d3d11va_readback_row() {
             Err(e) => panic!("box decode failed (real bug per docs/18 §10): {e}"),
         }
     }
-    assert!(!dec.hwdec_failed(), "no HW→SW fallback warning may fire on HW");
+    assert!(
+        !dec.hwdec_failed(),
+        "no HW→SW fallback warning may fire on HW"
+    );
     for f in &frames {
         match &f.handle {
             HwSurfaceHandle::D3d11va { .. } => {}
@@ -453,10 +494,19 @@ fn t2_d3d11va_readback_row() {
         assert_eq!((a.width, a.height), (320, 240));
         assert_eq!(a.pts_us, f.pts_us);
         let (max, mean) = compare_cpu_frames(&a, &b);
-        assert!(max <= 1, "D3D11VA determinism within strict rounding (max {max}, mean {mean:.4})");
-        eprintln!("T2-d3d11va: pix_fmt={} pts={} max_diff={max} mean_diff={mean:.4}", a.pix_fmt, a.pts_us);
+        assert!(
+            max <= 1,
+            "D3D11VA determinism within strict rounding (max {max}, mean {mean:.4})"
+        );
+        eprintln!(
+            "T2-d3d11va: pix_fmt={} pts={} max_diff={max} mean_diff={mean:.4}",
+            a.pix_fmt, a.pts_us
+        );
     }
-    eprintln!("T2-d3d11va: readback median {:.3} ms/frame", median_us(times_us));
+    eprintln!(
+        "T2-d3d11va: readback median {:.3} ms/frame",
+        median_us(times_us)
+    );
 }
 
 #[cfg(not(all(feature = "windows-d3d11va-d3d", target_os = "windows")))]

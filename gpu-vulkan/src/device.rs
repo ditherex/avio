@@ -59,8 +59,7 @@ pub const VULKAN_REQUIRED_INSTANCE_EXTENSIONS: &[&str] =
 /// `wrap_external()` on Windows) is reserved for the export direction
 /// (`vkGetMemoryWin32HandleKHR`), which no row needs yet. Box-probe: a live
 /// NT import round-trips with validation layers clean.
-pub const VULKAN_REQUIRED_DEVICE_EXTENSIONS_WINDOWS: &[&str] =
-    &["VK_KHR_external_memory_win32"];
+pub const VULKAN_REQUIRED_DEVICE_EXTENSIONS_WINDOWS: &[&str] = &["VK_KHR_external_memory_win32"];
 
 /// Device extensions the engine always enables (decode/import path).
 pub const VULKAN_REQUIRED_DEVICE_EXTENSIONS: &[&str] = &[
@@ -78,33 +77,23 @@ pub const VULKAN_REQUIRED_DEVICE_EXTENSIONS: &[&str] = &[
 
 #[cfg(feature = "vulkan")]
 mod ext_names {
-    pub const KHR_EXTERNAL_MEMORY_FD: &std::ffi::CStr =
-        c"VK_KHR_external_memory_fd";
-    pub const EXT_EXTERNAL_MEMORY_DMA_BUF: &std::ffi::CStr =
-        c"VK_EXT_external_memory_dma_buf";
-    pub const EXT_IMAGE_DRM_FORMAT_MODIFIER: &std::ffi::CStr =
-        c"VK_EXT_image_drm_format_modifier";
-    pub const KHR_BIND_MEMORY2: &std::ffi::CStr =
-        c"VK_KHR_bind_memory2";
-    pub const KHR_IMAGE_FORMAT_LIST: &std::ffi::CStr =
-        c"VK_KHR_image_format_list";
-    pub const KHR_SAMPLER_YCBCR_CONVERSION: &std::ffi::CStr =
-        c"VK_KHR_sampler_ycbcr_conversion";
-    pub const KHR_MAINTENANCE1: &std::ffi::CStr =
-        c"VK_KHR_maintenance1";
+    pub const KHR_EXTERNAL_MEMORY_FD: &std::ffi::CStr = c"VK_KHR_external_memory_fd";
+    pub const EXT_EXTERNAL_MEMORY_DMA_BUF: &std::ffi::CStr = c"VK_EXT_external_memory_dma_buf";
+    pub const EXT_IMAGE_DRM_FORMAT_MODIFIER: &std::ffi::CStr = c"VK_EXT_image_drm_format_modifier";
+    pub const KHR_BIND_MEMORY2: &std::ffi::CStr = c"VK_KHR_bind_memory2";
+    pub const KHR_IMAGE_FORMAT_LIST: &std::ffi::CStr = c"VK_KHR_image_format_list";
+    pub const KHR_SAMPLER_YCBCR_CONVERSION: &std::ffi::CStr = c"VK_KHR_sampler_ycbcr_conversion";
+    pub const KHR_MAINTENANCE1: &std::ffi::CStr = c"VK_KHR_maintenance1";
     // Instance extension — promoted to core 1.1 but always requested for 1.0
     pub const KHR_GET_PHYSICAL_DEVICE_PROPERTIES2: &std::ffi::CStr =
         c"VK_KHR_get_physical_device_properties2";
     // Required when using DRM format modifiers on some drivers.
-    pub const KHR_EXTERNAL_MEMORY: &std::ffi::CStr =
-        c"VK_KHR_external_memory";
-    pub const KHR_GET_MEMORY_REQUIREMENTS2: &std::ffi::CStr =
-        c"VK_KHR_get_memory_requirements2";
+    pub const KHR_EXTERNAL_MEMORY: &std::ffi::CStr = c"VK_KHR_external_memory";
+    pub const KHR_GET_MEMORY_REQUIREMENTS2: &std::ffi::CStr = c"VK_KHR_get_memory_requirements2";
     // Windows-only NT-handle import row (requested under
     // `cfg(target_os = "windows")` in `create`).
     #[cfg(target_os = "windows")]
-    pub const KHR_EXTERNAL_MEMORY_WIN32: &std::ffi::CStr =
-        c"VK_KHR_external_memory_win32";
+    pub const KHR_EXTERNAL_MEMORY_WIN32: &std::ffi::CStr = c"VK_KHR_external_memory_win32";
 }
 
 // ── QueueFamilies ─────────────────────────────────────────────────────────────
@@ -186,8 +175,7 @@ impl VulkanDevice {
 
             // ── 1. Load Vulkan entry point ────────────────────────────────────
             let entry = unsafe {
-                ash::Entry::load()
-                    .map_err(|e| GpuVulkanError::InstanceCreate(e.to_string()))?
+                ash::Entry::load().map_err(|e| GpuVulkanError::InstanceCreate(e.to_string()))?
             };
 
             // ── 2. Create VkInstance ──────────────────────────────────────────
@@ -201,22 +189,23 @@ impl VulkanDevice {
             // Request the extension needed for DRM format modifier queries on
             // physical devices.  On Vulkan 1.1+ this is promoted to core but
             // we still enumerate it for 1.0 compatibility.
-            let instance_extensions: Vec<*const std::ffi::c_char> = vec![
-                ext_names::KHR_GET_PHYSICAL_DEVICE_PROPERTIES2.as_ptr(),
-            ];
+            let instance_extensions: Vec<*const std::ffi::c_char> =
+                vec![ext_names::KHR_GET_PHYSICAL_DEVICE_PROPERTIES2.as_ptr()];
 
             let instance_ci = vk::InstanceCreateInfo::default()
                 .application_info(&app_info)
                 .enabled_extension_names(&instance_extensions);
 
             let instance = unsafe {
-                entry.create_instance(&instance_ci, None)
+                entry
+                    .create_instance(&instance_ci, None)
                     .map_err(|e| GpuVulkanError::InstanceCreate(e.to_string()))?
             };
 
             // ── 3. Enumerate + score physical devices ─────────────────────────
             let physical_devices = unsafe {
-                instance.enumerate_physical_devices()
+                instance
+                    .enumerate_physical_devices()
                     .map_err(|e| GpuVulkanError::NoDevice(e.to_string()))?
             };
 
@@ -245,9 +234,7 @@ impl VulkanDevice {
             let (physical_device, queue_families) =
                 select_physical_device(&instance, &physical_devices, required_device_exts)?;
 
-            let props = unsafe {
-                instance.get_physical_device_properties(physical_device)
-            };
+            let props = unsafe { instance.get_physical_device_properties(physical_device) };
             let device_name =
                 unsafe { CStr::from_ptr(props.device_name.as_ptr()) }.to_string_lossy();
             tracing::info!(
@@ -280,10 +267,8 @@ impl VulkanDevice {
                 .collect();
 
             // Build the extension pointer list.
-            let dev_ext_ptrs: Vec<*const std::ffi::c_char> = required_device_exts
-                .iter()
-                .map(|s| s.as_ptr())
-                .collect();
+            let dev_ext_ptrs: Vec<*const std::ffi::c_char> =
+                required_device_exts.iter().map(|s| s.as_ptr()).collect();
 
             // Enable sampler YCbCr conversion feature (needed for NV12/YUV420).
             let mut ycbcr_feature = vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default()
@@ -301,12 +286,9 @@ impl VulkanDevice {
             };
 
             // ── 5. Retrieve queue handles ─────────────────────────────────────
-            let graphics_queue =
-                unsafe { device.get_device_queue(queue_families.graphics, 0) };
-            let compute_queue =
-                unsafe { device.get_device_queue(queue_families.compute, 0) };
-            let transfer_queue =
-                unsafe { device.get_device_queue(queue_families.transfer, 0) };
+            let graphics_queue = unsafe { device.get_device_queue(queue_families.graphics, 0) };
+            let compute_queue = unsafe { device.get_device_queue(queue_families.compute, 0) };
+            let transfer_queue = unsafe { device.get_device_queue(queue_families.transfer, 0) };
 
             // ── 6. Initialise memory allocator ────────────────────────────────
             let allocator = {
@@ -334,7 +316,7 @@ impl VulkanDevice {
 
             tracing::info!(
                 graphics_family = queue_families.graphics,
-                compute_family  = queue_families.compute,
+                compute_family = queue_families.compute,
                 transfer_family = queue_families.transfer,
                 "Vulkan device created"
             );
@@ -426,8 +408,7 @@ impl VulkanDevice {
 
         // ── 1. Load Vulkan entry point (same loader the create path uses) ──
         let entry = unsafe {
-            ash::Entry::load()
-                .map_err(|e| GpuVulkanError::InstanceCreate(e.to_string()))?
+            ash::Entry::load().map_err(|e| GpuVulkanError::InstanceCreate(e.to_string()))?
         };
 
         // ── 2. Adopt (never create) ─────────────────────────────────────────
@@ -449,18 +430,14 @@ impl VulkanDevice {
                 ash::vk::Device::from_raw(device as u64),
             )
         };
-        let ash_physical =
-            ash::vk::PhysicalDevice::from_raw(physical_device as u64);
+        let ash_physical = ash::vk::PhysicalDevice::from_raw(physical_device as u64);
         let queue_families =
             external_queue_families(graphics_family, compute_family, transfer_family);
 
         // ── 5. Retrieve queue handles (create() step 5, verbatim) ───────────
-        let graphics_queue =
-            unsafe { ash_device.get_device_queue(queue_families.graphics, 0) };
-        let compute_queue =
-            unsafe { ash_device.get_device_queue(queue_families.compute, 0) };
-        let transfer_queue =
-            unsafe { ash_device.get_device_queue(queue_families.transfer, 0) };
+        let graphics_queue = unsafe { ash_device.get_device_queue(queue_families.graphics, 0) };
+        let compute_queue = unsafe { ash_device.get_device_queue(queue_families.compute, 0) };
+        let transfer_queue = unsafe { ash_device.get_device_queue(queue_families.transfer, 0) };
 
         // ── 6. Initialise memory allocator (create() step 6, verbatim) ──────
         let allocator = {
@@ -488,7 +465,7 @@ impl VulkanDevice {
 
         tracing::info!(
             graphics_family = queue_families.graphics,
-            compute_family  = queue_families.compute,
+            compute_family = queue_families.compute,
             transfer_family = queue_families.transfer,
             "wrapped external Vulkan device (borrowed: never destroyed)"
         );
@@ -556,9 +533,7 @@ impl VulkanDevice {
     /// `VK_KHR_external_memory_win32` function table (NT-handle import row).
     /// Windows only; mirrors [`Self::ext_external_memory_fd`].
     #[cfg(all(feature = "vulkan", target_os = "windows"))]
-    pub fn ext_external_memory_win32(
-        &self,
-    ) -> &ash::khr::external_memory_win32::Device {
+    pub fn ext_external_memory_win32(&self) -> &ash::khr::external_memory_win32::Device {
         &self.inner.ext_external_memory_win32
     }
 
@@ -686,7 +661,11 @@ fn check_external_handles(
 /// families and they are plumbed straight into queue retrieval.
 #[cfg(feature = "vulkan")]
 fn external_queue_families(graphics: u32, compute: u32, transfer: u32) -> QueueFamilies {
-    QueueFamilies { graphics, compute, transfer }
+    QueueFamilies {
+        graphics,
+        compute,
+        transfer,
+    }
 }
 
 // ── Physical device selection ─────────────────────────────────────────────────
@@ -723,14 +702,12 @@ fn select_physical_device(
         };
         for &req in required_exts {
             let ok = supported.iter().any(|ext| {
-                let name =
-                    unsafe { std::ffi::CStr::from_ptr(ext.extension_name.as_ptr()) };
+                let name = unsafe { std::ffi::CStr::from_ptr(ext.extension_name.as_ptr()) };
                 name == req
             });
             if !ok {
                 let props = unsafe { instance.get_physical_device_properties(pdev) };
-                let name =
-                    unsafe { std::ffi::CStr::from_ptr(props.device_name.as_ptr()) }
+                let name = unsafe { std::ffi::CStr::from_ptr(props.device_name.as_ptr()) }
                     .to_string_lossy();
                 tracing::debug!(
                     device = %name,
@@ -754,11 +731,12 @@ fn select_physical_device(
         }
     }
 
-    best.map(|(d, q, _)| (d, q))
-        .ok_or_else(|| GpuVulkanError::NoDevice(
+    best.map(|(d, q, _)| (d, q)).ok_or_else(|| {
+        GpuVulkanError::NoDevice(
             "no device supports all required extensions (VK_EXT_external_memory_dma_buf etc.)"
                 .into(),
-        ))
+        )
+    })
 }
 
 /// Find graphics, compute, and transfer queue family indices on `pdev`.
@@ -769,13 +747,13 @@ fn find_queue_families(
 ) -> Option<QueueFamilies> {
     use ash::vk::QueueFlags;
 
-    let qf_props =
-        unsafe { instance.get_physical_device_queue_family_properties(pdev) };
+    let qf_props = unsafe { instance.get_physical_device_queue_family_properties(pdev) };
 
     // Graphics: must support both GRAPHICS and COMPUTE (ensures we can run
     // image layout transitions from it).
     let graphics = qf_props.iter().position(|p| {
-        p.queue_flags.contains(QueueFlags::GRAPHICS | QueueFlags::COMPUTE)
+        p.queue_flags
+            .contains(QueueFlags::GRAPHICS | QueueFlags::COMPUTE)
     })? as u32;
 
     // Async compute: prefer a queue family that is COMPUTE-only.
@@ -797,7 +775,11 @@ fn find_queue_families(
         })
         .unwrap_or(graphics as usize) as u32;
 
-    Some(QueueFamilies { graphics, compute, transfer })
+    Some(QueueFamilies {
+        graphics,
+        compute,
+        transfer,
+    })
 }
 
 // ── Requirement-table tests ───────────────────────────────────────────────────
@@ -868,7 +850,8 @@ mod requirement_tests {
     /// Compiles only with the `vulkan` feature (needs `ash` + `ext_names`).
     #[cfg(feature = "vulkan")]
     #[test]
-    fn required_tables_match_loader_names() {        assert_eq!(
+    fn required_tables_match_loader_names() {
+        assert_eq!(
             VULKAN_REQUIRED_API_VERSION,
             ash::vk::API_VERSION_1_1,
             "requested api_version is Vulkan 1.1"

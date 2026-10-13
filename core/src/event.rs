@@ -23,7 +23,7 @@
 //!   like mpv (`osdep/io.c:141`, `client.c:1934-1942`); one byte per notify,
 //!   errors ignored so a full pipe coalesces instead of blocking.
 
-use crossbeam_channel::{Select, bounded, Receiver, Sender, TryRecvError};
+use crossbeam_channel::{bounded, Receiver, Select, Sender, TryRecvError};
 use parking_lot::Mutex;
 #[cfg(unix)]
 use std::os::fd::RawFd;
@@ -504,7 +504,10 @@ impl EventBus {
     /// Release one reservation, saturating at zero (see [`EventBus::push_reply`]).
     fn release_one(&self) {
         let previous = self.reserved.load(Ordering::Relaxed);
-        debug_assert!(previous > 0, "EventBus reservation released without reserve");
+        debug_assert!(
+            previous > 0,
+            "EventBus reservation released without reserve"
+        );
         if previous > 0 {
             self.reserved.fetch_sub(1, Ordering::Relaxed);
         }
@@ -795,7 +798,10 @@ mod tests {
         let bus = EventBus::new(8);
         assert_eq!(bus.set_enabled(19, false), Err(MaskError::UnknownEvent));
         assert_eq!(bus.set_enabled(100, true), Err(MaskError::UnknownEvent));
-        assert_eq!(bus.set_enabled(u32::MAX, true), Err(MaskError::UnknownEvent));
+        assert_eq!(
+            bus.set_enabled(u32::MAX, true),
+            Err(MaskError::UnknownEvent)
+        );
         assert!(bus.set_enabled(0, false).is_ok());
     }
 
@@ -887,8 +893,7 @@ mod tests {
         let bus = Arc::new(EventBus::new(8));
         let waiter = Arc::clone(&bus);
         let start = Instant::now();
-        let handle =
-            std::thread::spawn(move || waiter.wait(Duration::from_secs(10)));
+        let handle = std::thread::spawn(move || waiter.wait(Duration::from_secs(10)));
         std::thread::sleep(Duration::from_millis(50));
         bus.wake();
         assert!(handle.join().expect("waiter thread").is_none());

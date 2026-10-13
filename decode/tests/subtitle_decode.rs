@@ -45,7 +45,14 @@ fn mux(dir: &PathBuf, subs: &PathBuf, sub_codec: &str, out: &str, duration: u32)
     let src = format!("testsrc=size=160x120:rate=10:duration={duration}");
     let status = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y"])
-        .args(["-f", "lavfi", "-i", src.as_str(), "-i", subs.to_str().unwrap()])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            src.as_str(),
+            "-i",
+            subs.to_str().unwrap(),
+        ])
         .args(["-map", "0:v", "-map", "1"])
         .args(["-c:v", "libx264", "-preset", "veryfast"])
         .args(["-c:s", sub_codec])
@@ -163,7 +170,10 @@ fn srt_events_decode_with_text_and_timing() {
             "end {} outside ±100ms of {e}",
             ev.end_us
         );
-        assert!(ev.is_valid(), "decoded event must satisfy the carrier invariant");
+        assert!(
+            ev.is_valid(),
+            "decoded event must satisfy the carrier invariant"
+        );
         assert!(ev.start_us >= prev_start, "starts must be monotonic");
         prev_start = ev.start_us;
     }
@@ -218,7 +228,12 @@ fn video_only_container_reports_no_subtitle_stream() {
     let clip = dir.join("video_only.mp4");
     let status = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y"])
-        .args(["-f", "lavfi", "-i", "testsrc=size=160x120:rate=10:duration=1"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x120:rate=10:duration=1",
+        ])
         .args(["-c:v", "libx264", "-preset", "veryfast"])
         .arg(clip.to_str().unwrap())
         .output()
@@ -301,7 +316,10 @@ fn timing_rejects_undisplayable_ranges() {
     // Unknown base (decoder PTS and packet PTS both unset).
     assert_eq!(resolve_event_timing(None, 0, 1_000, Some(2_000_000)), None);
     // No end from either source.
-    assert_eq!(resolve_event_timing(Some(1_000_000), 0, u32::MAX, None), None);
+    assert_eq!(
+        resolve_event_timing(Some(1_000_000), 0, u32::MAX, None),
+        None
+    );
     // End at or before start.
     assert_eq!(
         resolve_event_timing(Some(1_000_000), 0, u32::MAX, Some(1_000_000)),

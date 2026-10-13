@@ -164,9 +164,21 @@ fn val_and_weight_match_harness_scalars() {
 fn output_length_is_exact_without_resampling() {
     // check_conversion's non-resample path: counts must match lrint(total).
     let inputs = [
-        Input { samples: 1500, in_rate: 48000, speed: 1.0 },
-        Input { samples: 7, in_rate: 48000, speed: 1.0 },
-        Input { samples: 2493, in_rate: 48000, speed: 1.0 },
+        Input {
+            samples: 1500,
+            in_rate: 48000,
+            speed: 1.0,
+        },
+        Input {
+            samples: 7,
+            in_rate: 48000,
+            speed: 1.0,
+        },
+        Input {
+            samples: 2493,
+            in_rate: 48000,
+            speed: 1.0,
+        },
     ];
     let total = expected_total(&inputs, 48000);
     assert!(!is_resample(&inputs, 48000));
@@ -182,15 +194,19 @@ fn output_length_scales_with_rate_and_speed() {
     // ±8-sample filter-delay allowance, swresample.c:569-572).
     for (in_rate, out_rate, speed, want) in [
         (48000u32, 44100u32, 1.0, 3675i64), // 4000*44100/48000
-        (48000, 96000, 1.0, 8000), // 4000*96000/48000
-        (44100, 48000, 1.0, 4354), // 4000*48000/44100 = 4353.74…
-        (48000, 48000, 1.005, 3980), // 4000/1.005 = 3980.09…
-        (48000, 48000, 0.995, 4020), // 4000/0.995 = 4020.10…
-        (48000, 48000, 1.5, 2667), // 4000/1.5 = 2666.66…
-        (48000, 48000, 2.01, 1990), // 4000/2.01 = 1990.05…
-        (48000, 48000, 0.5, 8000), // 4000/0.5
+        (48000, 96000, 1.0, 8000),          // 4000*96000/48000
+        (44100, 48000, 1.0, 4354),          // 4000*48000/44100 = 4353.74…
+        (48000, 48000, 1.005, 3980),        // 4000/1.005 = 3980.09…
+        (48000, 48000, 0.995, 4020),        // 4000/0.995 = 4020.10…
+        (48000, 48000, 1.5, 2667),          // 4000/1.5 = 2666.66…
+        (48000, 48000, 2.01, 1990),         // 4000/2.01 = 1990.05…
+        (48000, 48000, 0.5, 8000),          // 4000/0.5
     ] {
-        let inputs = [Input { samples: 4000, in_rate, speed }];
+        let inputs = [Input {
+            samples: 4000,
+            in_rate,
+            speed,
+        }];
         assert!(is_resample(&inputs, out_rate));
         let total = expected_total(&inputs, out_rate);
         assert_eq!(total.round() as i64, want, "{in_rate}->{out_rate} @{speed}");
@@ -253,7 +269,11 @@ fn converted_frame_counts_drive_backend_delay() {
     // A 48000→44100 conversion of 48000 input samples yields ~44100 output
     // samples; queued into the backend, the delay matches duration math.
     let total = expected_total(
-        &[Input { samples: 48000, in_rate: 48000, speed: 1.0 }],
+        &[Input {
+            samples: 48000,
+            in_rate: 48000,
+            speed: 1.0,
+        }],
         44100,
     );
     let out_samples = total.round() as u32;

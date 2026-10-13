@@ -156,12 +156,11 @@ impl DxgiSwapchain {
         unsafe {
             self.swapchain
                 .ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))
-        }.map_err(
-            |e| GpuD3dError::Swapchain {
-                hresult: hr_to_u32(e.code().0),
-                msg: format!("ResizeBuffers({w}x{h}) failed: {e}"),
-            },
-        )?;
+        }
+        .map_err(|e| GpuD3dError::Swapchain {
+            hresult: hr_to_u32(e.code().0),
+            msg: format!("ResizeBuffers({w}x{h}) failed: {e}"),
+        })?;
         self.width = w;
         self.height = h;
         Ok(())
@@ -266,9 +265,7 @@ impl DxgiSwapchain {
         device: &super::device::D3dDevice,
         color: [f32; 4],
     ) -> Result<(), GpuD3dError> {
-        use windows::Win32::Graphics::Direct3D11::{
-            ID3D11RenderTargetView, ID3D11Texture2D,
-        };
+        use windows::Win32::Graphics::Direct3D11::{ID3D11RenderTargetView, ID3D11Texture2D};
 
         let _guard = device.enter_device_lock();
         // `enter_device_lock` is `None` only if creation tolerated a device
@@ -297,12 +294,12 @@ impl DxgiSwapchain {
         // SAFETY: `d3d` borrows the live device; `backbuffer` is a live
         // texture from our own swapchain; default desc (`None`) requests a
         // full-resource BGRA8 view, matching the creation format.
-        unsafe { d3d.CreateRenderTargetView(&backbuffer, None, Some(&mut rtv)) }.map_err(
-            |e| GpuD3dError::Swapchain {
+        unsafe { d3d.CreateRenderTargetView(&backbuffer, None, Some(&mut rtv)) }.map_err(|e| {
+            GpuD3dError::Swapchain {
                 hresult: hr_to_u32(e.code().0),
                 msg: format!("CreateRenderTargetView failed: {e}"),
-            },
-        )?;
+            }
+        })?;
         let rtv = rtv.ok_or(GpuD3dError::Swapchain {
             hresult: crate::E_FAIL,
             msg: "CreateRenderTargetView succeeded but returned no view".into(),
@@ -314,11 +311,9 @@ impl DxgiSwapchain {
         // `GetImmediateContext` returns an owned reference to the per-device
         // singleton (device.rs:140-155 — never QI the context); the extra
         // AddRef/Release pair nets zero within this scope.
-        let context = unsafe { d3d.GetImmediateContext() }.map_err(|e| {
-            GpuD3dError::Swapchain {
-                hresult: hr_to_u32(e.code().0),
-                msg: format!("GetImmediateContext failed: {e}"),
-            }
+        let context = unsafe { d3d.GetImmediateContext() }.map_err(|e| GpuD3dError::Swapchain {
+            hresult: hr_to_u32(e.code().0),
+            msg: format!("GetImmediateContext failed: {e}"),
         })?;
         unsafe { context.ClearRenderTargetView(&rtv, &color) };
         Ok(())
@@ -347,14 +342,12 @@ impl DxgiSwapchain {
         use windows::core::Interface as _;
         use windows::Win32::Foundation::HWND;
         use windows::Win32::Graphics::Dxgi::Common::{
-            DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_FORMAT_B8G8R8A8_UNORM,
-            DXGI_SAMPLE_DESC,
+            DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
         };
         use windows::Win32::Graphics::Dxgi::{
-            IDXGIAdapter, IDXGIDevice, IDXGIFactory, IDXGIFactory1,
-            IDXGIFactory2, IDXGIOutput, IDXGISwapChain1, DXGI_MWA_NO_ALT_ENTER,
-            DXGI_MWA_NO_PRINT_SCREEN, DXGI_MWA_NO_WINDOW_CHANGES,
-            DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+            IDXGIAdapter, IDXGIDevice, IDXGIFactory, IDXGIFactory1, IDXGIFactory2, IDXGIOutput,
+            IDXGISwapChain1, DXGI_MWA_NO_ALT_ENTER, DXGI_MWA_NO_PRINT_SCREEN,
+            DXGI_MWA_NO_WINDOW_CHANGES, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
             DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
             DXGI_USAGE_RENDER_TARGET_OUTPUT,
         };
@@ -379,12 +372,12 @@ impl DxgiSwapchain {
         // device → IDXGIDevice → adapter → factory → IDXGIFactory2. Never
         // `CreateDXGIFactory2` directly: that can hand back a factory on a
         // different adapter than the device.
-        let dxgi_dev = d3d.cast::<IDXGIDevice>().map_err(|e| {
-            GpuD3dError::Swapchain {
+        let dxgi_dev = d3d
+            .cast::<IDXGIDevice>()
+            .map_err(|e| GpuD3dError::Swapchain {
                 hresult: hr_to_u32(e.code().0),
                 msg: format!("device QI IDXGIDevice failed: {e}"),
-            }
-        })?;
+            })?;
         // SAFETY: both objects are live (`d3d` borrows the caller's device,
         // `dxgi_dev` is freshly QI'd from it); GetParent only reads.
         let adapter: IDXGIAdapter =
@@ -398,14 +391,13 @@ impl DxgiSwapchain {
                 hresult: hr_to_u32(e.code().0),
                 msg: format!("IDXGIAdapter::GetParent(factory) failed: {e}"),
             })?;
-        let factory2: IDXGIFactory2 =
-            factory1.cast().map_err(|e| GpuD3dError::Swapchain {
-                hresult: hr_to_u32(e.code().0),
-                msg: format!(
-                    "QI IDXGIFactory2 failed (pre-Win8 DXGI cannot do flip-model; \
+        let factory2: IDXGIFactory2 = factory1.cast().map_err(|e| GpuD3dError::Swapchain {
+            hresult: hr_to_u32(e.code().0),
+            msg: format!(
+                "QI IDXGIFactory2 failed (pre-Win8 DXGI cannot do flip-model; \
                      the Win7 bitblt fallback is a follow-up, not this branch): {e}"
-                ),
-            })?;
+            ),
+        })?;
 
         // `Scaling`/`AlphaMode` left at their zero defaults (STRETCH /
         // UNSPECIFIED — both are the 0 discriminants, verified in the
@@ -443,25 +435,13 @@ impl DxgiSwapchain {
         // exactly mpv's `CreateSwapChainForHwnd(..., window, &desc, NULL,
         // NULL, ...)` call.
         let swapchain: IDXGISwapChain1 = unsafe {
-            factory2.CreateSwapChainForHwnd(
-                &d3d,
-                hwnd,
-                &desc,
-                None,
-                None::<&IDXGIOutput>,
-            )
+            factory2.CreateSwapChainForHwnd(&d3d, hwnd, &desc, None, None::<&IDXGIOutput>)
         }
         .or_else(|first| {
             desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
             // SAFETY: same contract as the first attempt.
             unsafe {
-                factory2.CreateSwapChainForHwnd(
-                    &d3d,
-                    hwnd,
-                    &desc,
-                    None,
-                    None::<&IDXGIOutput>,
-                )
+                factory2.CreateSwapChainForHwnd(&d3d, hwnd, &desc, None, None::<&IDXGIOutput>)
             }
             .map_err(|second| (first, second))
         })
@@ -550,19 +530,16 @@ impl DxgiSwapchain {
         use windows::core::Interface as _;
         use windows::Win32::Foundation::HWND;
         use windows::Win32::Graphics::Direct3D12::{
-            ID3D12CommandQueue, D3D12_COMMAND_LIST_TYPE_DIRECT,
-            D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_FLAG_NONE,
-            D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
+            ID3D12CommandQueue, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC,
+            D3D12_COMMAND_QUEUE_FLAG_NONE, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
         };
         use windows::Win32::Graphics::Dxgi::Common::{
-            DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_FORMAT_B8G8R8A8_UNORM,
-            DXGI_SAMPLE_DESC,
+            DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
         };
         use windows::Win32::Graphics::Dxgi::{
-            IDXGIAdapter, IDXGIDevice, IDXGIFactory, IDXGIFactory1,
-            IDXGIFactory2, IDXGIOutput, IDXGISwapChain1, DXGI_MWA_NO_ALT_ENTER,
-            DXGI_MWA_NO_PRINT_SCREEN, DXGI_MWA_NO_WINDOW_CHANGES,
-            DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+            IDXGIAdapter, IDXGIDevice, IDXGIFactory, IDXGIFactory1, IDXGIFactory2, IDXGIOutput,
+            IDXGISwapChain1, DXGI_MWA_NO_ALT_ENTER, DXGI_MWA_NO_PRINT_SCREEN,
+            DXGI_MWA_NO_WINDOW_CHANGES, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
             DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
             DXGI_USAGE_RENDER_TARGET_OUTPUT,
         };
@@ -588,12 +565,12 @@ impl DxgiSwapchain {
         // device → IDXGIDevice → adapter → factory → IDXGIFactory2. Never
         // `CreateDXGIFactory2` directly: that can hand back a factory on a
         // different adapter than the device.
-        let dxgi_dev = d3d.cast::<IDXGIDevice>().map_err(|e| {
-            GpuD3dError::Swapchain {
+        let dxgi_dev = d3d
+            .cast::<IDXGIDevice>()
+            .map_err(|e| GpuD3dError::Swapchain {
                 hresult: hr_to_u32(e.code().0),
                 msg: format!("d3d12 device QI IDXGIDevice failed: {e}"),
-            }
-        })?;
+            })?;
         // SAFETY: both objects are live (`d3d` borrows the caller's device,
         // `dxgi_dev` is freshly QI'd from it); GetParent only reads.
         let adapter: IDXGIAdapter =
@@ -607,14 +584,13 @@ impl DxgiSwapchain {
                 hresult: hr_to_u32(e.code().0),
                 msg: format!("IDXGIAdapter::GetParent(factory) failed: {e}"),
             })?;
-        let factory2: IDXGIFactory2 =
-            factory1.cast().map_err(|e| GpuD3dError::Swapchain {
-                hresult: hr_to_u32(e.code().0),
-                msg: format!(
-                    "QI IDXGIFactory2 failed (pre-Win8 DXGI cannot do flip-model; \
+        let factory2: IDXGIFactory2 = factory1.cast().map_err(|e| GpuD3dError::Swapchain {
+            hresult: hr_to_u32(e.code().0),
+            msg: format!(
+                "QI IDXGIFactory2 failed (pre-Win8 DXGI cannot do flip-model; \
                      the Win7 bitblt fallback is a follow-up, not this branch): {e}"
-                ),
-            })?;
+            ),
+        })?;
 
         // One direct queue for the creation call (box-gated choices — see
         // above). The swapchain AddRefs what it needs; the queue drops at
@@ -628,11 +604,9 @@ impl DxgiSwapchain {
         // SAFETY: `d3d` borrows the live device; `queue_desc` is a fully
         // initialised local; the out-param receives the new reference.
         let queue: ID3D12CommandQueue =
-            unsafe { d3d.CreateCommandQueue(&queue_desc) }.map_err(|e| {
-                GpuD3dError::Swapchain {
-                    hresult: hr_to_u32(e.code().0),
-                    msg: format!("d3d12 CreateCommandQueue(direct) failed: {e}"),
-                }
+            unsafe { d3d.CreateCommandQueue(&queue_desc) }.map_err(|e| GpuD3dError::Swapchain {
+                hresult: hr_to_u32(e.code().0),
+                msg: format!("d3d12 CreateCommandQueue(direct) failed: {e}"),
             })?;
 
         // Same desc contract as `create_d3d11` (BGRA8 verdict there applies
@@ -661,25 +635,13 @@ impl DxgiSwapchain {
         // `desc` is a fully initialised local; NULL fullscreen-desc and
         // NULL output-restriction select windowed-on-current-output.
         let swapchain: IDXGISwapChain1 = unsafe {
-            factory2.CreateSwapChainForHwnd(
-                &queue,
-                hwnd,
-                &desc,
-                None,
-                None::<&IDXGIOutput>,
-            )
+            factory2.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None::<&IDXGIOutput>)
         }
         .or_else(|first| {
             desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
             // SAFETY: same contract as the first attempt.
             unsafe {
-                factory2.CreateSwapChainForHwnd(
-                    &queue,
-                    hwnd,
-                    &desc,
-                    None,
-                    None::<&IDXGIOutput>,
-                )
+                factory2.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None::<&IDXGIOutput>)
             }
             .map_err(|second| (first, second))
         })
@@ -733,10 +695,7 @@ impl DxgiSwapchain {
 #[cfg(feature = "d3d11")]
 fn borrow_device(
     device: &super::device::D3dDevice,
-) -> Result<
-    windows::Win32::Graphics::Direct3D11::ID3D11Device,
-    GpuD3dError,
-> {
+) -> Result<windows::Win32::Graphics::Direct3D11::ID3D11Device, GpuD3dError> {
     use windows::core::Interface;
     use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 
@@ -754,12 +713,11 @@ fn borrow_device(
     // (A pure `&`-borrow return would be preferable, but the windows-rs
     // `from_raw_borrowed` borrow cannot name the caller's lifetime through
     // the raw pointer; one scoped AddRef/Release pair nets zero.)
-    let borrowed = unsafe { ID3D11Device::from_raw_borrowed(&raw) }.ok_or(
-        GpuD3dError::Swapchain {
+    let borrowed =
+        unsafe { ID3D11Device::from_raw_borrowed(&raw) }.ok_or(GpuD3dError::Swapchain {
             hresult: crate::E_INVALIDARG,
             msg: "device pointer was null".into(),
-        },
-    )?;
+        })?;
     Ok(borrowed.clone())
 }
 
@@ -778,10 +736,7 @@ fn borrow_device(
 #[cfg(feature = "d3d12")]
 fn borrow_d3d12_device(
     device: &super::device::D3d12Device,
-) -> Result<
-    windows::Win32::Graphics::Direct3D12::ID3D12Device,
-    GpuD3dError,
-> {
+) -> Result<windows::Win32::Graphics::Direct3D12::ID3D12Device, GpuD3dError> {
     use windows::core::Interface;
     use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 
@@ -796,12 +751,11 @@ fn borrow_d3d12_device(
     // (`device_ptr` contract), and the clone below AddRefs exactly one
     // reference owned by this function's scope — released on drop at the
     // end of the enclosing call, so no net refcount change outlives us.
-    let borrowed = unsafe { ID3D12Device::from_raw_borrowed(&raw) }.ok_or(
-        GpuD3dError::Swapchain {
+    let borrowed =
+        unsafe { ID3D12Device::from_raw_borrowed(&raw) }.ok_or(GpuD3dError::Swapchain {
             hresult: crate::E_INVALIDARG,
             msg: "d3d12 device pointer was null".into(),
-        },
-    )?;
+        })?;
     Ok(borrowed.clone())
 }
 

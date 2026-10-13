@@ -325,24 +325,17 @@ mod tests {
 
     #[test]
     fn scheme_validation_edges() {
-        for ok in [
-            "foo",
-            "a",
-            "x1",
-            "my-proto+v2.0",
-            "a.b-c+d9",
-            "z9+z9.z-z9",
-        ] {
+        for ok in ["foo", "a", "x1", "my-proto+v2.0", "a.b-c+d9", "z9+z9.z-z9"] {
             assert!(validate_scheme(ok).is_ok(), "{ok:?}");
         }
         for bad in [
             "",
-            "1abc",       // must start with alpha
-            "+abc",       // must start with alpha
-            "-abc",       // must start with alpha
-            ".abc",       // must start with alpha
-            "UPPER",      // lowercase-only canonical spelling
-            "Foo",        // mixed case rejected
+            "1abc",  // must start with alpha
+            "+abc",  // must start with alpha
+            "-abc",  // must start with alpha
+            ".abc",  // must start with alpha
+            "UPPER", // lowercase-only canonical spelling
+            "Foo",   // mixed case rejected
             "has space",
             "with/slash",
             "with:colon",
@@ -351,7 +344,11 @@ mod tests {
             "trail ",
             "é",
         ] {
-            assert_eq!(validate_scheme(bad), Err(ProtocolError::InvalidScheme), "{bad:?}");
+            assert_eq!(
+                validate_scheme(bad),
+                Err(ProtocolError::InvalidScheme),
+                "{bad:?}"
+            );
         }
     }
 
@@ -429,18 +426,30 @@ mod tests {
     fn open_miss_and_malformed_urls() {
         let mut reg = ProtocolRegistry::new();
         reg.register("demo", Arc::new(Stub::new(b"x"))).unwrap();
-        assert_eq!(reg.open("other://x").map(|_| ()), Err(ProtocolError::UnknownScheme));
-        assert_eq!(reg.open("noscheme").map(|_| ()), Err(ProtocolError::InvalidUrl));
+        assert_eq!(
+            reg.open("other://x").map(|_| ()),
+            Err(ProtocolError::UnknownScheme)
+        );
+        assert_eq!(
+            reg.open("noscheme").map(|_| ()),
+            Err(ProtocolError::InvalidUrl)
+        );
         assert_eq!(reg.open("").map(|_| ()), Err(ProtocolError::InvalidUrl));
         assert_eq!(reg.open("://x").map(|_| ()), Err(ProtocolError::InvalidUrl));
-        assert_eq!(reg.open("1bad://x").map(|_| ()), Err(ProtocolError::InvalidScheme));
+        assert_eq!(
+            reg.open("1bad://x").map(|_| ()),
+            Err(ProtocolError::InvalidScheme)
+        );
     }
 
     #[test]
     fn handler_refusal_propagates() {
         let mut reg = ProtocolRegistry::new();
         reg.register("nope", Arc::new(Refuser)).unwrap();
-        assert_eq!(reg.open("nope://x").map(|_| ()), Err(ProtocolError::OpenFailed));
+        assert_eq!(
+            reg.open("nope://x").map(|_| ()),
+            Err(ProtocolError::OpenFailed)
+        );
     }
 
     #[test]

@@ -42,8 +42,7 @@
 //!   printed.
 
 use engine_core::lang::{
-    GuessFlags, canonicalize_tag, guess_from_filename, match_lang, match_lang_best,
-    normalize_tag,
+    canonicalize_tag, guess_from_filename, match_lang, match_lang_best, normalize_tag, GuessFlags,
 };
 
 const INT_MAX: i32 = i32::MAX;
@@ -68,24 +67,24 @@ fn match_lang_full_table() {
         (&["fr-FR"], Some("fr-CA"), INT_MAX - 1000),   // :37
         // :38 duplicates :35 exactly; kept to stay line-faithful.
         (&["en", "fr-FR"], Some("fr-CA"), INT_MAX - 1000 - 1), // :38
-        (&["eng"], Some("eng"), INT_MAX),             // :39
-        (&["en"], Some("eng"), INT_MAX),              // :40
-        (&["eng"], Some("en"), INT_MAX),              // :41
-        (&["en"], Some("en"), INT_MAX),               // :42
+        (&["eng"], Some("eng"), INT_MAX),                      // :39
+        (&["en"], Some("eng"), INT_MAX),                       // :40
+        (&["eng"], Some("en"), INT_MAX),                       // :41
+        (&["en"], Some("en"), INT_MAX),                        // :42
         (&["pt-BR", "pt-PT", "pt"], Some("pt-PT"), INT_MAX - 1), // :43
         (&["pt-BR", "en-US", "pt"], Some("pt-PT"), INT_MAX - 1000), // :44
-        (&["pl-PL"], Some("pol"), INT_MAX),           // :45
-        (&["pl-PL"], Some("eng"), 0),                 // :46
-        (&["gsw-u-sd-chzh"], Some("gsw-u-sd-chzh"), INT_MAX), // :47
+        (&["pl-PL"], Some("pol"), INT_MAX),                    // :45
+        (&["pl-PL"], Some("eng"), 0),                          // :46
+        (&["gsw-u-sd-chzh"], Some("gsw-u-sd-chzh"), INT_MAX),  // :47
         (&["gsw-u-sd"], Some("gsw-u-sd-chzh"), INT_MAX - 1000), // :48
-        (&["gsw-u-sd-chzh"], Some("gsw-u"), INT_MAX), // :49
-        (&["ax"], Some("en"), 0),                     // :50
-        (&["en"], Some("ax"), 0),                     // :51
-        (&["ax"], Some("ax"), INT_MAX),               // :52
-        (&["ax"], Some(""), 0),                       // :53
-        (&["ax"], None, 0),                           // :54 (NULL)
-        (&[""], Some("ax"), 0),                       // :55
-        (&[], Some("ax"), 0),                         // :56 (empty langs)
+        (&["gsw-u-sd-chzh"], Some("gsw-u"), INT_MAX),          // :49
+        (&["ax"], Some("en"), 0),                              // :50
+        (&["en"], Some("ax"), 0),                              // :51
+        (&["ax"], Some("ax"), INT_MAX),                        // :52
+        (&["ax"], Some(""), 0),                                // :53
+        (&["ax"], None, 0),                                    // :54 (NULL)
+        (&[""], Some("ax"), 0),                                // :55
+        (&[], Some("ax"), 0),                                  // :56 (empty langs)
     ];
     assert_eq!(cases.len(), 28);
     for (prefs, lang, expected) in cases {
@@ -156,7 +155,11 @@ fn canonicalize_spot_checks() {
         ("zho", "chi"),
     ];
     for (input, expected) in cases {
-        assert_eq!(canonicalize_tag(input), *expected, "canonicalize({input:?})");
+        assert_eq!(
+            canonicalize_tag(input),
+            *expected,
+            "canonicalize({input:?})"
+        );
     }
     assert_eq!(canonicalize_tag("FR"), "fre");
     assert_eq!(canonicalize_tag("fre"), "fre");
@@ -194,7 +197,12 @@ fn guess_from_filename_full_table() {
             Some(3),
             HI | FORCED,
         ), // :83
-        (Some("foo.en-US.default.srt"), Some("en-US"), Some(3), DEFAULT), // :84
+        (
+            Some("foo.en-US.default.srt"),
+            Some("en-US"),
+            Some(3),
+            DEFAULT,
+        ), // :84
         (
             Some("foo.en-US.default.sdh.srt"),
             Some("en-US"),
@@ -207,7 +215,12 @@ fn guess_from_filename_full_table() {
             Some(3),
             HI | DEFAULT,
         ), // :86
-        (Some("foo.en-simple.srt"), Some("en-simple"), Some(3), NO_FLAGS), // :87
+        (
+            Some("foo.en-simple.srt"),
+            Some("en-simple"),
+            Some(3),
+            NO_FLAGS,
+        ), // :87
         (Some("foo.sgn-FSL.srt"), Some("sgn-FSL"), Some(3), NO_FLAGS), // :88
         (
             Some("foo.gsw-u-sd-chzh.srt"),
@@ -215,15 +228,20 @@ fn guess_from_filename_full_table() {
             Some(3),
             NO_FLAGS,
         ), // :89
-        (Some("foo.en-.srt"), None, None, NO_FLAGS), // :90
-        (Some("foo.en-US-.srt"), None, None, NO_FLAGS), // :91
+        (Some("foo.en-.srt"), None, None, NO_FLAGS),         // :90
+        (Some("foo.en-US-.srt"), None, None, NO_FLAGS),      // :91
         (Some("foo.en-aaaaaaaaa.srt"), None, None, NO_FLAGS), // :92
-        (Some("foo.en-0.srt"), None, None, NO_FLAGS), // :93
+        (Some("foo.en-0.srt"), None, None, NO_FLAGS),        // :93
         (Some("foo[en].srt"), Some("en"), Some(3), NO_FLAGS), // :95
         (Some("foo[en-US].srt"), Some("en-US"), Some(3), NO_FLAGS), // :96
         (Some("foo[en-US][hi].srt"), Some("en-US"), Some(3), HI), // :97
         (Some("foo[en-US][sdh].srt"), Some("en-US"), Some(3), HI), // :98
-        (Some("foo[en-US][forced].srt"), Some("en-US"), Some(3), FORCED), // :99
+        (
+            Some("foo[en-US][forced].srt"),
+            Some("en-US"),
+            Some(3),
+            FORCED,
+        ), // :99
         (
             Some("foo[en-US][forced][sdh].srt"),
             Some("en-US"),
@@ -254,12 +272,17 @@ fn guess_from_filename_full_table() {
             Some(3),
             HI | DEFAULT,
         ), // :104
-        (Some("foo[].srt"), None, None, NO_FLAGS),   // :105
+        (Some("foo[].srt"), None, None, NO_FLAGS),           // :105
         (Some("foo(en).srt"), Some("en"), Some(3), NO_FLAGS), // :107
         (Some("foo(en-US).srt"), Some("en-US"), Some(3), NO_FLAGS), // :108
         (Some("foo(en-US)(hi).srt"), Some("en-US"), Some(3), HI), // :109
         (Some("foo(en-US)(sdh).srt"), Some("en-US"), Some(3), HI), // :110
-        (Some("foo(en-US)(forced).srt"), Some("en-US"), Some(3), FORCED), // :111
+        (
+            Some("foo(en-US)(forced).srt"),
+            Some("en-US"),
+            Some(3),
+            FORCED,
+        ), // :111
         (
             Some("foo(en-US)(forced)(sdh).srt"),
             Some("en-US"),
@@ -290,15 +313,15 @@ fn guess_from_filename_full_table() {
             Some(3),
             HI | DEFAULT,
         ), // :116
-        (Some("foo().srt"), None, None, NO_FLAGS),   // :117
+        (Some("foo().srt"), None, None, NO_FLAGS),           // :117
         (Some("foo.hi.forced.srt"), None, None, HI | FORCED), // :119
         (Some("foo.forced.hi.srt"), None, None, HI | FORCED), // :120
         (Some("foo.hi.default.srt"), None, None, HI | DEFAULT), // :121
         (Some("foo.default.hi.srt"), None, None, HI | DEFAULT), // :122
         (Some("foo.default.forced.srt"), None, None, DEFAULT | FORCED), // :123
-        (Some("foo.hi.srt"), None, None, HI),         // :124
-        (Some("foo.forced.srt"), None, None, FORCED), // :125
-        (Some("foo.default.srt"), None, None, DEFAULT), // :126
+        (Some("foo.hi.srt"), None, None, HI),                // :124
+        (Some("foo.forced.srt"), None, None, FORCED),        // :125
+        (Some("foo.default.srt"), None, None, DEFAULT),      // :126
     ];
     assert_eq!(cases.len(), 53);
     for (filename, tag, start, flags) in cases {

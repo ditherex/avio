@@ -46,7 +46,10 @@ impl PlaybackState {
     /// coalesces consecutive seeks; the render thread drains and keeps only the
     /// latest target — `handle_seek_command`).
     pub fn can_seek(self) -> bool {
-        matches!(self, Self::Playing | Self::Paused | Self::Ended | Self::Seeking)
+        matches!(
+            self,
+            Self::Playing | Self::Paused | Self::Ended | Self::Seeking
+        )
     }
 
     /// Returns `true` if the state allows a `load_file` command.

@@ -239,10 +239,8 @@ impl AudioPump {
         self.sync.correct_clock();
         // Mirror the clamped sink value for the shared surface (`set_sink_delay`
         // clamps identically; mpv `ao_get_delay` never reports negative).
-        self.delay_us.store(
-            (delay.max(0.0) * 1_000_000.0) as u64,
-            Ordering::Relaxed,
-        );
+        self.delay_us
+            .store((delay.max(0.0) * 1_000_000.0) as u64, Ordering::Relaxed);
     }
 }
 

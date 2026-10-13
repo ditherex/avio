@@ -64,12 +64,12 @@
 //! assertions are honestly gated (see the ignored placeholder test).
 
 use crate::InteropError;
-use engine_decode::hw_frame::{CpuFrame, HwFrame, HwSurfaceHandle};
 #[cfg(any(test, feature = "windows-d3d11va-d3d"))]
 use engine_decode::hw_frame::ColorMetadata;
+use engine_decode::hw_frame::{CpuFrame, HwFrame, HwSurfaceHandle};
+use engine_gpu_d3d::{D3dDevice, D3dFrame};
 #[cfg(any(test, feature = "windows-d3d11va-d3d"))]
 use std::ffi::c_void;
-use engine_gpu_d3d::{D3dDevice, D3dFrame};
 
 /// Import a D3D11VA surface into a D3D11 frame handle (zero-copy, native path).
 ///
@@ -276,21 +276,24 @@ fn extract_staging_plane(
             "D3D11VA readback: staging RowPitch {row_pitch} narrower than row content {row_bytes}"
         )));
     }
-    let span = row_pitch.checked_mul(rows).ok_or_else(|| {
-        over("D3D11VA readback: RowPitch*rows overflow".into())
-    })?;
-    let end = offset.checked_add(span).ok_or_else(|| {
-        over("D3D11VA readback: plane offset+span overflow".into())
-    })?;
+    let span = row_pitch
+        .checked_mul(rows)
+        .ok_or_else(|| over("D3D11VA readback: RowPitch*rows overflow".into()))?;
+    let end = offset
+        .checked_add(span)
+        .ok_or_else(|| over("D3D11VA readback: plane offset+span overflow".into()))?;
     if end > data.len() {
         return Err(over(format!(
             "D3D11VA readback: plane range [{offset}..{end}) overruns mapped buffer (len {})",
             data.len()
         )));
     }
-    let mut out = vec![0u8; row_bytes.checked_mul(rows).ok_or_else(|| {
-        over("D3D11VA readback: row_bytes*rows overflow".into())
-    })?];
+    let mut out = vec![
+        0u8;
+        row_bytes.checked_mul(rows).ok_or_else(|| {
+            over("D3D11VA readback: row_bytes*rows overflow".into())
+        })?
+    ];
     for y in 0..rows {
         let src = offset + y * row_pitch;
         let dst = y * row_bytes;
@@ -339,19 +342,14 @@ fn assemble_cpu_frame(
     let row_pitch = img.row_pitch as usize;
     let row_bytes = width as usize * bpp;
     let chroma_rows = height as usize / 2;
-    let uv_offset = row_pitch.checked_mul(height as usize).ok_or_else(|| {
-        InteropError::D3dShare {
-            hresult: E_FAIL_U32,
-            msg: "D3D11VA readback: RowPitch*height overflow".into(),
-        }
-    })?;
-    let y = extract_staging_plane(
-        &img.data,
-        0,
-        row_pitch,
-        row_bytes,
-        height as usize,
-    )?;
+    let uv_offset =
+        row_pitch
+            .checked_mul(height as usize)
+            .ok_or_else(|| InteropError::D3dShare {
+                hresult: E_FAIL_U32,
+                msg: "D3D11VA readback: RowPitch*height overflow".into(),
+            })?;
+    let y = extract_staging_plane(&img.data, 0, row_pitch, row_bytes, height as usize)?;
     let uv = extract_staging_plane(&img.data, uv_offset, row_pitch, row_bytes, chroma_rows)?;
     let strides = [row_bytes, row_bytes];
     CpuFrame::new(
@@ -452,13 +450,7 @@ fn readback_d3d11va_with_source(
             msg: "D3D11VA readback given a null texture pointer".into(),
         });
     }
-    let img = src.download(
-        texture_ptr,
-        subresource,
-        frame.width,
-        frame.height,
-        device,
-    )?;
+    let img = src.download(texture_ptr, subresource, frame.width, frame.height, device)?;
     assemble_cpu_frame(
         frame.width,
         frame.height,
@@ -526,12 +518,12 @@ impl D3dStage for D3dStagingDownload {
         height: u32,
         device: Option<&D3dDevice>,
     ) -> Result<StagingBytes, InteropError> {
+        use windows::core::Interface as _;
         use windows::Win32::Graphics::Direct3D11::{
-            D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-            D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Device, ID3D11Texture2D,
+            ID3D11Device, ID3D11Texture2D, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE,
+            D3D11_MAP_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
         };
         use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
-        use windows::core::Interface as _;
 
         let device = device.ok_or_else(|| InteropError::D3dShare {
             hresult: E_FAIL_U32,
@@ -549,10 +541,12 @@ impl D3dStage for D3dStagingDownload {
         // (Track-B finding, docs/22 §1a): the decode thread and FFmpeg's
         // recursive lock callbacks take the same lock. The render thread
         // blocks inside `Map` (docs/14 §8) — no fence, no new thread.
-        let _lock = device.enter_device_lock().ok_or_else(|| InteropError::D3dShare {
-            hresult: E_FAIL_U32,
-            msg: "D3D11VA readback refused: device exposes no ID3D11Multithread lock".into(),
-        })?;
+        let _lock = device
+            .enter_device_lock()
+            .ok_or_else(|| InteropError::D3dShare {
+                hresult: E_FAIL_U32,
+                msg: "D3D11VA readback refused: device exposes no ID3D11Multithread lock".into(),
+            })?;
 
         // ── Borrow the decoder texture (no refcount change) ──────────
         // `from_raw_borrowed` borrows with no `Drop` and no `AddRef`; the
@@ -654,13 +648,12 @@ impl D3dStage for D3dStagingDownload {
         let mut staging: Option<ID3D11Texture2D> = None;
         // SAFETY: `d3d_device` is live; `staging_desc` is a fully initialised
         // local; `staging` receives the new reference.
-        unsafe {
-            d3d_device.CreateTexture2D(&staging_desc, None, Some(&mut staging))
-        }
-        .map_err(|e| InteropError::D3dShare {
-            hresult: e.code().0 as u32,
-            msg: format!("CreateTexture2D staging failed: {e}"),
-        })?;
+        unsafe { d3d_device.CreateTexture2D(&staging_desc, None, Some(&mut staging)) }.map_err(
+            |e| InteropError::D3dShare {
+                hresult: e.code().0 as u32,
+                msg: format!("CreateTexture2D staging failed: {e}"),
+            },
+        )?;
         let staging = staging.ok_or_else(|| InteropError::D3dShare {
             hresult: E_FAIL_U32,
             msg: "CreateTexture2D returned success with no staging texture".into(),
@@ -673,9 +666,7 @@ impl D3dStage for D3dStagingDownload {
         //
         // SAFETY: `staging` and `src_texture` are live; NULL box copies the
         // whole source subresource into the exactly-sized staging texture.
-        unsafe {
-            ctx.CopySubresourceRegion(&staging, 0, 0, 0, 0, &src_texture, subresource, None)
-        };
+        unsafe { ctx.CopySubresourceRegion(&staging, 0, 0, 0, 0, &src_texture, subresource, None) };
         // `Map` blocks until the copy completes — the entire sync story on
         // this row (mpv `:332-334`; MS ISurfaceQueue practice). Note the
         // windows-rs 0.62 binding carries no doc comment here (Tier-3 per
@@ -714,17 +705,16 @@ impl D3dStage for D3dStagingDownload {
                     "staging RowPitch {row_pitch} narrower than row content {row_bytes}"
                 )));
             }
-            let y_span = row_pitch.checked_mul(height as usize).ok_or_else(|| {
-                unmap_and("staging RowPitch*height overflow".into())
-            })?;
+            let y_span = row_pitch
+                .checked_mul(height as usize)
+                .ok_or_else(|| unmap_and("staging RowPitch*height overflow".into()))?;
             let uv_span = row_pitch
                 .checked_mul(height as usize / 2)
                 .ok_or_else(|| unmap_and("staging RowPitch*chroma-rows overflow".into()))?;
             let need = y_span
                 .checked_add(uv_span)
                 .ok_or_else(|| unmap_and("staging plane-span overflow".into()))?;
-            let bytes =
-                std::slice::from_raw_parts(mapped.pData as *const u8, need).to_vec();
+            let bytes = std::slice::from_raw_parts(mapped.pData as *const u8, need).to_vec();
             ctx.Unmap(&staging, 0);
             bytes
         };
@@ -789,7 +779,10 @@ mod staging_tests {
     #[test]
     fn dxgi_literals_are_stable_abi() {
         // DXGI header values (checked into the test so a header bump is loud).
-        assert_eq!((DXGI_FORMAT_NV12_V, DXGI_FORMAT_P010_V, DXGI_FORMAT_P016_V), (103, 104, 105));
+        assert_eq!(
+            (DXGI_FORMAT_NV12_V, DXGI_FORMAT_P010_V, DXGI_FORMAT_P016_V),
+            (103, 104, 105)
+        );
     }
 
     /// Pin the literals against the real windows-rs constants (feature only —
@@ -848,7 +841,14 @@ mod staging_tests {
         assert!(validate_staging_dims(1920, 1080).is_ok());
         assert!(validate_staging_dims(3840, 2160).is_ok());
         assert!(validate_staging_dims(2, 2).is_ok());
-        for (w, h) in [(0, 1080), (1920, 0), (0, 0), (1920, 1081), (1921, 1080), (7, 5)] {
+        for (w, h) in [
+            (0, 1080),
+            (1920, 0),
+            (0, 0),
+            (1920, 1081),
+            (1921, 1080),
+            (7, 5),
+        ] {
             let err = validate_staging_dims(w, h).expect_err("must reject");
             assert!(
                 matches!(err, InteropError::UnsupportedFormat(_)),
@@ -867,13 +867,11 @@ mod staging_tests {
         data[0..row_pitch * 4].copy_from_slice(&patterned(row_pitch * 4));
         let coff = row_pitch * 4;
         data[coff..coff + row_pitch * 2].copy_from_slice(&patterned(row_pitch * 2));
-        let y =
-            extract_staging_plane(&data, 0, row_pitch, 8, 4).expect("luma extract");
+        let y = extract_staging_plane(&data, 0, row_pitch, 8, 4).expect("luma extract");
         assert_eq!(y.len(), 32);
         assert_eq!(&y[0..8], &patterned(row_pitch * 4)[0..8]);
         assert_eq!(&y[24..32], &patterned(row_pitch * 4)[36..44]);
-        let uv = extract_staging_plane(&data, coff, row_pitch, 8, 2)
-            .expect("chroma extract");
+        let uv = extract_staging_plane(&data, coff, row_pitch, 8, 2).expect("chroma extract");
         assert_eq!(uv.len(), 16);
         assert_eq!(&uv[8..16], &patterned(row_pitch * 2)[12..20]);
     }
@@ -944,8 +942,7 @@ mod staging_tests {
             row_pitch: row_pitch as u32,
             data,
         };
-        let cpu =
-            assemble_cpu_frame(8, 4, 0, &ColorMetadata::default(), &img).expect("assemble");
+        let cpu = assemble_cpu_frame(8, 4, 0, &ColorMetadata::default(), &img).expect("assemble");
         assert_eq!(cpu.pix_fmt, CpuFrame::PIX_FMT_P010);
         assert_eq!(cpu.strides, [16, 16]);
         assert_eq!(cpu.planes[0].len(), 64);
@@ -968,8 +965,7 @@ mod staging_tests {
             data,
         };
         let cpu =
-            assemble_cpu_frame(1920, 1080, 0, &ColorMetadata::default(), &img)
-                .expect("assemble");
+            assemble_cpu_frame(1920, 1080, 0, &ColorMetadata::default(), &img).expect("assemble");
         assert_eq!((cpu.width, cpu.height), (1920, 1080));
         assert_eq!(cpu.planes[0].len(), 1920 * 1080);
         assert_eq!(cpu.planes[1].len(), 1920 * 540);
@@ -999,8 +995,8 @@ mod staging_tests {
     fn assemble_rejects_small_staging() {
         let mut img = mock_nv12_staging();
         img.width = 4; // driver staging smaller than the frame
-        let err = assemble_cpu_frame(8, 4, 0, &ColorMetadata::default(), &img)
-            .expect_err("must reject");
+        let err =
+            assemble_cpu_frame(8, 4, 0, &ColorMetadata::default(), &img).expect_err("must reject");
         assert!(matches!(err, InteropError::D3dShare { .. }), "msg: {err}");
     }
 
@@ -1044,7 +1040,10 @@ mod staging_tests {
             InteropError::VaapiExport("other row".into()),
             InteropError::Vulkan("other row".into()),
         ] {
-            assert!(!should_stage_after_import_error(&err), "must not stage: {err}");
+            assert!(
+                !should_stage_after_import_error(&err),
+                "must not stage: {err}"
+            );
         }
     }
 
@@ -1112,8 +1111,8 @@ mod staging_tests {
     #[test]
     fn seam_success_passthrough() {
         let mock = MockStage::ok();
-        let cpu = readback_d3d11va_with_source(&d3d11va_frame(8, 4), None, &mock)
-            .expect("readback");
+        let cpu =
+            readback_d3d11va_with_source(&d3d11va_frame(8, 4), None, &mock).expect("readback");
         assert_eq!(mock.calls.get(), 1);
         assert_eq!((cpu.width, cpu.height), (8, 4));
         assert_eq!(cpu.pix_fmt, CpuFrame::PIX_FMT_NV12);
@@ -1157,8 +1156,7 @@ mod staging_tests {
         );
         // Odd height: dims gate before any driver call.
         let odd = d3d11va_frame(8, 5);
-        let err = readback_d3d11va_with_source(&odd, None, &mock)
-            .expect_err("odd height");
+        let err = readback_d3d11va_with_source(&odd, None, &mock).expect_err("odd height");
         assert!(
             matches!(err, InteropError::UnsupportedFormat(_)),
             "wrong variant: {err}"
@@ -1169,8 +1167,7 @@ mod staging_tests {
             texture_ptr: std::ptr::null_mut(),
             subresource: 0,
         };
-        let err = readback_d3d11va_with_source(&null, None, &mock)
-            .expect_err("null texture");
+        let err = readback_d3d11va_with_source(&null, None, &mock).expect_err("null texture");
         assert!(
             matches!(err, InteropError::D3dShare { .. }),
             "wrong variant: {err}"

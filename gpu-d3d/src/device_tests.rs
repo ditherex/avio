@@ -11,11 +11,11 @@
 
 #![cfg(all(test, target_os = "windows", any(feature = "d3d11", feature = "d3d12")))]
 
+use super::device::D3d12Device;
 #[cfg(feature = "d3d11")]
 use super::device::{AdapterSelector, D3dDevice};
 #[cfg(feature = "d3d11")]
 use super::device::{D3D11_MIN_FEATURE_LEVEL, D3D11_REQUIRED_CREATE_FLAGS, D3D11_REQUIRED_FORMATS};
-use super::device::D3d12Device;
 use crate::GpuD3dError;
 use windows::core::Interface;
 #[cfg(feature = "d3d11")]
@@ -25,9 +25,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
 };
 #[cfg(feature = "d3d11")]
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12,
-};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12};
 
 /// `Some(null)` must be rejected rather than dereferenced.
 ///
@@ -39,7 +37,11 @@ fn wrap_rejects_some_null() {
     // No expect_err: D3dDevice holds COM types and is not Debug.
     match unsafe { D3dDevice::create_d3d11(Some(std::ptr::null_mut())) } {
         Err(GpuD3dError::DeviceCreate { hresult, ref msg }) => {
-            assert_eq!(hresult, crate::E_INVALIDARG, "E_INVALIDARG for a null wrap pointer");
+            assert_eq!(
+                hresult,
+                crate::E_INVALIDARG,
+                "E_INVALIDARG for a null wrap pointer"
+            );
             assert!(msg.contains("null"), "message names the cause: {msg}");
         }
         Err(other) => panic!("expected DeviceCreate, got {other:?}"),
@@ -69,7 +71,11 @@ fn wrap_rejects_some_null() {
 fn warp_device_creates() {
     let dev = unsafe { D3dDevice::create_d3d11_on(None, AdapterSelector::Warp) }
         .expect("WARP must be available on any Windows box");
-    assert_eq!(dev.adapter(), AdapterSelector::Warp, "adapter recorded as WARP");
+    assert_eq!(
+        dev.adapter(),
+        AdapterSelector::Warp,
+        "adapter recorded as WARP"
+    );
     assert!(!dev.device_ptr().is_null(), "device pointer is live");
 }
 
@@ -138,7 +144,10 @@ fn drop_wrapped_device_leaves_caller_ref_alive() {
         // owner used `create_d3d11_on(None, Warp)`, but the wrapper is
         // constructed via `create_d3d11` which defaults to `Hardware`.
         assert_eq!(wrapper.adapter(), AdapterSelector::Hardware);
-        assert!(!wrapper.context_ptr().is_null(), "context resolved on the wrap path");
+        assert!(
+            !wrapper.context_ptr().is_null(),
+            "context resolved on the wrap path"
+        );
         // wrapper drops here, releasing exactly the +1 it took
     }
 
@@ -248,10 +257,9 @@ fn device_lock_serialises_across_threads() {
         let ptr = dev_ptr as *mut std::ffi::c_void;
         // SAFETY: the main thread's `dev` outlives this closure (it joins
         // before returning), and we only borrow its pointer for a QI + lock.
-        let owner = unsafe {
-            windows::Win32::Graphics::Direct3D11::ID3D11Device::from_raw_borrowed(&ptr)
-        }
-        .expect("live device");
+        let owner =
+            unsafe { windows::Win32::Graphics::Direct3D11::ID3D11Device::from_raw_borrowed(&ptr) }
+                .expect("live device");
         let lock = windows::core::Interface::cast::<
             windows::Win32::Graphics::Direct3D11::ID3D11Multithread,
         >(owner)
@@ -342,12 +350,10 @@ fn feature_level_is_11_0_on_warp() {
 #[cfg(feature = "d3d11")]
 #[test]
 fn wrap_rejects_singlethreaded_device() {
-    use windows::Win32::Graphics::Direct3D::{
-        D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
-    };
+    use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0};
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_SINGLETHREADED, D3D11_SDK_VERSION,
-        ID3D11Device, ID3D11DeviceContext,
+        ID3D11Device, ID3D11DeviceContext, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        D3D11_CREATE_DEVICE_SINGLETHREADED, D3D11_SDK_VERSION,
     };
 
     let mut device: Option<ID3D11Device> = None;
@@ -369,7 +375,10 @@ fn wrap_rejects_singlethreaded_device() {
             Some(&mut context),
         )
     };
-    assert!(hr.is_ok(), "SINGLETHREADED device must be creatable: {hr:?}");
+    assert!(
+        hr.is_ok(),
+        "SINGLETHREADED device must be creatable: {hr:?}"
+    );
     let hostile = device.expect("device out-param populated");
 
     let ptr = windows::core::Interface::as_raw(&hostile);
@@ -398,7 +407,11 @@ fn wrap_rejects_singlethreaded_device() {
 fn d3d12_wrap_rejects_null() {
     match unsafe { D3d12Device::wrap(std::ptr::null_mut()) } {
         Err(GpuD3dError::DeviceCreate { hresult, ref msg }) => {
-            assert_eq!(hresult, crate::E_INVALIDARG, "E_INVALIDARG for a null wrap pointer");
+            assert_eq!(
+                hresult,
+                crate::E_INVALIDARG,
+                "E_INVALIDARG for a null wrap pointer"
+            );
             assert!(msg.contains("null"), "message names the cause: {msg}");
         }
         Err(other) => panic!("expected DeviceCreate, got {other:?}"),
@@ -458,8 +471,8 @@ fn drop_wrapped_d3d12_leaves_caller_ref_alive() {
     let caller_ptr = owner.as_raw();
 
     {
-        let wrapper = unsafe { D3d12Device::wrap(caller_ptr) }
-            .expect("wrapping a live device must succeed");
+        let wrapper =
+            unsafe { D3d12Device::wrap(caller_ptr) }.expect("wrapping a live device must succeed");
         assert_eq!(wrapper.device_ptr(), caller_ptr, "same device adopted");
         // wrapper drops here, releasing exactly the +1 it took
     }

@@ -54,7 +54,10 @@ fn interleave_to_planar(src: &[u8], bpp: usize, order: &[usize]) -> Vec<Vec<u8>>
 /// Split NV12/NV21 (Y + interleaved UV) into three planes.
 fn split_semiplanar(y: &[u8], uv: &[u8], swap_uv: bool) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     assert_eq!(uv.len() % 2, 0);
-    let (mut u, mut v) = (Vec::with_capacity(uv.len() / 2), Vec::with_capacity(uv.len() / 2));
+    let (mut u, mut v) = (
+        Vec::with_capacity(uv.len() / 2),
+        Vec::with_capacity(uv.len() / 2),
+    );
     for pair in uv.chunks_exact(2) {
         let (a, b) = (pair[0], pair[1]);
         if swap_uv {
@@ -93,7 +96,11 @@ fn mono_expand(byte: u8, nbits: usize, invert: bool) -> Vec<u8> {
     (0..nbits)
         .map(|i| {
             let bit = (byte >> (7 - i)) & 1;
-            if invert { 1 - bit } else { bit }
+            if invert {
+                1 - bit
+            } else {
+                bit
+            }
         })
         .collect()
 }
@@ -331,7 +338,12 @@ fn live_descriptor_geometry_matches_kernel_assumptions() {
     let path = dir.join("v9.mp4");
     let status = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y"])
-        .args(["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30:duration=2"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x240:rate=30:duration=2",
+        ])
         .args(["-c:v", "mpeg4", "-pix_fmt", "yuv420p", "-g", "12"])
         .arg(path.to_str().unwrap())
         .output()
@@ -341,9 +353,13 @@ fn live_descriptor_geometry_matches_kernel_assumptions() {
         return;
     }
     let interrupt = Arc::new(AtomicBool::new(false));
-    let mut dec =
-        VideoDecoder::open(path.to_str().unwrap(), HwAccelKind::Software, None, interrupt)
-            .expect("software open must succeed");
+    let mut dec = VideoDecoder::open(
+        path.to_str().unwrap(),
+        HwAccelKind::Software,
+        None,
+        interrupt,
+    )
+    .expect("software open must succeed");
     let frame = dec
         .decode_one_frame()
         .expect("decode must succeed")
@@ -359,7 +375,10 @@ fn live_descriptor_geometry_matches_kernel_assumptions() {
             ffmpeg_sys_next::AVPixelFormat,
         >(pix_fmt))
     };
-    assert!(!ptr.is_null(), "live pix_fmt {pix_fmt} must have a descriptor");
+    assert!(
+        !ptr.is_null(),
+        "live pix_fmt {pix_fmt} must have a descriptor"
+    );
     let d = unsafe { *ptr };
     // Kernel arity contract: the 8-bit kernels route ≤4 planes; a live
     // format outside that family would need a new kernel, not a silent

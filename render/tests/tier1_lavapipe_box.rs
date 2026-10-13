@@ -26,7 +26,7 @@
 //! instead of failing.
 
 use engine_decode::{ColorMetadata, CpuFrame};
-use engine_render::{RenderPipeline, RenderParams};
+use engine_render::{RenderParams, RenderPipeline};
 
 /// 32x16 NV12 synthetic frame with explicit strides (no file, no decoder).
 fn synthetic_nv12() -> CpuFrame {

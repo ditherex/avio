@@ -26,10 +26,10 @@ pub mod swapchain;
 #[cfg(all(test, target_os = "windows", any(feature = "d3d11", feature = "d3d12")))]
 mod device_tests;
 
-pub use device::{D3dDevice, D3d12Device};
+pub use converter::VideoConverter;
+pub use device::{D3d12Device, D3dDevice};
 pub use frame::D3dFrame;
 pub use swapchain::DxgiSwapchain;
-pub use converter::VideoConverter;
 
 use engine_core::EngineError;
 use thiserror::Error;

@@ -61,7 +61,6 @@
 //!   (share-flag requirements are a driver property, not a header fact).
 //! * G4 — full roundtrip with validation layers clean (the import's proof).
 
-
 use crate::InteropError;
 use engine_decode::hw_frame::{HwFrame, HwSurfaceHandle};
 use engine_gpu_vulkan::VulkanDevice;
@@ -156,8 +155,7 @@ pub fn import_d3d11va_to_vulkan(
     {
         let _ = (texture_ptr, subresource, device, frame);
         return Err(InteropError::NotBuilt(
-            "windows_d3d11va_vulkan compiled without the 'windows-d3d11va-vulkan' feature"
-                .into(),
+            "windows_d3d11va_vulkan compiled without the 'windows-d3d11va-vulkan' feature".into(),
         ));
     }
 
@@ -180,8 +178,8 @@ fn import_nt(
     subresource: u32,
     device: &VulkanDevice,
 ) -> Result<engine_gpu_vulkan::VulkanFrame, InteropError> {
-    use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
     use windows::core::Interface as _;
+    use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 
     if texture_ptr.is_null() {
         return Err(InteropError::D3dShare {
@@ -237,13 +235,12 @@ fn import_nt(
             hresult: e.code().0 as u32,
             msg: format!("d3d11va→vulkan QI IDXGIResource1 failed: {e}"),
         })?;
-    let handle = unsafe {
-        resource.CreateSharedHandle(None, GENERIC_ALL_U32, windows::core::PWSTR::null())
-    }
-    .map_err(|e| InteropError::D3dShare {
-        hresult: e.code().0 as u32,
-        msg: format!("d3d11va→vulkan CreateSharedHandle failed: {e}"),
-    })?;
+    let handle =
+        unsafe { resource.CreateSharedHandle(None, GENERIC_ALL_U32, windows::core::PWSTR::null()) }
+            .map_err(|e| InteropError::D3dShare {
+                hresult: e.code().0 as u32,
+                msg: format!("d3d11va→vulkan CreateSharedHandle failed: {e}"),
+            })?;
     if handle.is_invalid() {
         return Err(InteropError::NtSharedHandle(
             "d3d11va→vulkan CreateSharedHandle returned an invalid handle".into(),
@@ -288,9 +285,8 @@ fn import_nt(
         .push_next(&mut ext_mem_ci);
     // SAFETY: fully initialised create-info; pNext outlives the call.
     let image = unsafe {
-        d.create_image(&image_ci, None).map_err(|e| {
-            InteropError::VkExternalMemory(format!("nt vkCreateImage: {e}"))
-        })?
+        d.create_image(&image_ci, None)
+            .map_err(|e| InteropError::VkExternalMemory(format!("nt vkCreateImage: {e}")))?
     };
 
     struct Guard<'a> {
@@ -311,7 +307,11 @@ fn import_nt(
             }
         }
     }
-    let mut guard = Guard { device: d, image: Some(image), memory: None };
+    let mut guard = Guard {
+        device: d,
+        image: Some(image),
+        memory: None,
+    };
 
     let mem_req = unsafe { d.get_image_memory_requirements(image) };
     let mem_type = {
@@ -381,9 +381,7 @@ mod nt_import_tests {
     #[cfg(feature = "windows-d3d11va-vulkan")]
     #[test]
     fn dxgi_literals_match_win32() {
-        use windows::Win32::Graphics::Dxgi::Common::{
-            DXGI_FORMAT_NV12, DXGI_FORMAT_P010,
-        };
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_FORMAT_P010};
         assert_eq!(DXGI_FORMAT_NV12_V, DXGI_FORMAT_NV12.0 as u32);
         assert_eq!(DXGI_FORMAT_P010_V, DXGI_FORMAT_P010.0 as u32);
     }
@@ -417,10 +415,7 @@ mod nt_import_tests {
         assert!(validate_nt_dims(1920, 1088).is_ok());
         assert!(validate_nt_dims(2, 2).is_ok());
         for (w, h) in [(0, 1080), (1920, 0), (1921, 1080), (1920, 1081)] {
-            assert!(
-                validate_nt_dims(w, h).is_err(),
-                "{w}x{h} must be rejected"
-            );
+            assert!(validate_nt_dims(w, h).is_err(), "{w}x{h} must be rejected");
         }
     }
 

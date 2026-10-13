@@ -27,13 +27,7 @@ fn owned_cstr(ptr: *const std::ffi::c_char) -> Option<String> {
     }
     // SAFETY: the caller guarantees `ptr` is either null (checked above) or
     // a valid NUL-terminated string owned by FFmpeg or in static storage.
-    unsafe {
-        Some(
-            std::ffi::CStr::from_ptr(ptr)
-                .to_string_lossy()
-                .into_owned(),
-        )
-    }
+    unsafe { Some(std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()) }
 }
 
 /// `avcodec_get_name` wrapper: null-safe, never panics.
@@ -66,9 +60,7 @@ unsafe fn format_names(
 /// `av_dict_get(m, "", prev, AV_DICT_IGNORE_SUFFIX)` iteration loop.
 /// Never reads `AVDictionaryEntry` list pointers directly.
 #[cfg(feature = "ffmpeg")]
-unsafe fn format_tags(
-    fmt_ctx: *const ffmpeg_sys_next::AVFormatContext,
-) -> Vec<(String, String)> {
+unsafe fn format_tags(fmt_ctx: *const ffmpeg_sys_next::AVFormatContext) -> Vec<(String, String)> {
     use ffmpeg_sys_next::*;
     // SAFETY: the caller guarantees a valid non-null `fmt_ctx` (post-open).
     unsafe {
@@ -198,9 +190,7 @@ unsafe fn stream_language(st: *const ffmpeg_sys_next::AVStream) -> Option<String
 /// metadata — a later agent can add the rest). Never reads
 /// `AVDictionaryEntry` list pointers directly.
 #[cfg(feature = "ffmpeg")]
-unsafe fn format_chapters(
-    fmt_ctx: *const ffmpeg_sys_next::AVFormatContext,
-) -> Vec<ChapterEntry> {
+unsafe fn format_chapters(fmt_ctx: *const ffmpeg_sys_next::AVFormatContext) -> Vec<ChapterEntry> {
     use ffmpeg_sys_next::*;
     // SAFETY: the caller guarantees a valid non-null `fmt_ctx` (post-open).
     unsafe {
@@ -318,10 +308,7 @@ pub struct Demuxer {
     /// Custom-IO pair (S12b): `(AVIOContext, opaque state)`, released in
     /// `Drop` after the format context closes. `None` for file opens.
     #[cfg(feature = "ffmpeg")]
-    custom_io: Option<(
-        *mut ffmpeg_sys_next::AVIOContext,
-        *mut CustomIoState,
-    )>,
+    custom_io: Option<(*mut ffmpeg_sys_next::AVIOContext, *mut CustomIoState)>,
 }
 
 /// FFmpeg `AVIOInterruptCB` callback: return non-zero to abort blocking I/O.
@@ -536,12 +523,7 @@ unsafe extern "C" fn custom_io_seek(
 /// `avio_context_free` releases the buffer + context (never the opaque);
 /// dropping the state `Box` runs the provider close (`ByteSource` Drop).
 #[cfg(feature = "ffmpeg")]
-unsafe fn free_custom_io(
-    custom: Option<(
-        *mut ffmpeg_sys_next::AVIOContext,
-        *mut CustomIoState,
-    )>,
-) {
+unsafe fn free_custom_io(custom: Option<(*mut ffmpeg_sys_next::AVIOContext, *mut CustomIoState)>) {
     let Some((avio, state)) = custom else {
         return;
     };
@@ -563,10 +545,7 @@ unsafe fn finish_open(
     path: String,
     mut fmt_ctx: *mut ffmpeg_sys_next::AVFormatContext,
     interrupt: Arc<AtomicBool>,
-    custom: Option<(
-        *mut ffmpeg_sys_next::AVIOContext,
-        *mut CustomIoState,
-    )>,
+    custom: Option<(*mut ffmpeg_sys_next::AVIOContext, *mut CustomIoState)>,
 ) -> Result<Demuxer, DecodeError> {
     use ffmpeg_sys_next::*;
     // SAFETY: fmt_ctx is valid and non-null (both openers succeeded).
@@ -581,86 +560,94 @@ unsafe fn finish_open(
     }
     // Moved verbatim from the pre-S12b `open` tail (only `Ok(Demuxer)`
     // gains `custom_io`).
-            // Collect per-stream metadata + the libmpv-parity track list.
-            // SAFETY: fmt_ctx is valid; nb_streams is within bounds of streams[].
-            let (streams, tracks) = unsafe {
-                let nb = (*fmt_ctx).nb_streams as usize;
-                let mut out = Vec::with_capacity(nb);
-                let mut tracks = Vec::new();
-                for i in 0..nb {
-                    let st = *(*fmt_ctx).streams.add(i);
-                    let par = (*st).codecpar;
-                    let is_video = (*par).codec_type == AVMediaType::AVMEDIA_TYPE_VIDEO;
+    // Collect per-stream metadata + the libmpv-parity track list.
+    // SAFETY: fmt_ctx is valid; nb_streams is within bounds of streams[].
+    let (streams, tracks) = unsafe {
+        let nb = (*fmt_ctx).nb_streams as usize;
+        let mut out = Vec::with_capacity(nb);
+        let mut tracks = Vec::new();
+        for i in 0..nb {
+            let st = *(*fmt_ctx).streams.add(i);
+            let par = (*st).codecpar;
+            let is_video = (*par).codec_type == AVMediaType::AVMEDIA_TYPE_VIDEO;
 
-                    let duration_us = if (*st).duration != AV_NOPTS_VALUE {
-                        let tb = (*st).time_base;
-                        let us = av_rescale_q(
-                            (*st).duration,
-                            tb,
-                            AVRational {
-                                num: 1,
-                                den: 1_000_000,
-                            },
-                        );
-                        Some(us)
-                    } else {
-                        None
-                    };
-
-                    out.push(StreamInfo {
-                        index: (*st).index as u32,
-                        is_video,
-                        codec_id: (*par).codec_id as u32,
-                        codec_name: codec_name_of((*par).codec_id),
-                        width: if is_video { (*par).width as u32 } else { 0 },
-                        height: if is_video { (*par).height as u32 } else { 0 },
-                        sample_rate: if !is_video { (*par).sample_rate.max(0) as u32 } else { 0 },
-                        channels: if !is_video { (*par).ch_layout.nb_channels.max(0) as u32 } else { 0 },
-                        duration_us,
-                        fps_num: (*st).avg_frame_rate.num as u32,
-                        fps_den: (*st).avg_frame_rate.den as u32,
-                    });
-
-                    // Track list: audio/video/subtitle streams only. Data and
-                    // attachment streams are skipped, mirroring mpv
-                    // `add_new_streams` (`default: ;` leaves `sh` NULL).
-                    let kind = match (*par).codec_type {
-                        AVMediaType::AVMEDIA_TYPE_AUDIO => Some(TrackKind::Audio),
-                        AVMediaType::AVMEDIA_TYPE_VIDEO => Some(TrackKind::Video),
-                        AVMediaType::AVMEDIA_TYPE_SUBTITLE => Some(TrackKind::Subtitle),
-                        _ => None,
-                    };
-                    if let Some(kind) = kind {
-                        tracks.push(TrackEntry {
-                            index: (*st).index as u32,
-                            kind,
-                            codec_name: codec_name_of((*par).codec_id),
-                            language: stream_language(st),
-                        });
-                    }
-                }
-                (out, tracks)
+            let duration_us = if (*st).duration != AV_NOPTS_VALUE {
+                let tb = (*st).time_base;
+                let us = av_rescale_q(
+                    (*st).duration,
+                    tb,
+                    AVRational {
+                        num: 1,
+                        den: 1_000_000,
+                    },
+                );
+                Some(us)
+            } else {
+                None
             };
 
-            // Container name + tags (§2.5 plumbing for the 0.6 readers).
-            // SAFETY: fmt_ctx is valid and non-null (open + stream-info both
-            // succeeded); the helpers only read from it.
-            let (format_name, long_format_name) = unsafe { format_names(fmt_ctx) };
-            let tags = unsafe { format_tags(fmt_ctx) };
-            let chapters = unsafe { format_chapters(fmt_ctx) };
+            out.push(StreamInfo {
+                index: (*st).index as u32,
+                is_video,
+                codec_id: (*par).codec_id as u32,
+                codec_name: codec_name_of((*par).codec_id),
+                width: if is_video { (*par).width as u32 } else { 0 },
+                height: if is_video { (*par).height as u32 } else { 0 },
+                sample_rate: if !is_video {
+                    (*par).sample_rate.max(0) as u32
+                } else {
+                    0
+                },
+                channels: if !is_video {
+                    (*par).ch_layout.nb_channels.max(0) as u32
+                } else {
+                    0
+                },
+                duration_us,
+                fps_num: (*st).avg_frame_rate.num as u32,
+                fps_den: (*st).avg_frame_rate.den as u32,
+            });
 
-            Ok(Demuxer {
-                path,
-                streams,
-                format_name,
-                long_format_name,
-                tags,
-                chapters,
-                tracks,
-                interrupt,
-                fmt_ctx,
-                custom_io: custom,
-            })
+            // Track list: audio/video/subtitle streams only. Data and
+            // attachment streams are skipped, mirroring mpv
+            // `add_new_streams` (`default: ;` leaves `sh` NULL).
+            let kind = match (*par).codec_type {
+                AVMediaType::AVMEDIA_TYPE_AUDIO => Some(TrackKind::Audio),
+                AVMediaType::AVMEDIA_TYPE_VIDEO => Some(TrackKind::Video),
+                AVMediaType::AVMEDIA_TYPE_SUBTITLE => Some(TrackKind::Subtitle),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                tracks.push(TrackEntry {
+                    index: (*st).index as u32,
+                    kind,
+                    codec_name: codec_name_of((*par).codec_id),
+                    language: stream_language(st),
+                });
+            }
+        }
+        (out, tracks)
+    };
+
+    // Container name + tags (§2.5 plumbing for the 0.6 readers).
+    // SAFETY: fmt_ctx is valid and non-null (open + stream-info both
+    // succeeded); the helpers only read from it.
+    let (format_name, long_format_name) = unsafe { format_names(fmt_ctx) };
+    let tags = unsafe { format_tags(fmt_ctx) };
+    let chapters = unsafe { format_chapters(fmt_ctx) };
+
+    Ok(Demuxer {
+        path,
+        streams,
+        format_name,
+        long_format_name,
+        tags,
+        chapters,
+        tracks,
+        interrupt,
+        fmt_ctx,
+        custom_io: custom,
+    })
 }
 
 impl Demuxer {
@@ -826,8 +813,7 @@ impl Demuxer {
                 (*fmt_ctx).flags |= AVFMT_FLAG_CUSTOM_IO;
                 (*fmt_ctx).interrupt_callback = AVIOInterruptCB {
                     callback: Some(interrupt_cb),
-                    opaque: Arc::as_ptr(&interrupt) as *const AtomicBool
-                        as *mut std::ffi::c_void,
+                    opaque: Arc::as_ptr(&interrupt) as *const AtomicBool as *mut std::ffi::c_void,
                 };
             }
             // SAFETY: fmt_ctx valid with custom pb; NULL filename (custom IO).

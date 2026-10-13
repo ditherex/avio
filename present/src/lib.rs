@@ -19,7 +19,7 @@ pub mod presenter;
 pub mod surface;
 pub mod window;
 
-pub use cpu::{CpuPixFmt, DamageRect, full_frame_damage};
+pub use cpu::{full_frame_damage, CpuPixFmt, DamageRect};
 #[cfg(feature = "cpu-present")]
 pub use cpu_present::CpuPresenter;
 pub use presenter::Presenter;

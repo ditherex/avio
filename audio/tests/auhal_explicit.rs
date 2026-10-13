@@ -7,7 +7,7 @@
 //! nothing headless (init/list/pause honesty unchanged). Audible proof on a
 //! named device is box-gated (Mac + feature + hardware).
 
-use engine_audio::{AuhalBackend, AudioBackend};
+use engine_audio::{AudioBackend, AuhalBackend};
 
 #[test]
 fn explicit_device_defaults_to_default_route() {

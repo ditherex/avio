@@ -127,7 +127,11 @@ fn basename(p: &str) -> &str {
 /// separator, or `"."` when that would be empty.
 fn dirname(p: &str) -> &str {
     let dir = &p[..p.len() - basename(p).len()];
-    if dir.is_empty() { "." } else { dir }
+    if dir.is_empty() {
+        "."
+    } else {
+        dir
+    }
 }
 
 /// Scratch dir for cwd-relative and `..` rows (created on demand, removed
@@ -201,8 +205,7 @@ fn normalize_rows_match_paths_c_76_92_106_112() {
     // depending on the host path.
     let usrdir = scratch_dir("usrbin");
     let bin_dotdot = format!("{}/usr/bin/..", usrdir.to_string_lossy());
-    std::fs::create_dir_all(format!("{}/usr/bin", usrdir.to_string_lossy()))
-        .expect("usr/bin tree");
+    std::fs::create_dir_all(format!("{}/usr/bin", usrdir.to_string_lossy())).expect("usr/bin tree");
     assert_eq!(
         normalize_path(&bin_dotdot, "/cwd-unused"),
         format!("{}/usr", usrdir.to_string_lossy()),

@@ -102,7 +102,10 @@ struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     fn new(src: &'a str) -> Self {
-        Self { b: src.as_bytes(), pos: 0 }
+        Self {
+            b: src.as_bytes(),
+            pos: 0,
+        }
     }
 
     fn skip_ws(&mut self) {
@@ -236,7 +239,9 @@ impl<'a> Parser<'a> {
                 b'\'' => out.push('\''),    // mpv extension
                 b'x' => {
                     // Exactly 2 hex digits; raw byte (`common/common.c:264`).
-                    let hex = raw.get(i..i + 2).ok_or(ParseError::InvalidEscape { pos: epos })?;
+                    let hex = raw
+                        .get(i..i + 2)
+                        .ok_or(ParseError::InvalidEscape { pos: epos })?;
                     if hex.len() != 2 || !hex.bytes().all(|h| h.is_ascii_hexdigit()) {
                         return Err(ParseError::InvalidEscape { pos: epos });
                     }
@@ -277,9 +282,7 @@ impl<'a> Parser<'a> {
                     if cp > 0x10FFFF {
                         return Err(ParseError::InvalidEscape { pos: epos });
                     }
-                    out.push(
-                        char::from_u32(cp).ok_or(ParseError::InvalidEscape { pos: epos })?,
-                    );
+                    out.push(char::from_u32(cp).ok_or(ParseError::InvalidEscape { pos: epos })?);
                 }
                 _ => return Err(ParseError::InvalidEscape { pos: epos }),
             }
@@ -289,12 +292,14 @@ impl<'a> Parser<'a> {
     }
 
     fn hex4(raw: &str, i: &mut usize, epos: usize) -> Result<u16, ParseError> {
-        let hex = raw.get(*i..*i + 4).ok_or(ParseError::InvalidEscape { pos: epos })?;
+        let hex = raw
+            .get(*i..*i + 4)
+            .ok_or(ParseError::InvalidEscape { pos: epos })?;
         if hex.len() != 4 || !hex.bytes().all(|h| h.is_ascii_hexdigit()) {
             return Err(ParseError::InvalidEscape { pos: epos });
         }
-        let v = u16::from_str_radix(hex, 16)
-            .map_err(|_| ParseError::InvalidEscape { pos: epos })?;
+        let v =
+            u16::from_str_radix(hex, 16).map_err(|_| ParseError::InvalidEscape { pos: epos })?;
         *i += 4;
         Ok(v)
     }
@@ -483,11 +488,7 @@ fn flag(v: bool) -> EngineNode {
 fn check_entry(e: &Entry) {
     match parse_json(&e.src) {
         Err(err) => {
-            assert!(
-                e.out_txt.is_none(),
-                "row {:?} must parse, got {err}",
-                e.src
-            );
+            assert!(e.out_txt.is_none(), "row {:?} must parse, got {err}", e.src);
         }
         Ok(node) => {
             let want_txt = e
@@ -560,10 +561,7 @@ fn maps_match_json_c_56_60() {
         Entry::ok(
             "{\"a\":1, \"b\":2}",
             "{\"a\":1,\"b\":2}",
-            EngineNode::Map(vec![
-                ("a".to_owned(), int(1)),
-                ("b".to_owned(), int(2)),
-            ]),
+            EngineNode::Map(vec![("a".to_owned(), int(1)), ("b".to_owned(), int(2))]),
         ),
         Entry::ok("{ }", "{}", EngineNode::Map(vec![])),
         Entry::fail("{\"a\":b}"),

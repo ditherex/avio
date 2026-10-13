@@ -41,7 +41,11 @@ fn software_handle_preserves_pix_fmt_id() {
     // inverse in img_format.c:32, 212).
     for pix_fmt in [0, 2, 23, 25, 30] {
         let frame = HwFrame::new(
-            HwSurfaceHandle::Software { width: 128, height: 128, pix_fmt },
+            HwSurfaceHandle::Software {
+                width: 128,
+                height: 128,
+                pix_fmt,
+            },
             1_000_000,
             40_000,
             128,
@@ -50,7 +54,11 @@ fn software_handle_preserves_pix_fmt_id() {
             ColorMetadata::default(),
         );
         match frame.handle {
-            HwSurfaceHandle::Software { pix_fmt: got, width, height } => {
+            HwSurfaceHandle::Software {
+                pix_fmt: got,
+                width,
+                height,
+            } => {
                 assert_eq!(got, pix_fmt);
                 assert_eq!((width, height), (128, 128));
             }
@@ -96,19 +104,149 @@ mod ffmpeg_desc {
     /// one 420/422/444 planar, one semi-planar pair, packed RGB(A), and
     /// 10/16-bit + planar-RGB depths.
     const TABLE: &[Expect] = &[
-        Expect { fmt: ffi::AVPixelFormat::AV_PIX_FMT_YUV420P, name: "yuv420p", nb_components: 3, log2_chroma_w: 1, log2_chroma_h: 1, planar: true, rgb: false, alpha: false, depth: 8 },
-        Expect { fmt: ffi::AVPixelFormat::AV_PIX_FMT_YUV422P, name: "yuv422p", nb_components: 3, log2_chroma_w: 1, log2_chroma_h: 0, planar: true, rgb: false, alpha: false, depth: 8 },
-        Expect { fmt: ffi::AVPixelFormat::AV_PIX_FMT_YUV444P, name: "yuv444p", nb_components: 3, log2_chroma_w: 0, log2_chroma_h: 0, planar: true, rgb: false, alpha: false, depth: 8 },
-        Expect { fmt: ffi::AVPixelFormat::AV_PIX_FMT_NV12, name: "nv12", nb_components: 3, log2_chroma_w: 1, log2_chroma_h: 1, planar: true, rgb: false, alpha: false, depth: 8 },
-        Expect { fmt: ffi::AVPixelFormat::AV_PIX_FMT_NV21, name: "nv21", nb_components: 3, log2_chroma_w: 1, log2_chroma_h: 1, planar: true, rgb: false, alpha: false, depth: 8 },
-        Expect { fmt: ffi::AVPixelFormat::AV_PIX_FMT_RGB24, name: "rgb24", nb_components: 3, log2_chroma_w: 0, log2_chroma_h: 0, planar: false, rgb: true, alpha: false, depth: 8 },
-        Expect { fmt: ffi::AVPixelFormat::AV_PIX_FMT_BGR24, name: "bgr24", nb_components: 3, log2_chroma_w: 0, log2_chroma_h: 0, planar: false, rgb: true, alpha: false, depth: 8 },
-        Expect { fmt: ffi::AVPixelFormat::AV_PIX_FMT_RGBA, name: "rgba", nb_components: 4, log2_chroma_w: 0, log2_chroma_h: 0, planar: false, rgb: true, alpha: true, depth: 8 },
-        Expect { fmt: ffi::AVPixelFormat::AV_PIX_FMT_BGRA, name: "bgra", nb_components: 4, log2_chroma_w: 0, log2_chroma_h: 0, planar: false, rgb: true, alpha: true, depth: 8 },
-        Expect { fmt: ffi::AVPixelFormat::AV_PIX_FMT_YUV420P10LE, name: "yuv420p10le", nb_components: 3, log2_chroma_w: 1, log2_chroma_h: 1, planar: true, rgb: false, alpha: false, depth: 10 },
-        Expect { fmt: ffi::AVPixelFormat::AV_PIX_FMT_YUV444P16LE, name: "yuv444p16le", nb_components: 3, log2_chroma_w: 0, log2_chroma_h: 0, planar: true, rgb: false, alpha: false, depth: 16 },
-        Expect { fmt: ffi::AVPixelFormat::AV_PIX_FMT_GBRP, name: "gbrp", nb_components: 3, log2_chroma_w: 0, log2_chroma_h: 0, planar: true, rgb: true, alpha: false, depth: 8 },
-        Expect { fmt: ffi::AVPixelFormat::AV_PIX_FMT_GBRAP, name: "gbrap", nb_components: 4, log2_chroma_w: 0, log2_chroma_h: 0, planar: true, rgb: true, alpha: true, depth: 8 },
+        Expect {
+            fmt: ffi::AVPixelFormat::AV_PIX_FMT_YUV420P,
+            name: "yuv420p",
+            nb_components: 3,
+            log2_chroma_w: 1,
+            log2_chroma_h: 1,
+            planar: true,
+            rgb: false,
+            alpha: false,
+            depth: 8,
+        },
+        Expect {
+            fmt: ffi::AVPixelFormat::AV_PIX_FMT_YUV422P,
+            name: "yuv422p",
+            nb_components: 3,
+            log2_chroma_w: 1,
+            log2_chroma_h: 0,
+            planar: true,
+            rgb: false,
+            alpha: false,
+            depth: 8,
+        },
+        Expect {
+            fmt: ffi::AVPixelFormat::AV_PIX_FMT_YUV444P,
+            name: "yuv444p",
+            nb_components: 3,
+            log2_chroma_w: 0,
+            log2_chroma_h: 0,
+            planar: true,
+            rgb: false,
+            alpha: false,
+            depth: 8,
+        },
+        Expect {
+            fmt: ffi::AVPixelFormat::AV_PIX_FMT_NV12,
+            name: "nv12",
+            nb_components: 3,
+            log2_chroma_w: 1,
+            log2_chroma_h: 1,
+            planar: true,
+            rgb: false,
+            alpha: false,
+            depth: 8,
+        },
+        Expect {
+            fmt: ffi::AVPixelFormat::AV_PIX_FMT_NV21,
+            name: "nv21",
+            nb_components: 3,
+            log2_chroma_w: 1,
+            log2_chroma_h: 1,
+            planar: true,
+            rgb: false,
+            alpha: false,
+            depth: 8,
+        },
+        Expect {
+            fmt: ffi::AVPixelFormat::AV_PIX_FMT_RGB24,
+            name: "rgb24",
+            nb_components: 3,
+            log2_chroma_w: 0,
+            log2_chroma_h: 0,
+            planar: false,
+            rgb: true,
+            alpha: false,
+            depth: 8,
+        },
+        Expect {
+            fmt: ffi::AVPixelFormat::AV_PIX_FMT_BGR24,
+            name: "bgr24",
+            nb_components: 3,
+            log2_chroma_w: 0,
+            log2_chroma_h: 0,
+            planar: false,
+            rgb: true,
+            alpha: false,
+            depth: 8,
+        },
+        Expect {
+            fmt: ffi::AVPixelFormat::AV_PIX_FMT_RGBA,
+            name: "rgba",
+            nb_components: 4,
+            log2_chroma_w: 0,
+            log2_chroma_h: 0,
+            planar: false,
+            rgb: true,
+            alpha: true,
+            depth: 8,
+        },
+        Expect {
+            fmt: ffi::AVPixelFormat::AV_PIX_FMT_BGRA,
+            name: "bgra",
+            nb_components: 4,
+            log2_chroma_w: 0,
+            log2_chroma_h: 0,
+            planar: false,
+            rgb: true,
+            alpha: true,
+            depth: 8,
+        },
+        Expect {
+            fmt: ffi::AVPixelFormat::AV_PIX_FMT_YUV420P10LE,
+            name: "yuv420p10le",
+            nb_components: 3,
+            log2_chroma_w: 1,
+            log2_chroma_h: 1,
+            planar: true,
+            rgb: false,
+            alpha: false,
+            depth: 10,
+        },
+        Expect {
+            fmt: ffi::AVPixelFormat::AV_PIX_FMT_YUV444P16LE,
+            name: "yuv444p16le",
+            nb_components: 3,
+            log2_chroma_w: 0,
+            log2_chroma_h: 0,
+            planar: true,
+            rgb: false,
+            alpha: false,
+            depth: 16,
+        },
+        Expect {
+            fmt: ffi::AVPixelFormat::AV_PIX_FMT_GBRP,
+            name: "gbrp",
+            nb_components: 3,
+            log2_chroma_w: 0,
+            log2_chroma_h: 0,
+            planar: true,
+            rgb: true,
+            alpha: false,
+            depth: 8,
+        },
+        Expect {
+            fmt: ffi::AVPixelFormat::AV_PIX_FMT_GBRAP,
+            name: "gbrap",
+            nb_components: 4,
+            log2_chroma_w: 0,
+            log2_chroma_h: 0,
+            planar: true,
+            rgb: true,
+            alpha: true,
+            depth: 8,
+        },
     ];
 
     fn desc_of(fmt: ffi::AVPixelFormat) -> ffi::AVPixFmtDescriptor {
@@ -130,7 +268,12 @@ mod ffmpeg_desc {
             assert_eq!(d.nb_components, e.nb_components, "{}", e.name);
             assert_eq!(d.log2_chroma_w, e.log2_chroma_w, "{}", e.name);
             assert_eq!(d.log2_chroma_h, e.log2_chroma_h, "{}", e.name);
-            assert_eq!(flag(&d, ffi::AV_PIX_FMT_FLAG_PLANAR), e.planar, "{}", e.name);
+            assert_eq!(
+                flag(&d, ffi::AV_PIX_FMT_FLAG_PLANAR),
+                e.planar,
+                "{}",
+                e.name
+            );
             assert_eq!(flag(&d, ffi::AV_PIX_FMT_FLAG_RGB), e.rgb, "{}", e.name);
             assert_eq!(flag(&d, ffi::AV_PIX_FMT_FLAG_ALPHA), e.alpha, "{}", e.name);
             for c in 0..e.nb_components as usize {
@@ -249,7 +392,12 @@ mod live_spotcheck {
         let path = dir.join("v9.mp4");
         let status = Command::new("ffmpeg")
             .args(["-hide_banner", "-loglevel", "error", "-y"])
-            .args(["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30:duration=2"])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x240:rate=30:duration=2",
+            ])
             .args(["-c:v", "mpeg4", "-pix_fmt", "yuv420p", "-g", "12"])
             .arg(path.to_str().unwrap())
             .output()
@@ -272,15 +420,21 @@ mod live_spotcheck {
             .expect("fixture must yield a frame");
         assert!(!dec.hwdec_failed(), "software path never trips the HW gate");
         match frame.handle {
-            HwSurfaceHandle::Software { width, height, pix_fmt } => {
+            HwSurfaceHandle::Software {
+                width,
+                height,
+                pix_fmt,
+            } => {
                 assert_eq!((width, height), (320, 240), "dims agree with container");
                 // The reported id must resolve to a real descriptor whose
                 // geometry matches a curated-table row family (3-component
                 // 8-bit planar here — the repack-kernel arity assumption).
-                let ptr = unsafe {
-                    ffmpeg_sys_next::av_pix_fmt_desc_get(std::mem::transmute(pix_fmt))
-                };
-                assert!(!ptr.is_null(), "live pix_fmt {pix_fmt} must have a descriptor");
+                let ptr =
+                    unsafe { ffmpeg_sys_next::av_pix_fmt_desc_get(std::mem::transmute(pix_fmt)) };
+                assert!(
+                    !ptr.is_null(),
+                    "live pix_fmt {pix_fmt} must have a descriptor"
+                );
                 let d = unsafe { *ptr };
                 assert_eq!(d.nb_components, 3, "live pix_fmt {pix_fmt}");
                 eprintln!("V9-sw: live pix_fmt {pix_fmt} ({:?}) 320x240", unsafe {

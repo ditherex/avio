@@ -134,11 +134,9 @@ impl Presenter {
                 .map_err(|e| PresentError::Vulkan(format!("create_semaphore (image_ready): {e}")))?
         };
         let render_finished = unsafe {
-            raw_device
-                .create_semaphore(&sem_ci, None)
-                .map_err(|e| PresentError::Vulkan(format!(
-                    "create_semaphore (render_finished): {e}"
-                )))?
+            raw_device.create_semaphore(&sem_ci, None).map_err(|e| {
+                PresentError::Vulkan(format!("create_semaphore (render_finished): {e}"))
+            })?
         };
 
         let fence_ci = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
@@ -189,10 +187,9 @@ impl Presenter {
     ) -> Result<(), PresentError> {
         use ash::vk;
 
-        let inner = self
-            .inner
-            .as_mut()
-            .ok_or_else(|| PresentError::Vulkan("presenter not initialised; call init_vulkan first".into()))?;
+        let inner = self.inner.as_mut().ok_or_else(|| {
+            PresentError::Vulkan("presenter not initialised; call init_vulkan first".into())
+        })?;
 
         let d = &inner.device;
 

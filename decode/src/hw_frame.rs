@@ -682,11 +682,11 @@ pub(crate) fn color_metadata_from_av_frame(frame: &ffmpeg_sys_next::AVFrame) -> 
     };
 
     ColorMetadata {
-        color_primaries:  frame.color_primaries as i32,
-        color_trc:        frame.color_trc as i32,
-        colorspace:       frame.colorspace as i32,
-        color_range:      frame.color_range as i32,
-        chroma_location:  frame.chroma_location as i32,
+        color_primaries: frame.color_primaries as i32,
+        color_trc: frame.color_trc as i32,
+        colorspace: frame.colorspace as i32,
+        color_range: frame.color_range as i32,
+        chroma_location: frame.chroma_location as i32,
         hdr10,
     }
 }
@@ -774,26 +774,51 @@ mod crop_rect_tests {
     fn h264_coded_1088_to_visible_1080() {
         // H.264 pads height to a 16-row multiple: 1080 lines visible plus
         // 8 cropped rows at the bottom (mpv `mp_image.c:1112-1115` shape).
-        let c = CropRect { left: 0, top: 0, right: 0, bottom: 8 };
+        let c = CropRect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 8,
+        };
         assert_eq!(c.rect(1920, 1088), Some((0, 0, 1920, 1080)));
     }
 
     #[test]
     fn all_edges_shrink_rect() {
-        let c = CropRect { left: 2, top: 4, right: 6, bottom: 8 };
+        let c = CropRect {
+            left: 2,
+            top: 4,
+            right: 6,
+            bottom: 8,
+        };
         assert_eq!(c.rect(100, 80), Some((2, 4, 94, 72)));
     }
 
     #[test]
     fn incoherent_insets_yield_none() {
         // Right inset eats the whole width.
-        let c = CropRect { left: 0, top: 0, right: 100, bottom: 0 };
+        let c = CropRect {
+            left: 0,
+            top: 0,
+            right: 100,
+            bottom: 0,
+        };
         assert_eq!(c.rect(100, 80), None);
         // Left meets the pulled-in right edge (empty rect).
-        let c = CropRect { left: 94, top: 0, right: 6, bottom: 0 };
+        let c = CropRect {
+            left: 94,
+            top: 0,
+            right: 6,
+            bottom: 0,
+        };
         assert_eq!(c.rect(100, 80), None);
         // Insets exceed the frame (underflow).
-        let c = CropRect { left: 0, top: 0, right: 0, bottom: 81 };
+        let c = CropRect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 81,
+        };
         assert_eq!(c.rect(100, 80), None);
     }
 
@@ -836,7 +861,12 @@ mod geometry_extract_tests {
             let c = crop_from_av_frame(&*f);
             assert_eq!(
                 c,
-                CropRect { left: 0, top: 0, right: 0, bottom: 8 }
+                CropRect {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 8
+                }
             );
             assert_eq!(c.rect(1920, 1088), Some((0, 0, 1920, 1080)));
             ffmpeg_sys_next::av_frame_free(&mut (f as *mut _));
@@ -934,8 +964,16 @@ mod cpu_frame_tests {
         // 8x4 with padded strides (stride 12 > width 8): exercises the
         // stride != width path the uploader must also handle.
         let planes = [patterned(12 * 4), patterned(12 * 2)];
-        CpuFrame::new(8, 4, CpuFrame::PIX_FMT_NV12, planes, [12, 12], ColorMetadata::default(), 1234)
-            .expect("valid NV12 fixture")
+        CpuFrame::new(
+            8,
+            4,
+            CpuFrame::PIX_FMT_NV12,
+            planes,
+            [12, 12],
+            ColorMetadata::default(),
+            1234,
+        )
+        .expect("valid NV12 fixture")
     }
 
     #[test]
@@ -1026,16 +1064,8 @@ mod cpu_frame_tests {
         // NV21 (swapped chroma order) and ARGB are not v1 formats either.
         for pix_fmt in [0, 24, 25, -1] {
             let planes = [Vec::new(), Vec::new()];
-            let err = CpuFrame::new(
-                8,
-                4,
-                pix_fmt,
-                planes,
-                [8, 8],
-                ColorMetadata::default(),
-                0,
-            )
-            .expect_err("unknown pix_fmt must be rejected");
+            let err = CpuFrame::new(8, 4, pix_fmt, planes, [8, 8], ColorMetadata::default(), 0)
+                .expect_err("unknown pix_fmt must be rejected");
             assert!(
                 err.to_string().contains("unsupported"),
                 "pix_fmt={pix_fmt}: unexpected error: {err}"
@@ -1047,13 +1077,40 @@ mod cpu_frame_tests {
     fn rejects_bad_stride_and_size() {
         // Stride narrower than the row.
         let planes = [patterned(7 * 4), patterned(7 * 2)];
-        assert!(CpuFrame::new(8, 4, CpuFrame::PIX_FMT_NV12, planes, [7, 8], ColorMetadata::default(), 0).is_err());
+        assert!(CpuFrame::new(
+            8,
+            4,
+            CpuFrame::PIX_FMT_NV12,
+            planes,
+            [7, 8],
+            ColorMetadata::default(),
+            0
+        )
+        .is_err());
         // Plane buffer not exactly stride * rows.
         let planes = [patterned(8 * 4 - 1), patterned(8 * 2)];
-        assert!(CpuFrame::new(8, 4, CpuFrame::PIX_FMT_NV12, planes, [8, 8], ColorMetadata::default(), 0).is_err());
+        assert!(CpuFrame::new(
+            8,
+            4,
+            CpuFrame::PIX_FMT_NV12,
+            planes,
+            [8, 8],
+            ColorMetadata::default(),
+            0
+        )
+        .is_err());
         // Zero dimensions.
         let planes = [Vec::new(), Vec::new()];
-        assert!(CpuFrame::new(0, 4, CpuFrame::PIX_FMT_NV12, planes, [8, 8], ColorMetadata::default(), 0).is_err());
+        assert!(CpuFrame::new(
+            0,
+            4,
+            CpuFrame::PIX_FMT_NV12,
+            planes,
+            [8, 8],
+            ColorMetadata::default(),
+            0
+        )
+        .is_err());
     }
 
     /// The literal format constants must match the FFmpeg headers (drift guard
@@ -1062,11 +1119,17 @@ mod cpu_frame_tests {
     #[test]
     fn pix_fmt_consts_match_ffmpeg() {
         use ffmpeg_sys_next::AVPixelFormat;
-        assert_eq!(CpuFrame::PIX_FMT_NV12, AVPixelFormat::AV_PIX_FMT_NV12 as i32);
+        assert_eq!(
+            CpuFrame::PIX_FMT_NV12,
+            AVPixelFormat::AV_PIX_FMT_NV12 as i32
+        );
         // LE is every target this engine supports; the `AV_PIX_FMT_P010`
         // endian-alias macro itself is not bound by ffmpeg-sys-next
         // (function-like macros don't survive bindgen), so assert the LE
         // spelling the engine actually compares against.
-        assert_eq!(CpuFrame::PIX_FMT_P010, AVPixelFormat::AV_PIX_FMT_P010LE as i32);
+        assert_eq!(
+            CpuFrame::PIX_FMT_P010,
+            AVPixelFormat::AV_PIX_FMT_P010LE as i32
+        );
     }
 }

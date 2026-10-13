@@ -58,16 +58,16 @@ unsafe extern "C" {
 
     /// Import an existing VkDevice into libplacebo.
     pub fn engine_pl_vulkan_import(
-        pl_ctx:          *mut EnginePlCtx,
-        vk_instance:     u64,
-        vk_phys_device:  u64,
-        vk_device:       u64,
-        gfx_family:      u32,
-        gfx_count:       u32,
-        compute_family:  u32,
-        compute_count:   u32,
-        xfer_family:     u32,
-        xfer_count:      u32,
+        pl_ctx: *mut EnginePlCtx,
+        vk_instance: u64,
+        vk_phys_device: u64,
+        vk_device: u64,
+        gfx_family: u32,
+        gfx_count: u32,
+        compute_family: u32,
+        compute_count: u32,
+        xfer_family: u32,
+        xfer_count: u32,
     ) -> *mut EnginePlVk;
 
     /// Destroy the pl_vulkan wrapper. The underlying VkDevice is NOT freed.
@@ -78,7 +78,7 @@ unsafe extern "C" {
     /// Create a pl_renderer.
     pub fn engine_pl_renderer_create(
         pl_ctx: *mut EnginePlCtx,
-        vk:     *mut EnginePlVk,
+        vk: *mut EnginePlVk,
     ) -> *mut EnginePlRenderer;
 
     /// Destroy a pl_renderer.
@@ -88,18 +88,18 @@ unsafe extern "C" {
 
     /// Wrap an existing VkImage as a pl_tex (image is initially "held").
     pub fn engine_pl_wrap_vkimage(
-        vk:           *mut EnginePlVk,
+        vk: *mut EnginePlVk,
         image_handle: u64,
-        width:        i32,
-        height:       i32,
-        vk_format:    u32,
-        vk_usage:     u32,
+        width: i32,
+        height: i32,
+        vk_format: u32,
+        vk_usage: u32,
     ) -> *mut EnginePlTex;
 
     /// Create a new RGBA8 output texture owned by libplacebo.
     pub fn engine_pl_create_output_tex(
-        vk:     *mut EnginePlVk,
-        width:  i32,
+        vk: *mut EnginePlVk,
+        width: i32,
         height: i32,
     ) -> *mut EnginePlTex;
 
@@ -121,12 +121,12 @@ unsafe extern "C" {
     /// Returns NULL on failure. The caller destroys the wrapper with
     /// [`engine_pl_tex_destroy`](self::engine_pl_tex_destroy) after rendering.
     pub fn engine_pl_upload_sw_frame(
-        vk:        *mut EnginePlVk,
-        width:     i32,
-        height:    i32,
+        vk: *mut EnginePlVk,
+        width: i32,
+        height: i32,
         vk_format: u32,
-        planes:    *const *const c_void,
-        strides:   *const usize,
+        planes: *const *const c_void,
+        strides: *const usize,
     ) -> *mut EnginePlTex;
 
     /// Destroy a pl_tex wrapper.
@@ -136,18 +136,18 @@ unsafe extern "C" {
 
     /// Release a held image back to libplacebo.
     pub fn engine_pl_tex_release(
-        vk:         *mut EnginePlVk,
-        tex:        *mut EnginePlTex,
-        vk_layout:  u32,
-        vk_access:  u32,
-        sem_in:     u64,
+        vk: *mut EnginePlVk,
+        tex: *mut EnginePlTex,
+        vk_layout: u32,
+        vk_access: u32,
+        sem_in: u64,
     );
 
     /// Hold an output texture and transition it to TRANSFER_SRC_OPTIMAL.
     /// Returns the raw VkImage handle, or 0 on failure.
     pub fn engine_pl_tex_hold_for_blit(
-        vk:      *mut EnginePlVk,
-        tex:     *mut EnginePlTex,
+        vk: *mut EnginePlVk,
+        tex: *mut EnginePlTex,
         sem_out: u64,
     ) -> u64;
 
@@ -170,22 +170,22 @@ unsafe extern "C" {
     ///   hdr_max_fall    — MaxFALL (informational; ignored by libplacebo)
     #[allow(clippy::too_many_arguments)]
     pub fn engine_pl_render_image(
-        rr:               *mut EnginePlRenderer,
-        vk:               *mut EnginePlVk,
-        src:              *mut EnginePlTex,
-        src_width:        i32,
-        src_height:       i32,
-        color_primaries:  i32,
-        color_trc:        i32,
-        colorspace:       i32,
-        color_range:      i32,
-        chroma_location:  i32,
-        hdr_max_luma:     f32,
-        hdr_min_luma:     f32,
-        hdr_max_cll:      f32,
-        hdr_max_fall:     f32,
-        dst:              *mut EnginePlTex,
-        hdr_tonemapping:  bool,
-        deband:           bool,
+        rr: *mut EnginePlRenderer,
+        vk: *mut EnginePlVk,
+        src: *mut EnginePlTex,
+        src_width: i32,
+        src_height: i32,
+        color_primaries: i32,
+        color_trc: i32,
+        colorspace: i32,
+        color_range: i32,
+        chroma_location: i32,
+        hdr_max_luma: f32,
+        hdr_min_luma: f32,
+        hdr_max_cll: f32,
+        hdr_max_fall: f32,
+        dst: *mut EnginePlTex,
+        hdr_tonemapping: bool,
+        deband: bool,
     ) -> bool;
 }

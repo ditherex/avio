@@ -359,8 +359,7 @@ impl LogRegistry {
             self.overflowed = true;
             return;
         }
-        self.queue
-            .push_back(LogMessage::new(prefix, level, text));
+        self.queue.push_back(LogMessage::new(prefix, level, text));
     }
 
     /// Pop one entry: the oldest queued message, or — once the queue has
@@ -464,9 +463,11 @@ mod tests {
         assert_eq!(reg.len(), 3);
         let drained = reg.drain();
         assert!(!drained.overflowed);
-        let levels: Vec<LogLevel> =
-            drained.messages.iter().map(|m| m.level).collect();
-        assert_eq!(levels, vec![LogLevel::Fatal, LogLevel::Error, LogLevel::Warn]);
+        let levels: Vec<LogLevel> = drained.messages.iter().map(|m| m.level).collect();
+        assert_eq!(
+            levels,
+            vec![LogLevel::Fatal, LogLevel::Error, LogLevel::Warn]
+        );
         // Payload shape survives the round trip.
         assert_eq!(drained.messages[0].prefix, "a");
         assert_eq!(drained.messages[0].text, "f\n");
@@ -543,7 +544,10 @@ mod tests {
         assert!(!reg.is_enabled());
         reg.request("info").unwrap();
         reg.log("m", LogLevel::Info, "kept\n");
-        assert_eq!(reg.request("everything"), Err(LogRequestError::UnknownLevel));
+        assert_eq!(
+            reg.request("everything"),
+            Err(LogRequestError::UnknownLevel)
+        );
         assert!(reg.is_enabled());
         assert_eq!(reg.min_level(), LogLevel::Info);
         assert_eq!(reg.len(), 1);

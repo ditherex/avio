@@ -164,10 +164,15 @@ struct CudaExternalMemoryMipmappedArrayDesc {
 #[cfg(all(feature = "linux-nvdec-vulkan", target_os = "linux"))]
 struct CudaImportFns {
     _lib: *mut std::ffi::c_void,
-    cu_import_external_memory:
-        unsafe extern "C" fn(*mut CuExternalMemory, *const CudaExternalMemoryHandleDesc) -> CuResult,
-    cu_get_mapped_mipmapped_array:
-        unsafe extern "C" fn(*mut CuMipmappedArray, CuExternalMemory, *const CudaExternalMemoryMipmappedArrayDesc) -> CuResult,
+    cu_import_external_memory: unsafe extern "C" fn(
+        *mut CuExternalMemory,
+        *const CudaExternalMemoryHandleDesc,
+    ) -> CuResult,
+    cu_get_mapped_mipmapped_array: unsafe extern "C" fn(
+        *mut CuMipmappedArray,
+        CuExternalMemory,
+        *const CudaExternalMemoryMipmappedArrayDesc,
+    ) -> CuResult,
     cu_mipmapped_array_get_level:
         unsafe extern "C" fn(*mut CuArray, CuMipmappedArray, u32) -> CuResult,
     cu_destroy_external_memory: unsafe extern "C" fn(CuExternalMemory) -> CuResult,
@@ -209,8 +214,7 @@ impl CudaImportFns {
             }
             if lib.is_null() {
                 return Err(InteropError::Other(
-                    "NVDEC import: libcuda.so.1 not loadable (no NVIDIA driver on this box)"
-                        .into(),
+                    "NVDEC import: libcuda.so.1 not loadable (no NVIDIA driver on this box)".into(),
                 ));
             }
             macro_rules! sym {
@@ -232,7 +236,9 @@ impl CudaImportFns {
                 cu_get_mapped_mipmapped_array: std::mem::transmute(sym!(
                     c"cuExternalMemoryGetMappedMipmappedArray"
                 )),
-                cu_mipmapped_array_get_level: std::mem::transmute(sym!(c"cuMipmappedArrayGetLevel")),
+                cu_mipmapped_array_get_level: std::mem::transmute(sym!(
+                    c"cuMipmappedArrayGetLevel"
+                )),
                 cu_destroy_external_memory: std::mem::transmute(sym!(c"cuDestroyExternalMemory")),
                 cu_err_name: std::mem::transmute(sym!(c"cuGetErrorName")),
                 cu_err_string: std::mem::transmute(sym!(c"cuGetErrorString")),
@@ -353,7 +359,11 @@ fn create_exportable_image(
     let image_ci = vk::ImageCreateInfo::default()
         .image_type(vk::ImageType::TYPE_2D)
         .format(vk_format)
-        .extent(vk::Extent3D { width, height, depth: 1 })
+        .extent(vk::Extent3D {
+            width,
+            height,
+            depth: 1,
+        })
         .mip_levels(1)
         .array_layers(1)
         .samples(vk::SampleCountFlags::TYPE_1)
@@ -369,7 +379,12 @@ fn create_exportable_image(
         d.create_image(&image_ci, None)
             .map_err(|e| InteropError::VkExternalMemory(format!("exportable vkCreateImage: {e}")))?
     };
-    let mut guard = ExportGuard { device: d, image: Some(image), memory: None, fd: None };
+    let mut guard = ExportGuard {
+        device: d,
+        image: Some(image),
+        memory: None,
+        fd: None,
+    };
 
     let mem_req = unsafe { d.get_image_memory_requirements(image) };
     let mem_type = {
@@ -428,7 +443,11 @@ fn create_exportable_image(
         guard.fd.take().expect("set above"),
     );
     std::mem::forget(guard);
-    Ok(ExportableImage { image, memory, export_fd: fd })
+    Ok(ExportableImage {
+        image,
+        memory,
+        export_fd: fd,
+    })
 }
 
 /// Tier-0 import core with explicit decode-provided layout.
@@ -474,14 +493,17 @@ pub fn import_nvdec_to_vulkan_with_layout(
 
     // ── Vulkan: exportable image + fd ─────────────────────────────────────
     let export = create_exportable_image(device, frame.width, frame.height, vk_format, row_bytes)?;
-    let total_size = (row_bytes as u64) * (frame.height as u64)
-        + (row_bytes as u64) * (frame.height as u64 / 2);
+    let total_size =
+        (row_bytes as u64) * (frame.height as u64) + (row_bytes as u64) * (frame.height as u64 / 2);
     // dup: CUDA consumes the imported fd (mpv `:111-112`); the original
     // rides into the `VulkanFrame` below.
     // SAFETY: `export.export_fd` is a live owned fd.
-    let dup_fd = unsafe { libc::dup(std::os::unix::io::AsFd::as_fd(&export.export_fd).as_raw_fd()) };
+    let dup_fd =
+        unsafe { libc::dup(std::os::unix::io::AsFd::as_fd(&export.export_fd).as_raw_fd()) };
     if dup_fd < 0 {
-        return Err(InteropError::Other("NVDEC import: dup(export fd) failed".into()));
+        return Err(InteropError::Other(
+            "NVDEC import: dup(export fd) failed".into(),
+        ));
     }
     // SAFETY: `dup` returned a fresh owned fd.
     let dup_owned = unsafe { std::os::unix::io::OwnedFd::from_raw_fd(dup_fd) };
@@ -707,9 +729,9 @@ fn validate_import_layout(
                 .into(),
         ));
     }
-    let row_bytes = (width as usize).checked_mul(bpp).ok_or_else(|| {
-        InteropError::Other("NVDEC import: width*bpp overflow".into())
-    })?;
+    let row_bytes = (width as usize)
+        .checked_mul(bpp)
+        .ok_or_else(|| InteropError::Other("NVDEC import: width*bpp overflow".into()))?;
     for plane in 0..2 {
         if layout.src_pitches[plane] < row_bytes {
             return Err(InteropError::Other(format!(
@@ -1791,8 +1813,7 @@ mod nvdec_readback_tests {
             cuda_context: None,
             ..nv12_layout(1, [12, 12])
         };
-        let err =
-            readback_nvdec_with_source(&frame, &no_ctx, &mock).expect_err("no ctx");
+        let err = readback_nvdec_with_source(&frame, &no_ctx, &mock).expect_err("no ctx");
         assert!(matches!(err, InteropError::Other(_)), "{err}");
         assert!(err.to_string().contains("context"), "msg: {err}");
         assert_eq!(mock.calls.get(), 0, "driver must never run on bad input");
@@ -1914,9 +1935,15 @@ mod nvdec_import_tests {
         // (max alignment 8 — the C struct has the same size).
         assert_eq!(std::mem::size_of::<CudaExternalMemoryHandleDesc>(), 104);
         assert_eq!(std::mem::offset_of!(CudaExternalMemoryHandleDesc, ty), 0);
-        assert_eq!(std::mem::offset_of!(CudaExternalMemoryHandleDesc, handle), 8);
+        assert_eq!(
+            std::mem::offset_of!(CudaExternalMemoryHandleDesc, handle),
+            8
+        );
         assert_eq!(std::mem::offset_of!(CudaExternalMemoryHandleDesc, size), 24);
-        assert_eq!(std::mem::offset_of!(CudaExternalMemoryHandleDesc, flags), 32);
+        assert_eq!(
+            std::mem::offset_of!(CudaExternalMemoryHandleDesc, flags),
+            32
+        );
         // `CUDA_ARRAY3D_DESCRIPTOR`: 3 x size_t (24) + 3 x u32 (12) = 36,
         // tail-padded to 40 (max alignment 8 — same in C).
         assert_eq!(std::mem::size_of::<CudaArray3dDesc>(), 40);
@@ -1956,13 +1983,25 @@ mod nvdec_import_tests {
     fn import_layout_accepts_nv12_p010() {
         let v = validate_import_layout(8, 4, 0x1000, &import_layout(0x2000, [8, 8]))
             .expect("nv12 compact");
-        assert_eq!(v, ValidatedImportLayout { bpp: 1, row_bytes: 8 });
+        assert_eq!(
+            v,
+            ValidatedImportLayout {
+                bpp: 1,
+                row_bytes: 8
+            }
+        );
         let p010 = NvdecReadbackLayout {
             pix_fmt: CpuFrame::PIX_FMT_P010,
             ..import_layout(0x2000, [16, 16])
         };
         let v = validate_import_layout(8, 4, 0x1000, &p010).expect("p010 compact");
-        assert_eq!(v, ValidatedImportLayout { bpp: 2, row_bytes: 16 });
+        assert_eq!(
+            v,
+            ValidatedImportLayout {
+                bpp: 2,
+                row_bytes: 16
+            }
+        );
         // Padded device pitches pass (never assumed equal to content width).
         let v = validate_import_layout(1920, 1080, 0x1000, &import_layout(0x2000, [2048, 2048]))
             .expect("padded");
@@ -1975,21 +2014,30 @@ mod nvdec_import_tests {
         // Dims gate first (UnsupportedFormat → Tier 2).
         for (w, h) in [(0, 4), (8, 0), (7, 4), (8, 5)] {
             let err = validate_import_layout(w, h, 0x1000, &good).expect_err("dims");
-            assert!(matches!(err, InteropError::UnsupportedFormat(_)), "{w}x{h}: {err}");
+            assert!(
+                matches!(err, InteropError::UnsupportedFormat(_)),
+                "{w}x{h}: {err}"
+            );
         }
         // Format gate (UnsupportedFormat → Tier 2).
-        let bad_fmt = NvdecReadbackLayout { pix_fmt: 999, ..good };
+        let bad_fmt = NvdecReadbackLayout {
+            pix_fmt: 999,
+            ..good
+        };
         let err = validate_import_layout(8, 4, 0x1000, &bad_fmt).expect_err("fmt");
         assert!(matches!(err, InteropError::UnsupportedFormat(_)), "{err}");
         // Null device pointers fail closed (Other — never hand null to CUDA).
         let err = validate_import_layout(8, 4, 0, &good).expect_err("null luma");
         assert!(matches!(err, InteropError::Other(_)), "{err}");
         assert!(err.to_string().contains("null"), "msg: {err}");
-        let err =
-            validate_import_layout(8, 4, 0x1000, &import_layout(0, [8, 8])).expect_err("null chroma");
+        let err = validate_import_layout(8, 4, 0x1000, &import_layout(0, [8, 8]))
+            .expect_err("null chroma");
         assert!(matches!(err, InteropError::Other(_)), "{err}");
         // Missing context fails closed before any driver call.
-        let no_ctx = NvdecReadbackLayout { cuda_context: None, ..good };
+        let no_ctx = NvdecReadbackLayout {
+            cuda_context: None,
+            ..good
+        };
         let err = validate_import_layout(8, 4, 0x1000, &no_ctx).expect_err("no ctx");
         assert!(matches!(err, InteropError::Other(_)), "{err}");
         assert!(err.to_string().contains("context"), "msg: {err}");
@@ -2014,8 +2062,15 @@ mod nvdec_import_tests {
     fn stub_import_entries_report_not_built() {
         use engine_decode::hw_frame::ColorMetadata;
         let frame = HwFrame::new(
-            HwSurfaceHandle::Nvdec { cu_device_ptr: 0x1000 },
-            0, 0, 8, 4, 0, ColorMetadata::default(),
+            HwSurfaceHandle::Nvdec {
+                cu_device_ptr: 0x1000,
+            },
+            0,
+            0,
+            8,
+            4,
+            0,
+            ColorMetadata::default(),
         );
         // SAFETY: stub returns `NotBuilt` before touching `device`.
         let device: &VulkanDevice =

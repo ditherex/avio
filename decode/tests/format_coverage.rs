@@ -114,7 +114,12 @@ fn generate(dir: &PathBuf, fx: &Fixture) -> Result<(), String> {
     let out = dir.join(format!("{}.{}", fx.name, fx.container));
     let status = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y"])
-        .args(["-f", "lavfi", "-i", "testsrc=size=160x120:rate=10:duration=1"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x120:rate=10:duration=1",
+        ])
         .args(["-c:v", fx.encoder, "-pix_fmt", "yuv420p"])
         .args(fx.extra_args)
         .arg(out.to_str().unwrap())
@@ -182,7 +187,10 @@ fn decodes_and_seeks_every_available_codec() {
     for fx in FIXTURES {
         let name = fx.name;
         if !encoders.iter().any(|e| e == fx.encoder) {
-            eprintln!("SKIP {name:<10} encoder '{}' not built into this ffmpeg", fx.encoder);
+            eprintln!(
+                "SKIP {name:<10} encoder '{}' not built into this ffmpeg",
+                fx.encoder
+            );
             continue;
         }
 
@@ -206,17 +214,11 @@ fn decodes_and_seeks_every_available_codec() {
         };
 
         // 1s at 10fps → ~10 frames; allow slack for encoder delay/drop.
-        assert!(
-            count >= 8,
-            "{name}: expected ~10 frames, decoded {count}"
-        );
+        assert!(count >= 8, "{name}: expected ~10 frames, decoded {count}");
         // PTS monotonic non-decreasing and within the clip duration.
         let mut prev = i64::MIN;
         for p in &pts {
-            assert!(
-                *p >= prev,
-                "{name}: PTS not monotonic ({prev} → {p})"
-            );
+            assert!(*p >= prev, "{name}: PTS not monotonic ({prev} → {p})");
             prev = *p;
         }
         assert!(
@@ -282,11 +284,25 @@ fn video_decoder_skips_audio_packets() {
 
     let status = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y"])
-        .args(["-f", "lavfi", "-i", "testsrc=size=160x120:rate=10:duration=1"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x120:rate=10:duration=1",
+        ])
         .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=1"])
         .args([
-            "-c:v", "libx264", "-preset", "veryfast", "-bf", "0", "-g", "5",
-            "-c:a", "aac", "-shortest",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-bf",
+            "0",
+            "-g",
+            "5",
+            "-c:a",
+            "aac",
+            "-shortest",
         ])
         .arg(path.to_str().unwrap())
         .output()

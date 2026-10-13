@@ -82,9 +82,7 @@ impl<T: TimedChunk> PtsQueue<T> {
             }
         }
         // Slow path: binary-search the insert position.
-        let insert_at = self
-            .items
-            .partition_point(|it| it.pts_us() <= pts);
+        let insert_at = self.items.partition_point(|it| it.pts_us() <= pts);
         self.items.insert(insert_at, chunk);
     }
 
@@ -281,8 +279,7 @@ impl AvSync {
         if (target - now).abs() <= SYNC_TOLERANCE_US {
             return;
         }
-        self.clock
-            .seek(Duration::from_micros(target.max(0) as u64));
+        self.clock.seek(Duration::from_micros(target.max(0) as u64));
     }
 
     /// Buffered audio (seconds) in the sink.

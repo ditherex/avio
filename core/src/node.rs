@@ -172,7 +172,10 @@ impl std::fmt::Display for NodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::TooDeep { depth, limit } => {
-                write!(f, "node nesting too deep: depth {depth} exceeds limit {limit}")
+                write!(
+                    f,
+                    "node nesting too deep: depth {depth} exceeds limit {limit}"
+                )
             }
             Self::TypeMismatch { expected, found } => {
                 write!(f, "node type mismatch: expected {expected}, found {found}")
@@ -497,11 +500,17 @@ pub fn tracks_to_node(tracks: &[TrackInfo]) -> EngineNode {
             ),
             (
                 "codec".to_owned(),
-                t.codec.clone().map(EngineNode::String).unwrap_or(EngineNode::Null),
+                t.codec
+                    .clone()
+                    .map(EngineNode::String)
+                    .unwrap_or(EngineNode::Null),
             ),
             (
                 "lang".to_owned(),
-                t.lang.clone().map(EngineNode::String).unwrap_or(EngineNode::Null),
+                t.lang
+                    .clone()
+                    .map(EngineNode::String)
+                    .unwrap_or(EngineNode::Null),
             ),
         ])
     }))
@@ -654,7 +663,10 @@ pub fn event_to_node(event: &EngineEvent) -> EngineNode {
             NODE_KEY_EVENT.to_owned(),
             EngineNode::String(event_node_name(event).to_owned()),
         ),
-        (NODE_KEY_EVENT_ID.to_owned(), EngineNode::Int64(event_node_id(event))),
+        (
+            NODE_KEY_EVENT_ID.to_owned(),
+            EngineNode::Int64(event_node_id(event)),
+        ),
     ];
     match event {
         EngineEvent::FileLoaded {
@@ -687,10 +699,7 @@ pub fn event_to_node(event: &EngineEvent) -> EngineNode {
             pairs.push(("message".to_owned(), EngineNode::String(message.clone())));
         }
         EngineEvent::PropertyChanged { id, kind, value } => {
-            pairs.push((
-                "reply-userdata".to_owned(),
-                EngineNode::Int64(*id as i64),
-            ));
+            pairs.push(("reply-userdata".to_owned(), EngineNode::Int64(*id as i64)));
             pairs.push((
                 "name".to_owned(),
                 EngineNode::String(property_node_name(*kind).to_owned()),
@@ -699,10 +708,7 @@ pub fn event_to_node(event: &EngineEvent) -> EngineNode {
         }
         EngineEvent::VideoReconfig { width, height } => {
             pairs.push(("width".to_owned(), EngineNode::Int64(i64::from(*width))));
-            pairs.push((
-                "height".to_owned(),
-                EngineNode::Int64(i64::from(*height)),
-            ));
+            pairs.push(("height".to_owned(), EngineNode::Int64(i64::from(*height))));
         }
         EngineEvent::LogMessage(msg) => {
             pairs.push(("prefix".to_owned(), EngineNode::String(msg.prefix.clone())));
@@ -718,10 +724,7 @@ pub fn event_to_node(event: &EngineEvent) -> EngineNode {
         }
         EngineEvent::Hook { name, id, userdata } => {
             pairs.push(("name".to_owned(), EngineNode::String(name.clone())));
-            pairs.push((
-                "hook-id".to_owned(),
-                EngineNode::Int64(*id as i64),
-            ));
+            pairs.push(("hook-id".to_owned(), EngineNode::Int64(*id as i64)));
             pairs.push((
                 "reply-userdata".to_owned(),
                 EngineNode::Int64(*userdata as i64),
@@ -860,10 +863,8 @@ mod tests {
         assert_eq!(deep_array(1).depth(), 1);
         assert_eq!(deep_array(5).depth(), 5);
         // Mixed: map → array → scalar = 2.
-        let mixed = EngineNode::map([(
-            "k".to_owned(),
-            EngineNode::array([EngineNode::Flag(true)]),
-        )]);
+        let mixed =
+            EngineNode::map([("k".to_owned(), EngineNode::array([EngineNode::Flag(true)]))]);
         assert_eq!(mixed.depth(), 2);
         // Siblings take the max, not the sum.
         let wide = EngineNode::array([deep_array(3), deep_array(1), EngineNode::Null]);
@@ -873,7 +874,9 @@ mod tests {
     #[test]
     fn depth_cap_rejects_hostile_nesting() {
         assert!(deep_array(0).check_depth(MAX_NODE_DEPTH).is_ok());
-        assert!(deep_array(MAX_NODE_DEPTH).check_depth(MAX_NODE_DEPTH).is_ok());
+        assert!(deep_array(MAX_NODE_DEPTH)
+            .check_depth(MAX_NODE_DEPTH)
+            .is_ok());
         let hostile = deep_array(MAX_NODE_DEPTH + 1);
         assert_eq!(
             hostile.check_depth(MAX_NODE_DEPTH),
@@ -915,10 +918,7 @@ mod tests {
                 PropertyValue::String(text.to_owned())
             );
             let wrapped = EngineNode::array([EngineNode::String(text.to_owned())]);
-            assert_eq!(
-                wrapped.get(0),
-                Some(&EngineNode::String(text.to_owned()))
-            );
+            assert_eq!(wrapped.get(0), Some(&EngineNode::String(text.to_owned())));
         }
     }
 
@@ -1024,7 +1024,9 @@ mod tests {
             "get-property-reply",
             "get-property-reply",
         ];
-        let ids = [1i64, 2, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 18];
+        let ids = [
+            1i64, 2, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 18,
+        ];
         for (event, (want_name, want_id)) in events.iter().zip(names.iter().zip(ids.iter())) {
             let node = event_to_node(event);
             assert!(
@@ -1035,7 +1037,10 @@ mod tests {
                 node.find(NODE_KEY_EVENT),
                 Some(&EngineNode::String((*want_name).to_owned()))
             );
-            assert_eq!(node.find(NODE_KEY_EVENT_ID), Some(&EngineNode::Int64(*want_id)));
+            assert_eq!(
+                node.find(NODE_KEY_EVENT_ID),
+                Some(&EngineNode::Int64(*want_id))
+            );
         }
     }
 
@@ -1063,7 +1068,10 @@ mod tests {
         assert_eq!(seek.find("position"), Some(&EngineNode::Double(3.0)));
 
         let warn = event_to_node(&EngineEvent::Warning("w".to_owned()));
-        assert_eq!(warn.find("message"), Some(&EngineNode::String("w".to_owned())));
+        assert_eq!(
+            warn.find("message"),
+            Some(&EngineNode::String("w".to_owned()))
+        );
 
         let prop = event_to_node(&EngineEvent::PropertyChanged {
             id: 9,
@@ -1161,13 +1169,11 @@ mod tests {
         assert_eq!(get_err.find("error"), Some(&EngineNode::Int64(-5)));
 
         // Log-message carries its mpv_event_log_message shape.
-        let log = event_to_node(&EngineEvent::LogMessage(
-            crate::log::LogMessage::new(
-                "demux",
-                crate::log::LogLevel::Error,
-                "boom\n",
-            ),
-        ));
+        let log = event_to_node(&EngineEvent::LogMessage(crate::log::LogMessage::new(
+            "demux",
+            crate::log::LogLevel::Error,
+            "boom\n",
+        )));
         assert_eq!(log.find("id"), Some(&EngineNode::Int64(15)));
         assert_eq!(
             log.find("prefix"),
@@ -1292,7 +1298,10 @@ mod tests {
         assert_eq!(first.find("time-end"), Some(&EngineNode::Double(60.0)));
         // Missing title ⇒ "" (mpv property-layer fallback); unknown end ⇒ null.
         let second = node.get(1).expect("second chapter");
-        assert_eq!(second.find("title"), Some(&EngineNode::String(String::new())));
+        assert_eq!(
+            second.find("title"),
+            Some(&EngineNode::String(String::new()))
+        );
         assert_eq!(second.find("time"), Some(&EngineNode::Double(60.0)));
         assert_eq!(second.find("time-end"), Some(&EngineNode::Null));
     }
@@ -1339,7 +1348,10 @@ mod tests {
         );
         let sub = node.get(2).expect("subtitle track");
         // mpv spells the subtitle type "sub".
-        assert_eq!(sub.find("type"), Some(&EngineNode::String("sub".to_owned())));
+        assert_eq!(
+            sub.find("type"),
+            Some(&EngineNode::String("sub".to_owned()))
+        );
         assert_eq!(sub.find("codec"), Some(&EngineNode::Null));
     }
 
@@ -1364,13 +1376,15 @@ mod tests {
     #[test]
     fn error_display_is_human_readable() {
         assert_eq!(
-            NodeError::TooDeep { depth: 65, limit: 64 }.to_string(),
+            NodeError::TooDeep {
+                depth: 65,
+                limit: 64
+            }
+            .to_string(),
             "node nesting too deep: depth 65 exceeds limit 64"
         );
-        assert!(
-            NodeError::Int64OutOfRange(1i64 << 53)
-                .to_string()
-                .contains("not exactly representable")
-        );
+        assert!(NodeError::Int64OutOfRange(1i64 << 53)
+            .to_string()
+            .contains("not exactly representable"));
     }
 }

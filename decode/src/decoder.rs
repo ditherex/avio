@@ -20,19 +20,19 @@
 //!   `get_format_hwdec`, `filter_output_func`
 //! * `video/vaapi.c` — `va_initialize`, `va_get_colorspace_flag`
 
+#[cfg(feature = "ffmpeg")]
+use crate::hw_frame::color_metadata_from_av_frame;
+#[cfg(feature = "ffmpeg")]
+use crate::hw_frame::CpuFrame;
+#[cfg(feature = "ffmpeg")]
+use crate::hw_frame::{crop_from_av_frame, orientation_from_av_frame};
 use crate::{
     demux::Demuxer,
     hw_accel::HwDeviceCtx,
     hw_frame::{HwFrame, HwSurfaceHandle, NvdecFrameLayout},
     DecodeError, HwAccelKind,
 };
-#[cfg(feature = "ffmpeg")]
-use crate::hw_frame::CpuFrame;
 use engine_core::protocols::ByteSource;
-#[cfg(feature = "ffmpeg")]
-use crate::hw_frame::color_metadata_from_av_frame;
-#[cfg(feature = "ffmpeg")]
-use crate::hw_frame::{crop_from_av_frame, orientation_from_av_frame};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -153,9 +153,7 @@ pub fn hw_frames_pool_size(
     if codec_initial == 0 {
         return 0;
     }
-    codec_initial
-        + hw_extra_frames(decode_channel_depth, output_queue_depth, max_embedder_held)
-        - 1
+    codec_initial + hw_extra_frames(decode_channel_depth, output_queue_depth, max_embedder_held) - 1
 }
 
 /// Extra surfaces beyond libavcodec's included one, floored at mpv's default.
@@ -418,7 +416,9 @@ unsafe extern "C" fn get_format_d3d11(
 /// pool is sized for decoder reference frames plus frames in flight; returns
 /// `Err` (with `frames_ctx` already released) on any failure.
 #[cfg(feature = "ffmpeg")]
-unsafe fn setup_d3d11_frames(avctx: *mut ffmpeg_sys_next::AVCodecContext) -> Result<(), &'static str> {
+unsafe fn setup_d3d11_frames(
+    avctx: *mut ffmpeg_sys_next::AVCodecContext,
+) -> Result<(), &'static str> {
     use crate::hw_accel::{AvD3D11VAFramesContext, D3D11_BIND_SHADER_RESOURCE_U32};
     use ffmpeg_sys_next::*;
 
@@ -535,9 +535,7 @@ fn offer_contains(
 /// Returns null when the context or its `GetFormatCtx` is missing; the
 /// setter below stores nothing then (the fallback path still warns).
 #[cfg(feature = "ffmpeg")]
-fn hwdec_failed_slot(
-    avctx: *mut ffmpeg_sys_next::AVCodecContext,
-) -> *const AtomicBool {
+fn hwdec_failed_slot(avctx: *mut ffmpeg_sys_next::AVCodecContext) -> *const AtomicBool {
     if avctx.is_null() {
         return std::ptr::null();
     }
@@ -593,7 +591,8 @@ unsafe fn setup_generic_hw_frames(
         }
 
         let mut frames_ctx: *mut AVBufferRef = std::ptr::null_mut();
-        let ret = avcodec_get_hw_frames_parameters(avctx, gfc.hw_device_ctx, hw_fmt, &mut frames_ctx);
+        let ret =
+            avcodec_get_hw_frames_parameters(avctx, gfc.hw_device_ctx, hw_fmt, &mut frames_ctx);
         if ret < 0 || frames_ctx.is_null() {
             return Err("avcodec_get_hw_frames_parameters failed");
         }
@@ -679,9 +678,7 @@ unsafe extern "C" fn get_format_videotoolbox(
     let offered = offer_contains(pix_fmts, AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX);
     if offered {
         // SAFETY: `avctx` is the live codec context FFmpeg called us with.
-        match unsafe {
-            setup_generic_hw_frames(avctx, AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX)
-        } {
+        match unsafe { setup_generic_hw_frames(avctx, AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX) } {
             Ok(()) => return AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX,
             Err(msg) => {
                 tracing::warn!(
@@ -733,9 +730,7 @@ unsafe extern "C" fn get_format_mediacodec(
     let offered = offer_contains(pix_fmts, AVPixelFormat::AV_PIX_FMT_MEDIACODEC);
     if offered {
         // SAFETY: `avctx` is the live codec context FFmpeg called us with.
-        match unsafe {
-            setup_generic_hw_frames(avctx, AVPixelFormat::AV_PIX_FMT_MEDIACODEC)
-        } {
+        match unsafe { setup_generic_hw_frames(avctx, AVPixelFormat::AV_PIX_FMT_MEDIACODEC) } {
             Ok(()) => return AVPixelFormat::AV_PIX_FMT_MEDIACODEC,
             Err(msg) => {
                 tracing::warn!(
@@ -790,9 +785,7 @@ unsafe extern "C" fn get_format_vdpau(
     let offered = offer_contains(pix_fmts, AVPixelFormat::AV_PIX_FMT_VDPAU);
     if offered {
         // SAFETY: `avctx` is the live codec context FFmpeg called us with.
-        match unsafe {
-            setup_generic_hw_frames(avctx, AVPixelFormat::AV_PIX_FMT_VDPAU)
-        } {
+        match unsafe { setup_generic_hw_frames(avctx, AVPixelFormat::AV_PIX_FMT_VDPAU) } {
             Ok(()) => return AVPixelFormat::AV_PIX_FMT_VDPAU,
             Err(msg) => {
                 tracing::warn!(
@@ -807,9 +800,7 @@ unsafe extern "C" fn get_format_vdpau(
     if offered {
         tracing::warn!("VDPAU offered but unusable; software fallback (hwdec_failed)");
     } else {
-        tracing::warn!(
-            "AV_PIX_FMT_VDPAU not offered by decoder; software fallback (hwdec_failed)"
-        );
+        tracing::warn!("AV_PIX_FMT_VDPAU not offered by decoder; software fallback (hwdec_failed)");
     }
     unsafe { avcodec_default_get_format(avctx, pix_fmts) }
 }
@@ -2298,9 +2289,8 @@ mod cpu_frame_materialise_tests {
         let w = 64u32;
         let h = 48u32;
         // SAFETY: `frame` is immediately moved into an `AvFrameGuard`.
-        let frame = unsafe {
-            synthetic_av_frame(AVPixelFormat::AV_PIX_FMT_P010LE, w as i32, h as i32, 2)
-        };
+        let frame =
+            unsafe { synthetic_av_frame(AVPixelFormat::AV_PIX_FMT_P010LE, w as i32, h as i32, 2) };
         let cpu =
             materialise_from_raw(frame, CpuFrame::PIX_FMT_P010, w, h).expect("P010 materialise");
         assert_eq!((cpu.width, cpu.height), (w, h));
@@ -2330,8 +2320,13 @@ mod cpu_frame_materialise_tests {
             0,
             ColorMetadata::default(),
         );
-        let err = hw.to_cpu_frame().expect_err("Vaapi handle must be rejected");
-        assert!(err.to_string().contains("Software"), "unexpected error: {err}");
+        let err = hw
+            .to_cpu_frame()
+            .expect_err("Vaapi handle must be rejected");
+        assert!(
+            err.to_string().contains("Software"),
+            "unexpected error: {err}"
+        );
     }
 
     /// Directory for generated fixtures: workspace `target/` (gitignored,
@@ -2731,8 +2726,14 @@ mod negotiation_tests {
     #[test]
     fn offer_scan_matrix() {
         let cuda_only = offered(&[AVPixelFormat::AV_PIX_FMT_CUDA]);
-        assert!(offer_contains(cuda_only.as_ptr(), AVPixelFormat::AV_PIX_FMT_CUDA));
-        assert!(!offer_contains(cuda_only.as_ptr(), AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX));
+        assert!(offer_contains(
+            cuda_only.as_ptr(),
+            AVPixelFormat::AV_PIX_FMT_CUDA
+        ));
+        assert!(!offer_contains(
+            cuda_only.as_ptr(),
+            AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX
+        ));
 
         // Wanted format mid-list still matches (scan walks to NONE).
         let mixed = offered(&[
@@ -2740,12 +2741,21 @@ mod negotiation_tests {
             AVPixelFormat::AV_PIX_FMT_CUDA,
             AVPixelFormat::AV_PIX_FMT_NV12,
         ]);
-        assert!(offer_contains(mixed.as_ptr(), AVPixelFormat::AV_PIX_FMT_CUDA));
-        assert!(!offer_contains(mixed.as_ptr(), AVPixelFormat::AV_PIX_FMT_VAAPI));
+        assert!(offer_contains(
+            mixed.as_ptr(),
+            AVPixelFormat::AV_PIX_FMT_CUDA
+        ));
+        assert!(!offer_contains(
+            mixed.as_ptr(),
+            AVPixelFormat::AV_PIX_FMT_VAAPI
+        ));
 
         // Empty list and null list never match, never trap.
         let empty = offered(&[]);
-        assert!(!offer_contains(empty.as_ptr(), AVPixelFormat::AV_PIX_FMT_CUDA));
+        assert!(!offer_contains(
+            empty.as_ptr(),
+            AVPixelFormat::AV_PIX_FMT_CUDA
+        ));
         assert!(!offer_contains(
             std::ptr::null(),
             AVPixelFormat::AV_PIX_FMT_CUDA
@@ -2817,7 +2827,9 @@ mod negotiation_tests {
         }
 
         fn failed(&self) -> bool {
-            self.gfc.hwdec_failed.load(std::sync::atomic::Ordering::SeqCst)
+            self.gfc
+                .hwdec_failed
+                .load(std::sync::atomic::Ordering::SeqCst)
         }
     }
 
@@ -2843,7 +2855,10 @@ mod negotiation_tests {
     #[test]
     fn cuda_offered_without_device_falls_back_loud() {
         let h = GateHarness::new();
-        let list = offered(&[AVPixelFormat::AV_PIX_FMT_NV12, AVPixelFormat::AV_PIX_FMT_CUDA]);
+        let list = offered(&[
+            AVPixelFormat::AV_PIX_FMT_NV12,
+            AVPixelFormat::AV_PIX_FMT_CUDA,
+        ]);
         // SAFETY: live context + NONE-terminated list. `avctx` is non-null
         // so `avcodec_default_get_format` returns the first offer.
         let ret = unsafe { get_format_cuda(h.ctx, list.as_ptr()) };
@@ -2857,7 +2872,10 @@ mod negotiation_tests {
         let list = offered(&[AVPixelFormat::AV_PIX_FMT_NV12]);
         // SAFETY: live context + NONE-terminated list.
         let ret = unsafe { get_format_videotoolbox(h.ctx, list.as_ptr()) };
-        assert!(h.failed(), "missing VideoToolbox offer must set hwdec_failed");
+        assert!(
+            h.failed(),
+            "missing VideoToolbox offer must set hwdec_failed"
+        );
         assert_eq!(ret, AVPixelFormat::AV_PIX_FMT_NV12);
     }
 
@@ -2870,7 +2888,10 @@ mod negotiation_tests {
         ]);
         // SAFETY: live context + NONE-terminated list.
         let ret = unsafe { get_format_videotoolbox(h.ctx, list.as_ptr()) };
-        assert!(h.failed(), "unusable VideoToolbox device must set hwdec_failed");
+        assert!(
+            h.failed(),
+            "unusable VideoToolbox device must set hwdec_failed"
+        );
         assert_eq!(ret, AVPixelFormat::AV_PIX_FMT_NV12);
     }
 
@@ -2885,13 +2906,19 @@ mod negotiation_tests {
     fn hwaccel_flag_marks_hw_formats_only() {
         // Claimed-by-arm formats stay flagged (the gate must not reject
         // what the arms select).
-        assert!(hwaccel_format_flagged(AVPixelFormat::AV_PIX_FMT_CUDA as i32));
+        assert!(hwaccel_format_flagged(
+            AVPixelFormat::AV_PIX_FMT_CUDA as i32
+        ));
         assert!(hwaccel_format_flagged(
             AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX as i32
         ));
-        assert!(hwaccel_format_flagged(AVPixelFormat::AV_PIX_FMT_VAAPI as i32));
+        assert!(hwaccel_format_flagged(
+            AVPixelFormat::AV_PIX_FMT_VAAPI as i32
+        ));
         // Software formats pass through to the software arm.
-        assert!(!hwaccel_format_flagged(AVPixelFormat::AV_PIX_FMT_NV12 as i32));
+        assert!(!hwaccel_format_flagged(
+            AVPixelFormat::AV_PIX_FMT_NV12 as i32
+        ));
         assert!(!hwaccel_format_flagged(
             AVPixelFormat::AV_PIX_FMT_YUV420P as i32
         ));
@@ -2950,7 +2977,10 @@ mod negotiation_tests {
         // IS a claimed kind on Windows, so it returns its own specific
         // fail-closed error rather than the generic "no extraction arm".
         // It is asserted separately, per platform, below.
-        for (fmt, want) in [(AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX as i32, "VideoToolbox")] {
+        for (fmt, want) in [(
+            AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX as i32,
+            "VideoToolbox",
+        )] {
             // SAFETY: zeroed bindgen struct, never passed to FFmpeg. Only
             // `format` is read before the gate rejects.
             let frame: ffmpeg_sys_next::AVFrame = unsafe { std::mem::zeroed() };
@@ -2996,7 +3026,10 @@ mod negotiation_tests {
             }
             // Geometry wiring: uncropped testsrc reports identity.
             assert_eq!(frame.crop, crate::hw_frame::CropRect::default());
-            assert_eq!(frame.orientation, crate::hw_frame::FrameOrientation::default());
+            assert_eq!(
+                frame.orientation,
+                crate::hw_frame::FrameOrientation::default()
+            );
             break;
         }
         assert!(saw_software, "fixture produced no frames");
@@ -3094,8 +3127,14 @@ mod mediacodec_negotiation_tests {
     #[test]
     fn offer_scan_claims_mediacodec_only() {
         let mc_only = offered(&[AVPixelFormat::AV_PIX_FMT_MEDIACODEC]);
-        assert!(offer_contains(mc_only.as_ptr(), AVPixelFormat::AV_PIX_FMT_MEDIACODEC));
-        assert!(!offer_contains(mc_only.as_ptr(), AVPixelFormat::AV_PIX_FMT_CUDA));
+        assert!(offer_contains(
+            mc_only.as_ptr(),
+            AVPixelFormat::AV_PIX_FMT_MEDIACODEC
+        ));
+        assert!(!offer_contains(
+            mc_only.as_ptr(),
+            AVPixelFormat::AV_PIX_FMT_CUDA
+        ));
 
         // Wanted format mid-list still matches (scan walks to NONE).
         let mixed = offered(&[
@@ -3103,11 +3142,17 @@ mod mediacodec_negotiation_tests {
             AVPixelFormat::AV_PIX_FMT_MEDIACODEC,
             AVPixelFormat::AV_PIX_FMT_YUV420P,
         ]);
-        assert!(offer_contains(mixed.as_ptr(), AVPixelFormat::AV_PIX_FMT_MEDIACODEC));
+        assert!(offer_contains(
+            mixed.as_ptr(),
+            AVPixelFormat::AV_PIX_FMT_MEDIACODEC
+        ));
 
         // Empty and null lists never match, never trap.
         let empty = offered(&[]);
-        assert!(!offer_contains(empty.as_ptr(), AVPixelFormat::AV_PIX_FMT_MEDIACODEC));
+        assert!(!offer_contains(
+            empty.as_ptr(),
+            AVPixelFormat::AV_PIX_FMT_MEDIACODEC
+        ));
         assert!(!offer_contains(
             std::ptr::null(),
             AVPixelFormat::AV_PIX_FMT_MEDIACODEC
@@ -3187,7 +3232,9 @@ mod mediacodec_negotiation_tests {
         }
 
         fn failed(&self) -> bool {
-            self.gfc.hwdec_failed.load(std::sync::atomic::Ordering::SeqCst)
+            self.gfc
+                .hwdec_failed
+                .load(std::sync::atomic::Ordering::SeqCst)
         }
     }
 
@@ -3220,7 +3267,10 @@ mod mediacodec_negotiation_tests {
         // SAFETY: live context + NONE-terminated list. `avctx` is non-null
         // so `avcodec_default_get_format` returns the first offer.
         let ret = unsafe { get_format_mediacodec(h.ctx, list.as_ptr()) };
-        assert!(h.failed(), "unusable MediaCodec device must set hwdec_failed");
+        assert!(
+            h.failed(),
+            "unusable MediaCodec device must set hwdec_failed"
+        );
         assert_eq!(ret, AVPixelFormat::AV_PIX_FMT_NV12);
     }
 
@@ -3404,10 +3454,7 @@ mod vdpau_probe_tests {
     #[test]
     fn decode_kind_per_tier() {
         // The HW tier decodes with VDPAU; the ladder ends at software.
-        assert_eq!(
-            VdpauProbeTier::Readback.decode_kind(),
-            HwAccelKind::Vdpau
-        );
+        assert_eq!(VdpauProbeTier::Readback.decode_kind(), HwAccelKind::Vdpau);
         assert_eq!(
             VdpauProbeTier::Software.decode_kind(),
             HwAccelKind::Software
@@ -3448,8 +3495,14 @@ mod vdpau_negotiation_tests {
     #[test]
     fn offer_scan_claims_vdpau_only() {
         let vdpau_only = offered(&[AVPixelFormat::AV_PIX_FMT_VDPAU]);
-        assert!(offer_contains(vdpau_only.as_ptr(), AVPixelFormat::AV_PIX_FMT_VDPAU));
-        assert!(!offer_contains(vdpau_only.as_ptr(), AVPixelFormat::AV_PIX_FMT_CUDA));
+        assert!(offer_contains(
+            vdpau_only.as_ptr(),
+            AVPixelFormat::AV_PIX_FMT_VDPAU
+        ));
+        assert!(!offer_contains(
+            vdpau_only.as_ptr(),
+            AVPixelFormat::AV_PIX_FMT_CUDA
+        ));
 
         // Wanted format mid-list still matches (scan walks to NONE).
         let mixed = offered(&[
@@ -3457,11 +3510,17 @@ mod vdpau_negotiation_tests {
             AVPixelFormat::AV_PIX_FMT_VDPAU,
             AVPixelFormat::AV_PIX_FMT_YUV420P,
         ]);
-        assert!(offer_contains(mixed.as_ptr(), AVPixelFormat::AV_PIX_FMT_VDPAU));
+        assert!(offer_contains(
+            mixed.as_ptr(),
+            AVPixelFormat::AV_PIX_FMT_VDPAU
+        ));
 
         // Empty and null lists never match, never trap.
         let empty = offered(&[]);
-        assert!(!offer_contains(empty.as_ptr(), AVPixelFormat::AV_PIX_FMT_VDPAU));
+        assert!(!offer_contains(
+            empty.as_ptr(),
+            AVPixelFormat::AV_PIX_FMT_VDPAU
+        ));
         assert!(!offer_contains(
             std::ptr::null(),
             AVPixelFormat::AV_PIX_FMT_VDPAU
@@ -3545,7 +3604,9 @@ mod vdpau_negotiation_tests {
         }
 
         fn failed(&self) -> bool {
-            self.gfc.hwdec_failed.load(std::sync::atomic::Ordering::SeqCst)
+            self.gfc
+                .hwdec_failed
+                .load(std::sync::atomic::Ordering::SeqCst)
         }
     }
 
@@ -3648,8 +3709,7 @@ mod vdpau_negotiation_tests {
         // Same input; on a non-Linux build the arm fails closed before the
         // null check, with the verdict-cited message rather than a Linux one.
         let frame = synthetic_vdpau_frame(0);
-        let err = vdpau_handle_from_frame(&frame)
-            .expect_err("VDPAU must fail closed off Linux");
+        let err = vdpau_handle_from_frame(&frame).expect_err("VDPAU must fail closed off Linux");
         let msg = err.to_string();
         assert!(
             msg.contains("non-Linux") && msg.contains("VDPAU"),
