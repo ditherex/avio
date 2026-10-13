@@ -17,6 +17,7 @@
 
 pub mod device;
 pub mod frame;
+pub mod upload;
 
 pub use device::MetalDevice;
 pub use frame::MetalFrame;
