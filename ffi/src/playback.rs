@@ -1476,7 +1476,7 @@ impl DecodeThread {
                     self.eof_reported = true;
                     // Don't end playback from here: EOF must be reported only
                     // after the *render* thread has presented the last frame
-                    // (mpv `STATUS_DRAINING` → `STATUS_EOF`, `video.c:1092-1121`).
+                    // (mpv `STATUS_DRAINING` → `STATUS_EOF`, `player/video.c:1092-1121`).
                     // Push a FIFO marker behind the final frame; the blocking
                     // send orders it after every decoded frame and is unblocked
                     // by the render thread draining on shutdown.
@@ -1950,8 +1950,8 @@ impl RenderThread {
     ///
     /// Mirrors mpv's EOF path: the video driver only signals EOF once the final
     /// frame has been drained (`STATUS_DRAINING` → `STATUS_EOF`,
-    /// `video.c:1092-1121`), and the last frame's duration is counted out
-    /// before playback ends (`video.c:1098-1100`). Pacing already waited out
+    /// `player/video.c:1092-1121`), and the last frame's duration is counted out
+    /// before playback ends (`player/video.c:1098-1100`). Pacing already waited out
     /// that final frame in `pace_frame`, so this is the point where `Ended` /
     /// `EndOfFile` may be surfaced. `Ended` keeps `can_seek`/`can_play` true so
     /// a seek after EOF resumes decoding (the decode thread is parked in
@@ -3230,7 +3230,7 @@ mod tests {
     }
 
     /// EOF must be surfaced by the *render* thread only after the final frame
-    /// was presented (mpv STATUS_DRAINING→STATUS_EOF, `video.c:1092-1121`),
+    /// was presented (mpv STATUS_DRAINING→STATUS_EOF, `player/video.c:1092-1121`),
     /// not when the decoder merely runs dry. With a running clock and frames
     /// spaced 0.4s apart, no EOF may appear before the last frame's PTS.
     #[test]

@@ -442,6 +442,14 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     taken on trust (D3D12 has no mpv oracle — marked box-gated in code).
     Merged-tree matrix: stub/baseline/nvdec-combo/all-targets/msvc-ffi
     0 errors, header ✓, headless 534/534, C 10/10. Only `main` remains.
+46. Cite leftovers applied (coordinator): video-audit D3 (`player/video.c`
+    prefix ×4) + staged lib.rs/docs/08/docs/09 refreshes from the cites
+    wave (cmd_stop `:6644`, time-pos `:573-586`, property table
+    `:4653–4888`, command table `:7566`, seek-reset `:420-422`, playlist
+    `:4723–4734`/`:4935–4936`; header regen doc-only). One bare
+    `video.c:107-110` (`reset_video_state`, playback.rs:1913) left
+    unverified — not inferred. docs/04:556/563 history prose left per
+    append-only convention.
 45. Audio-misc audit merged + findings applied (coordinator): `docs/34`
     landed; P2/P3 doc fixes applied after re-verification at the pin
     (`aocontrol` members, WASAPI `share_mode` shape, audio/decode home,

@@ -86,7 +86,7 @@ rationale: `04-decisions.md` (2026-10 ecosystem entry).
   `write(frame, pts)` and must buffer by PTS, not wall time.
 - Seek = `reset()` (clear device buffers) + `MediaClock.seek(target)`, exactly
   the pairing already used for video (`mp_seek` → `clear_audio_output_buffers`,
-  `playloop.c:402-403`).
+  `playloop.c:420-422`).
 
 ## 5. ABI additions (sketch — do not implement yet)
 

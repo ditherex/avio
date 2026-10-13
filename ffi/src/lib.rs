@@ -930,7 +930,7 @@ impl EngineCtx {
 
             "stop" => {
                 // Pause + seek to 0 (mpv `cmd_stop`: sets `stop_play = PT_STOP`,
-                // which flushes the queue and seeks to 0; `command.c:7556`).
+                // which flushes the queue and seeks to 0; `command.c:6644`).
                 self.do_pause();
                 self.do_seek(0.0)
             }
@@ -2546,7 +2546,7 @@ impl EngineCtx {
         }
 
         // New file → position 0, paused (mpv resets `playback_pts` on file load,
-        // `playloop.c:266`). Without this, a loaded-but-not-yet-played file would
+        // `playloop.c:253-285`). Without this, a loaded-but-not-yet-played file would
         // report the previous file's clock position.
         self.clock.reset();
 
@@ -2919,7 +2919,7 @@ pub unsafe extern "C" fn engine_seek(ctx: *mut EngineCtx, seconds: c_double) -> 
 
 /// Current playback position in seconds, or -1.0 if no file is loaded.
 ///
-/// Mirrors mpv's `time-pos` property (`get_playback_time`, `playloop.c:555-569`):
+/// Mirrors mpv's `time-pos` property (`get_playback_time`, `playloop.c:573-586`):
 /// while a seek is in flight the position reports the seek target (the clock was
 /// re-based by `engine_seek`), and the value is clamped to `[0, duration]`.
 /// A loaded-but-never-played file reports 0.0.
@@ -3157,7 +3157,7 @@ pub unsafe extern "C" fn engine_unobserve_property(ctx: *mut EngineCtx, id: u64)
 /// -100  out-of-range value, or null ctx
 ///
 /// mpv reference: `mpv_set_property`, `player/client.c:1311`;
-/// property table `player/command.c:4609–4693`.
+/// property table `player/command.c:4653–4888`.
 #[no_mangle]
 pub unsafe extern "C" fn engine_set_property(
     ctx: *mut EngineCtx,
@@ -3253,7 +3253,7 @@ pub unsafe extern "C" fn engine_del_property(
 /// Returns 0 on success, negative error code on failure.
 ///
 /// mpv reference: `mpv_command_string` → `mp_input_parse_cmd` →
-/// `run_command`; command table at `command.c:7485`.
+/// `run_command`; command table at `command.c:7566`.
 #[no_mangle]
 pub unsafe extern "C" fn engine_command(ctx: *mut EngineCtx, command: *const c_char) -> c_int {
     ffi_guard(ctx as *const EngineCtx, -100, || {

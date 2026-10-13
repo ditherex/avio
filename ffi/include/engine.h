@@ -985,7 +985,7 @@ int engine_seek(struct engine_ctx *ctx, double seconds);
 /**
  * Current playback position in seconds, or -1.0 if no file is loaded.
  *
- * Mirrors mpv's `time-pos` property (`get_playback_time`, `playloop.c:555-569`):
+ * Mirrors mpv's `time-pos` property (`get_playback_time`, `playloop.c:573-586`):
  * while a seek is in flight the position reports the seek target (the clock was
  * re-based by `engine_seek`), and the value is clamped to `[0, duration]`.
  * A loaded-but-never-played file reports 0.0.
@@ -1099,7 +1099,7 @@ int engine_unobserve_property(struct engine_ctx *ctx, uint64_t id);
  * -100  out-of-range value, or null ctx
  *
  * mpv reference: `mpv_set_property`, `player/client.c:1311`;
- * property table `player/command.c:4609–4693`.
+ * property table `player/command.c:4653–4888`.
  */
 int engine_set_property(struct engine_ctx *ctx, const char *property_name, double value);
 
@@ -1144,7 +1144,7 @@ int engine_del_property(struct engine_ctx *ctx, const char *property_name);
  * Returns 0 on success, negative error code on failure.
  *
  * mpv reference: `mpv_command_string` → `mp_input_parse_cmd` →
- * `run_command`; command table at `command.c:7485`.
+ * `run_command`; command table at `command.c:7566`.
  */
 int engine_command(struct engine_ctx *ctx, const char *command);
 
