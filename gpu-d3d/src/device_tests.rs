@@ -1,19 +1,30 @@
-//! Headless tests for `D3dDevice` (docs/19 §3).
+//! Headless tests for `D3dDevice` and `D3d12Device` (docs/19 §3).
 //!
 //! The failure paths must be testable with no GPU present, so CI can run
 //! them. The `adapter` field lets a test assert which adapter we actually got
 //! without exposing the COM pointer.
+//!
+//! D3D11 tests are `#[cfg(feature = "d3d11")]`; D3D12 wrap tests are
+//! `#[cfg(feature = "d3d12")]`. Live-device D3D12 tests are `#[ignore]`d:
+//! the baseline box has no D3D12 at all (docs/20 §5.4), so they need
+//! newer-than-HD2500 hardware and only their null-reject edges run headless.
 
-#![cfg(all(test, target_os = "windows", feature = "d3d11"))]
+#![cfg(all(test, target_os = "windows", any(feature = "d3d11", feature = "d3d12")))]
 
+#[cfg(feature = "d3d11")]
 use super::device::{AdapterSelector, D3dDevice};
+#[cfg(feature = "d3d11")]
 use super::device::{D3D11_MIN_FEATURE_LEVEL, D3D11_REQUIRED_CREATE_FLAGS, D3D11_REQUIRED_FORMATS};
+use super::device::D3d12Device;
 use crate::GpuD3dError;
 use windows::core::Interface;
+#[cfg(feature = "d3d11")]
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+#[cfg(feature = "d3d11")]
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
 };
+#[cfg(feature = "d3d11")]
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12,
 };
@@ -22,6 +33,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 ///
 /// This is the one ownership case that can turn into UB if it is not an
 /// explicit error, so it is pinned first.
+#[cfg(feature = "d3d11")]
 #[test]
 fn wrap_rejects_some_null() {
     // No expect_err: D3dDevice holds COM types and is not Debug.
@@ -52,6 +64,7 @@ fn wrap_rejects_some_null() {
 
 /// WARP must always be available — it is the software rasteriser every
 /// Windows box ships. If this fails, headless CI has no fallback.
+#[cfg(feature = "d3d11")]
 #[test]
 fn warp_device_creates() {
     let dev = unsafe { D3dDevice::create_d3d11_on(None, AdapterSelector::Warp) }
@@ -65,6 +78,7 @@ fn warp_device_creates() {
 /// This is the load-bearing assertion for the whole branch: on the baseline
 /// box (HD 2500, no Vulkan ICD) `Hardware` must succeed without falling back,
 /// so `adapter == Hardware` proves we are on real silicon and not WARP.
+#[cfg(feature = "d3d11")]
 #[test]
 fn default_adapter_creation_succeeds() {
     let dev = unsafe { D3dDevice::create_d3d11(None) }.expect("D3D11 device creation");
@@ -84,6 +98,7 @@ fn default_adapter_creation_succeeds() {
 }
 
 /// Two independently created devices must be distinct objects.
+#[cfg(feature = "d3d11")]
 #[test]
 fn devices_are_independent() {
     let a = unsafe { D3dDevice::create_d3d11_on(None, AdapterSelector::Warp) }.unwrap();
@@ -100,6 +115,7 @@ fn devices_are_independent() {
 /// This is the ownership contract from the struct docs, tested directly: we
 /// hold exactly one reference, we release exactly that one, and the caller's
 /// device survives our drop.
+#[cfg(feature = "d3d11")]
 #[test]
 fn drop_wrapped_device_leaves_caller_ref_alive() {
     // `owner` holds a real reference (refcount 1) and stays alive for the
@@ -142,6 +158,7 @@ fn drop_wrapped_device_leaves_caller_ref_alive() {
 /// `windows-rs` constants. The FFI requirements query serves the plain
 /// integers on every config (including stub builds that cannot name the
 /// COM types), so this test is the only place the two spellings meet.
+#[cfg(feature = "d3d11")]
 #[test]
 fn requirements_facts_match_bindings() {
     assert_eq!(
@@ -179,6 +196,7 @@ fn requirements_facts_match_bindings() {
 /// a render thread against one immediate context; without the device lock
 /// that is undefined behaviour, so a `None` here is a hard failure rather
 /// than a degraded mode.
+#[cfg(feature = "d3d11")]
 #[test]
 fn created_device_has_armed_device_lock() {
     let dev = unsafe { D3dDevice::create_d3d11_on(None, AdapterSelector::Warp) }.unwrap();
@@ -204,6 +222,7 @@ fn created_device_has_armed_device_lock() {
 /// The assertion is now made *before* the release: hold the lock, let the
 /// worker attempt `Enter`, and check it has not got in. Then release and
 /// join, with every wait bounded so a regression fails instead of hanging.
+#[cfg(feature = "d3d11")]
 #[test]
 fn device_lock_serialises_across_threads() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -284,6 +303,7 @@ fn device_lock_serialises_across_threads() {
 }
 
 /// NV12 must be sampleable and BGRA8_UNORM renderable on any device we accept.
+#[cfg(feature = "d3d11")]
 #[test]
 fn required_formats_are_supported() {
     let dev = unsafe { D3dDevice::create_d3d11_on(None, AdapterSelector::Warp) }.unwrap();
@@ -302,6 +322,7 @@ fn required_formats_are_supported() {
 }
 
 /// The device must report FL 11.0, not merely have been asked for it.
+#[cfg(feature = "d3d11")]
 #[test]
 fn feature_level_is_11_0_on_warp() {
     let dev = unsafe { D3dDevice::create_d3d11_on(None, AdapterSelector::Warp) }.unwrap();
@@ -318,6 +339,7 @@ fn feature_level_is_11_0_on_warp() {
 /// UB trap: the pointer is genuinely a live `ID3D11Device *`, which is what
 /// the wrap contract requires. This pins the actual defence rather than the
 /// prose around it.
+#[cfg(feature = "d3d11")]
 #[test]
 fn wrap_rejects_singlethreaded_device() {
     use windows::Win32::Graphics::Direct3D::{
@@ -366,17 +388,87 @@ fn wrap_rejects_singlethreaded_device() {
     drop(hostile);
 }
 
+/// A null D3D12 wrap pointer must be rejected rather than dereferenced.
+///
+/// This is the one ownership case that can turn into UB if it is not an
+/// explicit error, so it is pinned first (mirrors `wrap_rejects_some_null`).
+/// Runs headless: no device is touched.
+#[cfg(feature = "d3d12")]
 #[test]
-fn d3d12_is_a_documented_non_goal() {
-    let r = D3dDevice::create_d3d12(None);
-    match r {
-        Err(GpuD3dError::NotBuilt) => {}
-        #[cfg(feature = "d3d12")]
+fn d3d12_wrap_rejects_null() {
+    match unsafe { D3d12Device::wrap(std::ptr::null_mut()) } {
         Err(GpuD3dError::DeviceCreate { hresult, ref msg }) => {
-            assert_eq!(hresult, crate::E_NOTIMPL);
-            assert!(msg.contains("docs/19"), "message points at the non-goal: {msg}");
+            assert_eq!(hresult, crate::E_INVALIDARG, "E_INVALIDARG for a null wrap pointer");
+            assert!(msg.contains("null"), "message names the cause: {msg}");
         }
-        Ok(_) => panic!("D3D12 must not construct in docs/19 scope"),
-        Err(other) => panic!("unexpected {other:?}"),
+        Err(other) => panic!("expected DeviceCreate, got {other:?}"),
+        Ok(_) => panic!("null must be rejected"),
     }
+}
+
+/// Without the `d3d12` feature a live-looking pointer reports `NotBuilt`.
+///
+/// `0x1` is never dereferenced here (the stub always errors first) — the
+/// same convention the FFI wrap tests use (`ffi/src/lib.rs` passes
+/// `0x1 as *mut c_void`). A null pointer stays `E_INVALIDARG` (a caller
+/// bug), never `NotBuilt` (a build config).
+#[cfg(not(feature = "d3d12"))]
+#[test]
+fn d3d12_wrap_stub_reports_not_built() {
+    match unsafe { D3d12Device::wrap(0x1 as *mut _) } {
+        Err(GpuD3dError::NotBuilt) => {}
+        Err(other) => panic!("expected NotBuilt, got {other:?}"),
+        Ok(_) => panic!("stub wrap must never succeed"),
+    }
+}
+
+/// Dropping a wrapped D3D12 device must not disturb the caller's reference.
+///
+/// The ownership contract from the struct docs, tested directly: we hold
+/// exactly one reference, we release exactly that one, and the caller's
+/// device survives our drop (mirrors
+/// `drop_wrapped_device_leaves_caller_ref_alive`).
+///
+/// Box-gated: needs any D3D12-capable device on the Windows box (the
+/// baseline HD2500 box has no D3D12 at all — docs/20 §5.4 — so this only
+/// runs where `D3D12CreateDevice` succeeds; WARP on Win10+ also qualifies).
+/// Pixels/A1 on D3D12 need newer-than-HD2500 hardware — explicitly
+/// box-gated, never claimed from Linux.
+#[cfg(feature = "d3d12")]
+#[test]
+#[ignore = "needs a D3D12 device (newer-than-HD2500 HW or D3D12 WARP on the Windows box)"]
+fn drop_wrapped_d3d12_leaves_caller_ref_alive() {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
+
+    let mut owner: Option<ID3D12Device> = None;
+    // SAFETY: standard D3D12CreateDevice out-param; `owner` is written by
+    // the callee and adopted below. Null adapter = default adapter.
+    unsafe {
+        D3D12CreateDevice(
+            None::<&windows::core::IUnknown>,
+            D3D_FEATURE_LEVEL_11_0,
+            &mut owner,
+        )
+    }
+    .expect("D3D12 device creation (box-gated: needs D3D12-capable HW/WARP)");
+    let owner = owner.expect("device out-param populated");
+    // Borrowed view only: `owner` stays alive for the whole test, so this
+    // pointer is valid across both wrappers' drops below.
+    let caller_ptr = owner.as_raw();
+
+    {
+        let wrapper = unsafe { D3d12Device::wrap(caller_ptr) }
+            .expect("wrapping a live device must succeed");
+        assert_eq!(wrapper.device_ptr(), caller_ptr, "same device adopted");
+        // wrapper drops here, releasing exactly the +1 it took
+    }
+
+    // If the first Drop had over-released, this second wrap would fault or
+    // fail.
+    let second = unsafe { D3d12Device::wrap(caller_ptr) }
+        .expect("caller's device must still be alive after the wrapper dropped");
+    assert_eq!(second.device_ptr(), caller_ptr, "same device again");
+    drop(second);
+    // owner still owns its original reference and drops cleanly.
 }
