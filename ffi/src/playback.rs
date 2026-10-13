@@ -332,6 +332,106 @@ impl AudioDecodeSource for AudioDecoderSource {
     }
 }
 
+// ── Tier-3 CPU-present sink: pure probe + mapping (docs/29 §2a) ─────────────
+//
+// Render-side tier probe + pure argument mapping for the Tier-3 dispatch in
+// `Renderer::render_software` below. This is the sink-side slot beside the
+// decode-side Tier-0→Tier-1→Tier-2 probe order (`ffi/src/lib.rs`
+// `DecodeTier`, docs/14 §7 — that file is a sequenced hotspot owned by
+// another agent, so the decode order itself is untouched here): an attached
+// GPU pipeline takes the Tier-2 upload; otherwise an attached Tier-3
+// presenter takes the CPU sink; otherwise the legacy passthrough. Order =
+// fastest correct path first (docs/14 §7 shape).
+//
+// Module level (not in `impl Renderer`): Rust forbids enums in `impl`
+// blocks. The engage methods that consume these live in the `impl` below.
+//
+// Gating: the pure helpers compile under `any(test, feature =
+// "cpu-present")` so the headless suite pins them on every config while
+// default lib builds stay warning-free. The presenter slot, the engage path,
+// and the materialisation (in the `impl` below) compile only under
+// `cpu-present` (default OFF). Without the feature (or without an attached
+// presenter) `render_software` behaves exactly as before.
+
+/// Render-side sink tier for a CPU-bound frame: which exit of the
+/// `render_software` dispatch takes it. Complement to the decode-side
+/// `DecodeTier` — this enumerates *sinks*, not decoders.
+#[cfg(any(test, feature = "cpu-present"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PresentTier {
+    /// GPU upload tail (`render_software_upload`) — needs an attached
+    /// pipeline (Tier-2 decode feeding a GPU sink, docs/14 §6).
+    GpuUpload,
+    /// CPU present (`CpuPresenter::present_nv12` / `present_p010`) — needs
+    /// an attached Tier-3 presenter and no GPU pipeline (docs/29 §2a).
+    CpuPresent,
+    /// Legacy CPU passthrough payload (no GPU path at all).
+    Passthrough,
+}
+
+/// Select the sink tier for a software/CPU-bound frame.
+///
+/// Pure — pinned headlessly below on every config (docs/29 §5.4 analog).
+/// `has_pipeline` wins over `has_cpu_presenter`: a machine with a GPU
+/// path never sinks to the CPU presenter.
+#[cfg(any(test, feature = "cpu-present"))]
+pub(crate) fn probe_present_tier(has_pipeline: bool, has_cpu_presenter: bool) -> PresentTier {
+    if has_pipeline {
+        PresentTier::GpuUpload
+    } else if has_cpu_presenter {
+        PresentTier::CpuPresent
+    } else {
+        PresentTier::Passthrough
+    }
+}
+
+/// Tier-3 pixel-format selector: the `CpuFrame` integer format mapped to
+/// the present-side converter entry. v1 gate mirrors the `CpuFrame`
+/// contract (NV12/P010 only, docs/14 §5); anything else fails closed as
+/// `InteropError` (the Tier-2-fallthrough spelling), never silent.
+#[cfg(any(test, feature = "cpu-present"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tier3Format {
+    Nv12,
+    P010,
+}
+
+/// Map a `CpuFrame` `pix_fmt` to the Tier-3 converter entry. Pure —
+/// pinned headlessly below on every config.
+#[cfg(any(test, feature = "cpu-present"))]
+pub(crate) fn tier3_upload_format(pix_fmt: i32) -> Result<Tier3Format, EngineError> {
+    if pix_fmt == engine_decode::CpuFrame::PIX_FMT_NV12 {
+        Ok(Tier3Format::Nv12)
+    } else if pix_fmt == engine_decode::CpuFrame::PIX_FMT_P010 {
+        Ok(Tier3Format::P010)
+    } else {
+        Err(EngineError::InteropError(format!(
+            "Tier-3 CPU present: unsupported pixel format {pix_fmt} (v1: NV12/P010 only)"
+        )))
+    }
+}
+
+/// Tier-3 present argument mapping: `CpuFrame` planes/strides/dims → the
+/// present-side `present_nv12` / `present_p010` entries (docs/29 §2a).
+///
+/// Returns `(y_plane, y_stride, uv_plane, uv_stride, width, height)` —
+/// strides pass through verbatim (decoder padding preserved; the
+/// converter never assumes `stride == width * bpp`). Pure — pinned
+/// headlessly below on every config.
+#[cfg(any(test, feature = "cpu-present"))]
+pub(crate) fn tier3_present_args(
+    cpu: &engine_decode::CpuFrame,
+) -> (&[u8], usize, &[u8], usize, u32, u32) {
+    (
+        cpu.planes[0].as_slice(),
+        cpu.strides[0],
+        cpu.planes[1].as_slice(),
+        cpu.strides[1],
+        cpu.width,
+        cpu.height,
+    )
+}
+
 // ── Renderer ────────────────────────────────────────────────────────────────
 
 /// Turns a decoded [`HwFrame`] into an [`OutputFrame`]. Owned by the render
@@ -366,6 +466,18 @@ pub(crate) struct Renderer {
     /// COMPILE-UNVERIFIABLE-HERE: macOS-only field; compiled out on Linux.
     #[cfg(target_os = "macos")]
     metal_device: Option<MetalDevice>,
+    /// Tier-3 CPU presenter, moved into the render thread at spawn (mirrors
+    /// `attach_pipeline`). The `render_software` Tier-3 branch presents
+    /// through it when no GPU pipeline took the frame (docs/29 §2a); `None`
+    /// on every config until the Mode-B window wiring in `ffi/src/lib.rs`
+    /// (sequenced hotspot, no call site yet) attaches one — until then
+    /// software frames without a pipeline keep the legacy CPU passthrough
+    /// below, never silent.
+    ///
+    /// Feature-gated on `cpu-present` (default OFF, so stub builds never
+    /// link `softbuffer`): the whole Tier-3 branch compiles out without it.
+    #[cfg(feature = "cpu-present")]
+    cpu_presenter: Option<engine_present::CpuPresenter>,
     /// Warn about the software passthrough at most once.
     warned_software: bool,
 }
@@ -379,6 +491,8 @@ impl Renderer {
             d3d12_device: None,
             #[cfg(target_os = "macos")]
             metal_device: None,
+            #[cfg(feature = "cpu-present")]
+            cpu_presenter: None,
             warned_software: false,
         }
     }
@@ -416,6 +530,25 @@ impl Renderer {
     #[allow(dead_code)]
     pub(crate) fn attach_metal_device(&mut self, device: Option<MetalDevice>) {
         self.metal_device = device;
+    }
+
+    /// Attach the Tier-3 CPU presenter (moved into the render thread at
+    /// spawn, mirroring `attach_pipeline`). Called once when the threads
+    /// spawn — the future Mode-B window wiring in `ffi/src/lib.rs` owns the
+    /// call site (sequenced hotspot); until it lands the slot stays `None`
+    /// and the Tier-3 branch below stays unreachable, so software frames
+    /// without a GPU pipeline keep the legacy passthrough exactly as before.
+    ///
+    /// `allow(dead_code)`: no `lib.rs` call site exists yet (same convention
+    /// as `attach_metal_device`) — remove the attribute when the spawn call
+    /// lands.
+    #[cfg(feature = "cpu-present")]
+    #[allow(dead_code)]
+    pub(crate) fn attach_cpu_presenter(
+        &mut self,
+        presenter: Option<engine_present::CpuPresenter>,
+    ) {
+        self.cpu_presenter = presenter;
     }
 
     fn render_frame(&mut self, frame: HwFrame) -> Result<OutputFrame, EngineError> {
@@ -872,14 +1005,21 @@ impl Renderer {
     /// render-loop path — no new warning state.
     ///
     /// PHASE-3 GAP (explicit): the Metal CPU-upload helper
-    /// (`newBufferWithBytes` + blit into the `IOSurface`-backed texture,
-    /// docs/14 §6) lives in the Metal row module per §9 steps 5–6 and does
-    /// not exist yet, so a successful readback currently ends in a clean
-    /// `InteropError` — fail-clean into the warned-once path, never a
-    /// silently skipped frame. The readback still runs on hardware: it
-    /// validates the lock/copy arm end to end where the stub Tier 0 cannot.
-    /// Closing the gap is a `gpu-metal`/`interop` task; this arm's shape
-    /// (import → readback → upload tail) does not change when it lands.
+    /// (`newBufferWithBytes` + blit into the texture-cache-imported texture,
+    /// docs/14 §6) lives in the Metal backend crate (`gpu-metal/src/upload.rs`
+    /// per §9 steps 5–6) and is WIRED here: a successful readback flows into
+    /// [`upload_readback_to_metal`](Self::upload_readback_to_metal) below
+    /// (`CpuFrame` pix_fmt gate → `upload_plan_for_frame` → per-plane
+    /// `upload_plane_to_texture`). The per-plane calls fail closed until the
+    /// Phase-3 device/cache wiring provides live handles, and the
+    /// destination-gap terminator names the missing piece — fail-clean into
+    /// the warned-once path, never a silently skipped frame. The readback
+    /// still runs on hardware: it validates the lock/copy arm end to end
+    /// where the stub Tier 0 cannot. Helper ≠ import: the Tier-0
+    /// texture-cache import above stays a stub (`NotBuilt`) until the Mac box
+    /// lands it (docs/30 §6 row 1); closing the destination gap is a
+    /// `gpu-metal`/cache task, and this arm's shape (import → readback →
+    /// upload tail) does not change when it lands.
     ///
     /// COMPILE-UNVERIFIABLE-HERE: macOS-only (`target_os = "macos"`).
     /// Nothing in this arm compiles on the Linux VM (the `VideoToolbox`
@@ -909,20 +1049,14 @@ impl Renderer {
                     error = %import_err,
                     "videotoolbox zero-copy import failed; falling back to readback upload"
                 );
-                // Discarded pending the Phase-3 upload helper (see gap note
-                // above): the lock/copy still validates the Tier-1 arm on
-                // hardware. Underscore binding keeps the intent explicit.
-                let _cpu =
+                let cpu =
                     engine_interop::macos_videotoolbox_metal::readback_videotoolbox_to_cpu(&frame)
                         .map_err(EngineError::from)?;
                 // `frame` (and its retained `CVPixelBuffer`) releases when it
                 // drops at function end — the synchronous lock/copy above
                 // already holds no reference, so Tier 1 pins the surface for
                 // less time than Tier 0 holds the texture (docs/14 §5).
-                return Err(EngineError::InteropError(
-                    "VideoToolbox Tier-1 upload to Metal not yet implemented (Phase-3 follow-up)"
-                        .into(),
-                ));
+                return Self::upload_readback_to_metal(&frame, &cpu);
             }
         };
 
@@ -943,6 +1077,189 @@ impl Renderer {
         })
     }
 
+    /// Tier-1 VideoToolbox→Metal upload tail (macOS only): owned `CpuFrame`
+    /// → per-plane `MTLTexture`s via the Metal upload helper
+    /// (`upload_plan_for_frame` + per-plane `upload_plane_to_texture`,
+    /// docs/14 §6 and §9 step 6, `gpu-metal/src/upload.rs`).
+    ///
+    /// Wiring shape (the softbuffer-arm pattern): read the `CpuFrame`, build
+    /// an upload plan, call the helper per plane into the cached textures.
+    /// The `CpuFrame` pix_fmt gates first (anything outside NV12/P010 is
+    /// `UnsupportedFormat` — the Tier-2-fallthrough spelling, docs/14 §4c);
+    /// the plan then validates the dims/geometry; each plane's staging length
+    /// is re-checked against its `BlitCopy` before the call. Helper errors
+    /// propagate as `Err` into the existing warned-once render-loop path — no
+    /// new warning state (docs/14 §10.5).
+    ///
+    /// LIVE-IMPORT GAP (explicit, unchanged): the destination textures live
+    /// in the Tier-0 texture cache, whose import is still a stub
+    /// (`import_videotoolbox_to_metal` returns `NotBuilt`) — helper ≠ import.
+    /// No live device/queue/texture handles exist yet (device wrapper +
+    /// cache wiring are Phase-3, docs/30 §6 rows 1/4), so the per-plane calls
+    /// below pass nulls, which BOTH helper arms reject via their null guard
+    /// before any dereference — fail-clean into the warned-once path, never
+    /// silent, never UB (see SAFETY). When the cache wiring lands, only the
+    /// three nulls become live handles and the destination-gap terminator
+    /// becomes the cached-texture `OutputFrame`; this tail's shape (readback
+    /// → plan → helper per plane) does not change.
+    ///
+    /// COMPILE-UNVERIFIABLE-HERE: macOS-only; the Linux VM compiles it out
+    /// entirely (same pattern as `render_videotoolbox`). macOS CI must check
+    /// it. The Linux-run contract test `metal_upload_helper_nulls_fail_closed`
+    /// below pins the exact property this tail relies on (nulls → clean
+    /// `Metal` error, never success, never a panic) against the stub arm,
+    /// whose signature is identical to the live one.
+    #[cfg(target_os = "macos")]
+    fn upload_readback_to_metal(
+        frame: &HwFrame,
+        cpu: &engine_decode::CpuFrame,
+    ) -> Result<OutputFrame, EngineError> {
+        use engine_gpu_metal::upload::{
+            blit_copy_for_plane, upload_plan_for_frame, upload_plane_to_texture,
+            UploadPixelFormat,
+        };
+
+        let format = match cpu.pix_fmt {
+            engine_decode::CpuFrame::PIX_FMT_NV12 => UploadPixelFormat::Nv12,
+            engine_decode::CpuFrame::PIX_FMT_P010 => UploadPixelFormat::P010,
+            other => {
+                return Err(EngineError::InteropError(format!(
+                    "VideoToolbox Tier-1 upload: unsupported pixel format {other} (v1: NV12/P010 only)"
+                )));
+            }
+        };
+        let plan =
+            upload_plan_for_frame(format, cpu.width, cpu.height).map_err(EngineError::from)?;
+        for plane in 0..2 {
+            let copy = blit_copy_for_plane(&plan, plane).map_err(EngineError::from)?;
+            if cpu.planes[plane].len() != copy.source_bytes_per_image {
+                return Err(EngineError::InteropError(format!(
+                    "VideoToolbox Tier-1 upload: plane {plane} holds {} bytes, plan stages {}",
+                    cpu.planes[plane].len(),
+                    copy.source_bytes_per_image
+                )));
+            }
+            // SAFETY: `src` points at `copy.source_bytes_per_image` readable
+            // bytes (length-checked just above; the `CpuFrame` outlives the
+            // call). `device`/`queue`/`texture` are null — deliberately: no
+            // live handles exist yet (see gap note above). Both helper arms
+            // null-guard all four pointers before any dereference, so the
+            // call fails closed with a diagnostic and performs no Metal work;
+            // no UB occurs on any config. Replace the three nulls with the
+            // borrowed handles (docs/24 §1.4 borrow rule — never
+            // retained/released here) when the device/cache wiring lands.
+            unsafe {
+                upload_plane_to_texture(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &copy,
+                    cpu.planes[plane].as_ptr(),
+                )
+            }
+            .map_err(EngineError::from)?;
+        }
+        // Destination textures live in the Phase-3 texture cache (Tier-0
+        // import, still a stub — helper ≠ import). Without them there is no
+        // `MTLTexture` to hand the embedder: fail clean with the precise
+        // missing piece named, never a fabricated handle, never silent.
+        Err(EngineError::InteropError(format!(
+            "VideoToolbox Tier-1 upload: no cached MTLTexture destination for {}x{} frame (Phase-3 texture-cache wiring)",
+            frame.width, frame.height
+        )))
+    }
+
+    // ── Tier-3 engage path (methods; the pure probe + mapping live at ──────
+    // module level above `Renderer` — Rust forbids enums in `impl` blocks) ──
+
+    /// Whether a GPU upload pipeline is attached (Tier-2 sink available).
+    /// `false` on builds without the render stack (no pipeline field exists).
+    #[cfg(feature = "cpu-present")]
+    fn gpu_pipeline_attached(&self) -> bool {
+        #[cfg(feature = "libplacebo")]
+        {
+            self.pipeline.is_some()
+        }
+        #[cfg(not(feature = "libplacebo"))]
+        {
+            false
+        }
+    }
+
+    /// Materialise the owned Tier-3 `CpuFrame` from a software frame.
+    ///
+    /// FFmpeg-linked builds copy the NV12/P010 planes (with native strides)
+    /// out of the live `AVFrame`, exactly like the Tier-2 path above. Builds
+    /// without FFmpeg decode have no live bytes to copy — fail clean so the
+    /// caller falls back to passthrough (same dual-definition pattern as the
+    /// `render_vaapi` stub above). The `any(...)` proxy is exact:
+    /// `engine-decode/ffmpeg` is enabled in this crate only through
+    /// `linux-vaapi-vulkan` / `linux-nvdec-vulkan`.
+    #[cfg(all(
+        feature = "cpu-present",
+        any(feature = "linux-vaapi-vulkan", feature = "linux-nvdec-vulkan")
+    ))]
+    fn materialize_tier3_cpu(
+        frame: &HwFrame,
+    ) -> Result<engine_decode::CpuFrame, EngineError> {
+        frame.to_cpu_frame().map_err(EngineError::from)
+    }
+
+    /// Stub for `cpu-present` builds without FFmpeg decode (mirrors the
+    /// `render_vaapi` stub above): no live `AVFrame` exists, so there are no
+    /// Tier-3 bytes — fail clean into the passthrough, never silent.
+    #[cfg(all(
+        feature = "cpu-present",
+        not(any(feature = "linux-vaapi-vulkan", feature = "linux-nvdec-vulkan"))
+    ))]
+    fn materialize_tier3_cpu(
+        frame: &HwFrame,
+    ) -> Result<engine_decode::CpuFrame, EngineError> {
+        let _ = frame;
+        Err(EngineError::InteropError(
+            "Tier-3 CPU present needs software frame bytes (build without FFmpeg decode)"
+                .into(),
+        ))
+    }
+
+    /// Tier-3 engage attempt: present the software frame through the attached
+    /// CPU presenter. `Ok(())` = pixels reached the OS surface (the caller
+    /// still queues the passthrough payload below so queue/acquire/release
+    /// keep working — single `OutputFrame` construction, no second tail).
+    /// `Err` = debug-logged by the caller, which falls back to passthrough:
+    /// fail-clean, never a dropped frame, never a bus warning from here (the
+    /// render-loop warned-once path covers observability, docs/14 §10.5).
+    #[cfg(feature = "cpu-present")]
+    fn present_tier3(&mut self, frame: &HwFrame) -> Result<(), EngineError> {
+        let presenter = self.cpu_presenter.as_mut().ok_or_else(|| {
+            EngineError::InvalidState(
+                "Tier-3 CPU present selected but no presenter attached".into(),
+            )
+        })?;
+        let cpu = Self::materialize_tier3_cpu(frame)?;
+        let (y_plane, y_stride, uv_plane, uv_stride, width, height) = tier3_present_args(&cpu);
+        // `PresentError` has no `EngineError` conversion (no inter-crate
+        // edge for a fallback path) — map it at this boundary with the
+        // Tier-3 label intact.
+        let present = |e: engine_present::PresentError| {
+            EngineError::InteropError(format!("Tier-3 CPU present failed: {e}"))
+        };
+        match tier3_upload_format(cpu.pix_fmt)? {
+            Tier3Format::Nv12 => {
+                presenter
+                    .present_nv12(y_plane, y_stride, uv_plane, uv_stride, width, height)
+                    .map_err(present)?;
+            }
+            Tier3Format::P010 => {
+                presenter
+                    .present_p010(y_plane, y_stride, uv_plane, uv_stride, width, height)
+                    .map_err(present)?;
+            }
+        }
+        tracing::debug!(width, height, "Tier-3 CPU present engaged");
+        Ok(())
+    }
+
     /// Software frames: Tier-2 upload when the render stack is present,
     /// CPU passthrough otherwise.
     ///
@@ -957,7 +1274,9 @@ impl Renderer {
     /// rides in the [`OutputFrame`] exactly like a VAAPI render.
     ///
     /// Without the render stack (stub builds, or no `engine_init_renderer`
-    /// yet — including every headless harness), the frame passes through
+    /// yet — including every headless harness), the Tier-3 branch below gets
+    /// the first chance when the `cpu-present` fallback is built and a
+    /// presenter is attached; otherwise the frame passes through
     /// with a CPU-side payload: `native_handle` is NOT a GPU texture until
     /// the upload lands (Step 3 of docs/05-next-steps.md). This keeps the
     /// queue/acquire/release plumbing testable headlessly. A `to_cpu_frame`
@@ -1001,6 +1320,34 @@ impl Renderer {
                         "software to_cpu_frame failed; falling back to CPU passthrough"
                     );
                 }
+            }
+        }
+
+        // Tier-3 CPU-present sink (docs/29 §2a): the frame cannot take a GPU
+        // path (no pipeline took it above — including every headless
+        // harness). When the `cpu-present` fallback is built AND a presenter
+        // is attached, the already-materialised Tier-3 `CpuFrame` goes to the
+        // present-side `present_nv12` / `present_p010` entries instead of
+        // libplacebo. Exactly ONE transition warning per session through the
+        // existing warned-once path (docs/14 §10.5) — per-frame presents stay
+        // silent. Any failure falls through to the legacy passthrough below:
+        // fail-clean, never a dropped frame. Default builds compile this
+        // block out and behave exactly as before.
+        #[cfg(feature = "cpu-present")]
+        if probe_present_tier(self.gpu_pipeline_attached(), self.cpu_presenter.is_some())
+            == PresentTier::CpuPresent
+        {
+            if !self.warned_software {
+                self.warned_software = true;
+                tracing::warn!(
+                    "no GPU path available, using CPU present (Tier-3 softbuffer fallback)"
+                );
+            }
+            if let Err(e) = self.present_tier3(&frame) {
+                tracing::debug!(
+                    error = %e,
+                    "Tier-3 CPU present failed; falling back to CPU passthrough"
+                );
             }
         }
 
@@ -3483,6 +3830,182 @@ mod tests {
         match event_bus.try_recv() {
             Some(EngineEvent::EndOfFile) => {}
             other => panic!("expected EndOfFile, got {other:?}"),
+        }
+    }
+
+    /// Tier-3 probe order (docs/29 §2a slot beside the docs/14 Tier-0→1→2
+    /// decode order): an attached pipeline wins; else an attached presenter;
+    /// else the legacy passthrough. Pure — runs headlessly on every config.
+    #[test]
+    fn tier3_probe_order_prefers_gpu_then_cpu_then_passthrough() {
+        assert_eq!(
+            probe_present_tier(true, true),
+            PresentTier::GpuUpload,
+            "a GPU path never sinks to the CPU presenter"
+        );
+        assert_eq!(
+            probe_present_tier(true, false),
+            PresentTier::GpuUpload
+        );
+        assert_eq!(
+            probe_present_tier(false, true),
+            PresentTier::CpuPresent,
+            "no pipeline + attached presenter selects Tier 3"
+        );
+        assert_eq!(
+            probe_present_tier(false, false),
+            PresentTier::Passthrough
+        );
+    }
+
+    /// Tier-3 format gate (docs/14 §5 v1 gate): NV12/P010 accepted, everything
+    /// else fails closed as `InteropError` so the caller falls through —
+    /// never silent, never a panic. Runs headlessly on every config.
+    #[test]
+    fn tier3_format_gate_accepts_nv12_p010_only() {
+        use engine_decode::CpuFrame;
+        assert_eq!(
+            tier3_upload_format(CpuFrame::PIX_FMT_NV12).expect("NV12"),
+            Tier3Format::Nv12
+        );
+        assert_eq!(
+            tier3_upload_format(CpuFrame::PIX_FMT_P010).expect("P010"),
+            Tier3Format::P010
+        );
+        for pix_fmt in [0, 1, 22, 24, 157, 159, -1, 999] {
+            let err = tier3_upload_format(pix_fmt).expect_err("must reject");
+            assert!(
+                matches!(err, EngineError::InteropError(_)),
+                "wrong variant for pix_fmt {pix_fmt}: {err}"
+            );
+            assert!(
+                err.to_string().contains("NV12/P010"),
+                "diagnostic must name the gate: {err}"
+            );
+        }
+    }
+
+    /// Tier-3 argument routing (docs/29 §2a): `CpuFrame` planes/strides/dims
+    /// reach the present-side `present_nv12` / `present_p010` entries verbatim
+    /// — padded strides preserved, never re-derived. Runs headlessly on
+    /// every config.
+    #[test]
+    fn tier3_present_args_route_planes_strides_dims() {
+        use engine_decode::CpuFrame;
+        let cpu = CpuFrame::new(
+            8,
+            4,
+            CpuFrame::PIX_FMT_NV12,
+            [vec![0x11u8; 12 * 4], vec![0x22u8; 12 * 2]],
+            [12, 12],
+            ColorMetadata::default(),
+            777,
+        )
+        .expect("synthetic CpuFrame must validate");
+        let (y_plane, y_stride, uv_plane, uv_stride, width, height) = tier3_present_args(&cpu);
+        assert_eq!((y_stride, uv_stride, width, height), (12, 12, 8, 4));
+        assert_eq!(y_plane.len(), 12 * 4);
+        assert_eq!(uv_plane.len(), 12 * 2);
+        assert!(y_plane.iter().all(|&b| b == 0x11));
+        assert!(uv_plane.iter().all(|&b| b == 0x22));
+    }
+
+    /// Without an attached presenter the Tier-3 branch is unreachable and
+    /// `render_software` keeps the legacy contract: passthrough succeeds,
+    /// exactly one warn fires, the second frame stays silent. Runs on every
+    /// config AND every `cpu-present` gate state (the presenter stays `None`
+    /// until the Mode-B spawn wiring lands) — this is the "default builds
+    /// behave exactly as before" pin.
+    #[test]
+    fn tier3_without_presenter_matches_legacy_passthrough() {
+        let mut renderer = Renderer::new();
+        #[cfg(feature = "cpu-present")]
+        assert!(
+            renderer.cpu_presenter.is_none(),
+            "no spawn wiring yet: Tier-3 must stay disengaged"
+        );
+        assert!(!renderer.warned_software);
+        let out = renderer
+            .render_software(synth_frame(9))
+            .expect("passthrough must succeed");
+        assert!(renderer.warned_software);
+        assert!(!out.native_handle.is_null());
+        assert_eq!((out.width, out.height), (64, 48));
+        assert_eq!(out.pts_seconds, 9.0 * 40_000.0 / 1_000_000.0);
+        assert!(out.d3d_frame.is_none());
+        assert!(out.recycle_drop.is_some());
+        // Second frame: warned-once stays silent but still passes through.
+        let out2 = renderer
+            .render_software(synth_frame(10))
+            .expect("passthrough must succeed");
+        assert_eq!(out2.pts_seconds, 10.0 * 40_000.0 / 1_000_000.0);
+    }
+
+    /// `present_tier3` without an attached presenter fails clean (never a
+    /// panic, never silent): the `InvalidState` names the missing attachment.
+    /// The engage path with a live presenter is display-gated (no OS window
+    /// in this VM — box remainder, never attempted here).
+    #[cfg(feature = "cpu-present")]
+    #[test]
+    fn tier3_engage_without_presenter_fails_clean() {
+        let mut renderer = Renderer::new();
+        let err = renderer
+            .present_tier3(&synth_frame(0))
+            .err()
+            .expect("must fail without a presenter");
+        let msg = err.to_string();
+        assert!(
+            matches!(err, EngineError::InvalidState(_)),
+            "wrong variant: {msg}"
+        );
+        assert!(
+            msg.contains("no presenter"),
+            "diagnostic must name the fix: {msg}"
+        );
+    }
+
+    /// Contract the macOS `upload_readback_to_metal` tail relies on: the
+    /// per-plane helper rejects null device/queue/texture pointers via its
+    /// null guard before any dereference — fail-clean, never success, never
+    /// a panic. Runs here against the stub arm (identical signature to the
+    /// live arm, verified in `gpu-metal/src/upload.rs`); the macOS tail
+    /// passes the same nulls until the Phase-3 device/cache wiring provides
+    /// live handles. Never executes GPU work on any config.
+    #[test]
+    fn metal_upload_helper_nulls_fail_closed() {
+        use engine_gpu_metal::upload::{
+            blit_copy_for_plane, upload_plan_for_frame, upload_plane_to_texture,
+            UploadPixelFormat,
+        };
+
+        let plan =
+            upload_plan_for_frame(UploadPixelFormat::Nv12, 8, 4).expect("plan must validate");
+        for plane in 0..2 {
+            let copy = blit_copy_for_plane(&plan, plane).expect("plane < 2");
+            let staging = vec![0u8; copy.source_bytes_per_image];
+            assert!(
+                !staging.is_empty(),
+                "synthetic staging must be non-empty (dims are nonzero even)"
+            );
+            // SAFETY: `staging` holds exactly `source_bytes_per_image` live
+            // bytes for the call duration; the three nulls are rejected by
+            // the helper's guard before any dereference (both arms), so no
+            // Metal work happens and no UB occurs.
+            let err = unsafe {
+                upload_plane_to_texture(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &copy,
+                    staging.as_ptr(),
+                )
+            }
+            .err()
+            .expect("null handles must fail, never succeed");
+            assert!(
+                !err.to_string().is_empty(),
+                "failure must carry a diagnostic"
+            );
         }
     }
 }

@@ -66,6 +66,16 @@ linux-nvdec-vulkan = [
     "engine-decode/ffmpeg",
 ]
 
+# Tier 3 (all OSes): CPU present via `softbuffer` as the last-resort sink
+# (docs/29-tier3-softbuffer-spike.md). Forwards to
+# `engine-present/cpu-present` so the render-thread Tier-3 dispatch in
+# `src/playback.rs` can name `CpuPresenter`; default OFF so stub builds
+# never link `softbuffer`. Deliberately NOT coupled to any decode/render
+# feature: Tier 3 exists precisely for machines with no GPU path, and where
+# it is unbuilt (or no presenter is attached) software frames keep the
+# legacy CPU passthrough — never silent, never a new warning.
+cpu-present = ["engine-present/cpu-present"]
+
 [dependencies]
 engine-audio     = { path = "../audio" }
 engine-core      = { path = "../core" }
