@@ -641,6 +641,60 @@ unsafe extern "C" fn get_format_videotoolbox(
     unsafe { avcodec_default_get_format(avctx, pix_fmts) }
 }
 
+/// Called by FFmpeg when a MediaCodec decoder needs its output format
+/// (Android Phase 7 decode-shape slice).
+///
+/// Same contract as [`get_format_cuda`] for `AV_PIX_FMT_MEDIACODEC`
+/// (`libavutil/pixfmt.h:316`): scan, set up, return the HW format on success,
+/// else record `hwdec_failed` and fall back LOUD to
+/// `avcodec_default_get_format`. mpv oracle: `vd_lavc.c:get_format_hwdec` +
+/// `init_generic_hwaccel`, with the autoprobe contrast that direct
+/// `mediacodec` is `HWDEC_FLAG_AUTO` but NOT whitelisted (`vd_lavc.c:280`)
+/// while `mediacodec-copy` is (`:289`) — the copy/readback variant is the
+/// `--hwdec=auto`-eligible one, which is why the probe order below leads
+/// with readback (Tier-1-readback-first, docs/31 §2a).
+///
+/// No NDK calls here: the setup path is the generic FFmpeg frames-context
+/// sequence (mpv registers no per-hwctx refine for MediaCodec). On this box
+/// the device gate in [`HwDeviceCtx::create`][crate::hw_accel::HwDeviceCtx]
+/// fails closed first (no app surface), so the offered-without-device test
+/// below pins the loud fallback, never a silent one.
+#[cfg(feature = "ffmpeg")]
+unsafe extern "C" fn get_format_mediacodec(
+    avctx: *mut ffmpeg_sys_next::AVCodecContext,
+    pix_fmts: *const ffmpeg_sys_next::AVPixelFormat,
+) -> ffmpeg_sys_next::AVPixelFormat {
+    use ffmpeg_sys_next::*;
+
+    set_hwdec_failed(avctx, false);
+
+    let offered = offer_contains(pix_fmts, AVPixelFormat::AV_PIX_FMT_MEDIACODEC);
+    if offered {
+        // SAFETY: `avctx` is the live codec context FFmpeg called us with.
+        match unsafe {
+            setup_generic_hw_frames(avctx, AVPixelFormat::AV_PIX_FMT_MEDIACODEC)
+        } {
+            Ok(()) => return AVPixelFormat::AV_PIX_FMT_MEDIACODEC,
+            Err(msg) => {
+                tracing::warn!(
+                    msg,
+                    "MediaCodec frames-context setup failed; falling back to software"
+                );
+            }
+        }
+    }
+
+    set_hwdec_failed(avctx, true);
+    if offered {
+        tracing::warn!("MediaCodec offered but unusable; software fallback (hwdec_failed)");
+    } else {
+        tracing::warn!(
+            "AV_PIX_FMT_MEDIACODEC not offered by decoder; software fallback (hwdec_failed)"
+        );
+    }
+    unsafe { avcodec_default_get_format(avctx, pix_fmts) }
+}
+
 /// The `get_format` callback for an [`HwAccelKind`].
 ///
 /// Headless-pinned: decoding on real hardware needs a GPU, but this mapping
@@ -657,7 +711,80 @@ fn get_format_callback_for(
         HwAccelKind::D3d11va => get_format_d3d11,
         HwAccelKind::Nvdec => get_format_cuda,
         HwAccelKind::VideoToolbox => get_format_videotoolbox,
+        HwAccelKind::MediaCodec => get_format_mediacodec,
         HwAccelKind::Vaapi | HwAccelKind::Software => get_format_vaapi,
+    }
+}
+
+// ── MediaCodec tier-probe order (Android Phase 7 decode-shape slice) ─────────
+//
+// Decode-side hook so MediaCodec participates in the Tier 0→1→2 ladder with
+// Tier-1-readback-first (docs/31 §2a, §3a, M2–M4). The future Android open
+// path trials these in order; each trial decodes with [`decode_kind`][MediacodecProbeTier#method.decode_kind]
+// and presents through the named tier's vehicle.
+//
+// Deliberately NOT filtered headlessly: whether the box-gated tier may run
+// is a device-proof property (docs/31 §7.5 closes it), not a build property.
+// The NDK-wave consumer skips gated tiers until their proofs land. Nothing
+// here claims on-device behavior — §7 stays box-gated.
+
+/// Decode-side trial tier for one MediaCodec probe attempt.
+///
+/// Mirrors the `DecodeTier` vocabulary in `ffi/src/lib.rs` (`Tier0` = HW
+/// decode + zero-copy import, `Tier1` = HW decode + readback upload,
+/// `Tier2` = SW decode + upload) without depending on the FFI crate
+/// (dependency direction is `ffi → decode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MediacodecProbeTier {
+    /// HW decode + zero-copy `AHardwareBuffer` → `VkImage` import.
+    /// BOX-GATED: the import sequence has NO mpv oracle (mpv Android import
+    /// ends at EGLImage, which the no-GLES rule forbids — docs/31 §3a), so
+    /// it needs its own validation-layers + profiler proof (docs/31 M4, §7.5).
+    ZeroCopy,
+    /// HW decode + CPU readback upload. FIRST probe: pixel-compare against
+    /// Tier-2 within tolerance is the M3 proof (docs/31 §3a), and mpv's own
+    /// autoprobe makes the copy variant (`mediacodec-copy`,
+    /// `vd_lavc.c:289`) the `--hwdec=auto`-eligible one while direct
+    /// `mediacodec` (`:280`) is probed but not eligible.
+    Readback,
+    /// Software decode + upload. Always available; proves the surface, the
+    /// swapchain, the harness contract, and the clock before any import work
+    /// (docs/31 §3b, M1). On Android the ladder ends here — a device without
+    /// Vulkan present support is unsupported, not a Tier-3 (docs/31 §3c).
+    Software,
+}
+
+impl MediacodecProbeTier {
+    /// Trial order: readback first, zero-copy second (gated), software last.
+    pub fn probe_order() -> [MediacodecProbeTier; 3] {
+        use MediacodecProbeTier::*;
+        [Readback, ZeroCopy, Software]
+    }
+
+    /// True while the tier needs an on-device proof before trials may run it.
+    pub fn is_box_gated(self) -> bool {
+        matches!(self, MediacodecProbeTier::ZeroCopy)
+    }
+
+    /// Why a gated tier is gated (informational; `None` when runnable).
+    pub fn box_gate_reason(self) -> Option<&'static str> {
+        match self {
+            MediacodecProbeTier::ZeroCopy => Some(
+                "AHardwareBuffer→VkImage import has no mpv oracle and no device \
+                 proof (docs/31 M4, §7.5); Tier-1 readback leads until it lands",
+            ),
+            MediacodecProbeTier::Readback | MediacodecProbeTier::Software => None,
+        }
+    }
+
+    /// The [`HwAccelKind`] a trial at this tier decodes with.
+    pub fn decode_kind(self) -> HwAccelKind {
+        match self {
+            MediacodecProbeTier::ZeroCopy | MediacodecProbeTier::Readback => {
+                HwAccelKind::MediaCodec
+            }
+            MediacodecProbeTier::Software => HwAccelKind::Software,
+        }
     }
 }
 
@@ -1283,6 +1410,37 @@ impl VideoDecoder {
             {
                 return Err(DecodeError::SurfaceExtract(
                     "VideoToolbox frame on a build without a CVPixelBuffer consumer".into(),
+                ));
+            }
+        }
+
+        // MediaCodec: `data[3]` holds the `AVMediaCodecBuffer *` (mpv
+        // `video/out/hwdec/hwdec_aimagereader.c:343` reads `planes[3]` and
+        // releases it with render set at `:346`). The `AvFrameGuard` clone on
+        // the `HwFrame` keeps the owning `AVFrame` alive, so the buffer
+        // outlives the handle. A null buffer fails closed. Off Android there
+        // is no `MediaCodec` handle variant and no consumer (release +
+        // `AImageReader` import land with the NDK wave, docs/31 M3–M4), so
+        // the format fails closed here too — it must never reach the
+        // software arm below (that would misread an opaque buffer pointer as
+        // CPU planes) nor pass silent (that would fake device support).
+        if fmt == AVPixelFormat::AV_PIX_FMT_MEDIACODEC as i32 {
+            #[cfg(target_os = "android")]
+            {
+                let buffer = frame.data[3] as *mut std::ffi::c_void;
+                if buffer.is_null() {
+                    return Err(DecodeError::SurfaceExtract(
+                        "MediaCodec frame with null output buffer (data[3])".into(),
+                    ));
+                }
+                return Ok(HwSurfaceHandle::MediaCodec { buffer_ptr: buffer });
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                return Err(DecodeError::SurfaceExtract(
+                    "MediaCodec frame on a build without an AImageReader consumer \
+                     (Android NDK wave wires release + import per docs/31 M3-M4)"
+                        .into(),
                 ));
             }
         }
@@ -2350,4 +2508,362 @@ mod negotiation_tests {
         let _ = std::fs::remove_file(&clip);
         let _ = std::fs::remove_dir(&dir);
     }
+}
+
+// ── MediaCodec probe-order tests (Android Phase 7 decode-shape slice) ─────────
+//
+// Headless AND stub-build: `MediacodecProbeTier` is pure (no FFmpeg types, no
+// GPU, no NDK). These run in both suites (`cargo test -p engine-decode` and
+// `--features ffmpeg`).
+
+#[cfg(test)]
+mod mediacodec_probe_tests {
+    use super::MediacodecProbeTier;
+    use crate::HwAccelKind;
+
+    #[test]
+    fn order_is_readback_first_then_gated_zero_copy_then_software() {
+        assert_eq!(
+            MediacodecProbeTier::probe_order(),
+            [
+                MediacodecProbeTier::Readback,
+                MediacodecProbeTier::ZeroCopy,
+                MediacodecProbeTier::Software,
+            ]
+        );
+    }
+
+    #[test]
+    fn only_zero_copy_is_box_gated() {
+        assert!(!MediacodecProbeTier::Readback.is_box_gated());
+        assert!(MediacodecProbeTier::ZeroCopy.is_box_gated());
+        assert!(!MediacodecProbeTier::Software.is_box_gated());
+
+        // The gate reason must name the missing oracle + proof so a future
+        // reader knows exactly what closes it (docs/31 M4, §7.5).
+        let reason = MediacodecProbeTier::ZeroCopy
+            .box_gate_reason()
+            .expect("gated tier names its proof");
+        assert!(reason.contains("no mpv oracle"), "reason: {reason}");
+        assert!(reason.contains("§7.5"), "reason: {reason}");
+        assert!(MediacodecProbeTier::Readback.box_gate_reason().is_none());
+        assert!(MediacodecProbeTier::Software.box_gate_reason().is_none());
+    }
+
+    #[test]
+    fn decode_kind_per_tier() {
+        // HW tiers decode with MediaCodec; the ladder ends at software.
+        assert_eq!(
+            MediacodecProbeTier::Readback.decode_kind(),
+            HwAccelKind::MediaCodec
+        );
+        assert_eq!(
+            MediacodecProbeTier::ZeroCopy.decode_kind(),
+            HwAccelKind::MediaCodec
+        );
+        assert_eq!(
+            MediacodecProbeTier::Software.decode_kind(),
+            HwAccelKind::Software
+        );
+    }
+
+    #[test]
+    fn kind_spelling_is_mpv_autoprobe_name() {
+        // mpv `vd_lavc.c:280` probes exactly `"mediacodec"`; the Display
+        // spelling must agree so logs and trial records match the oracle.
+        assert_eq!(HwAccelKind::MediaCodec.to_string(), "mediacodec");
+        assert_ne!(HwAccelKind::MediaCodec, HwAccelKind::Software);
+    }
+}
+
+// ── MediaCodec negotiation tests (decode-shape slice) ─────────────────────────
+//
+// Headless: offer scans, callback mapping, gate behavior, and fail-closed
+// diagnostics run without a GPU or NDK. Only the offered-plus-working-device
+// path needs a real Android device (NDK surface + MediaCodec session) and
+// stays a box-gated `#[ignore]`d proof below.
+
+/// All tests in this module need the `ffmpeg` feature (FFmpeg types).
+#[cfg(all(test, feature = "ffmpeg"))]
+mod mediacodec_negotiation_tests {
+    use super::*;
+    use ffmpeg_sys_next::AVPixelFormat;
+
+    /// Offer list ending in `AV_PIX_FMT_NONE`, as FFmpeg passes it.
+    fn offered(formats: &[AVPixelFormat]) -> Vec<AVPixelFormat> {
+        let mut v = formats.to_vec();
+        v.push(AVPixelFormat::AV_PIX_FMT_NONE);
+        v
+    }
+
+    #[test]
+    fn offer_scan_claims_mediacodec_only() {
+        let mc_only = offered(&[AVPixelFormat::AV_PIX_FMT_MEDIACODEC]);
+        assert!(offer_contains(mc_only.as_ptr(), AVPixelFormat::AV_PIX_FMT_MEDIACODEC));
+        assert!(!offer_contains(mc_only.as_ptr(), AVPixelFormat::AV_PIX_FMT_CUDA));
+
+        // Wanted format mid-list still matches (scan walks to NONE).
+        let mixed = offered(&[
+            AVPixelFormat::AV_PIX_FMT_NV12,
+            AVPixelFormat::AV_PIX_FMT_MEDIACODEC,
+            AVPixelFormat::AV_PIX_FMT_YUV420P,
+        ]);
+        assert!(offer_contains(mixed.as_ptr(), AVPixelFormat::AV_PIX_FMT_MEDIACODEC));
+
+        // Empty and null lists never match, never trap.
+        let empty = offered(&[]);
+        assert!(!offer_contains(empty.as_ptr(), AVPixelFormat::AV_PIX_FMT_MEDIACODEC));
+        assert!(!offer_contains(
+            std::ptr::null(),
+            AVPixelFormat::AV_PIX_FMT_MEDIACODEC
+        ));
+    }
+
+    #[test]
+    fn callback_mapping_claims_mediacodec_kind() {
+        // A new HW kind must extend `get_format_callback_for` or decode
+        // silently falls back to software. Function-pointer equality pins
+        // the wiring without a GPU.
+        fn addr(
+            f: unsafe extern "C" fn(
+                *mut ffmpeg_sys_next::AVCodecContext,
+                *const AVPixelFormat,
+            ) -> AVPixelFormat,
+        ) -> usize {
+            f as usize
+        }
+        assert_eq!(
+            addr(get_format_callback_for(HwAccelKind::MediaCodec)),
+            addr(get_format_mediacodec)
+        );
+        // The MediaCodec arm is its own function, not an alias of another
+        // kind's arm (kind match, never a shared fallback).
+        assert_ne!(
+            addr(get_format_callback_for(HwAccelKind::MediaCodec)),
+            addr(get_format_vaapi)
+        );
+        assert_ne!(
+            addr(get_format_callback_for(HwAccelKind::MediaCodec)),
+            addr(get_format_cuda)
+        );
+    }
+
+    #[test]
+    fn mediacodec_pixfmt_value_is_described_hw_format() {
+        // `AV_PIX_FMT_MEDIACODEC` (`libavutil/pixfmt.h:316`) must be a
+        // non-negative, HWACCEL-flagged format distinct from the software
+        // formats — otherwise the extraction gate below could misroute it.
+        let mc = AVPixelFormat::AV_PIX_FMT_MEDIACODEC as i32;
+        assert!(mc >= 0, "MediaCodec pixfmt must be non-negative");
+        assert!(hwaccel_format_flagged(mc));
+        for sw in [
+            AVPixelFormat::AV_PIX_FMT_NV12 as i32,
+            AVPixelFormat::AV_PIX_FMT_YUV420P as i32,
+            AVPixelFormat::AV_PIX_FMT_P010LE as i32,
+        ] {
+            assert_ne!(mc, sw, "MediaCodec arm must not claim software format {sw}");
+        }
+    }
+
+    /// Live `AVCodecContext` with a pinned `GetFormatCtx` whose device is
+    /// null (no NDK surface on this box). Same harness shape as the CUDA /
+    /// VideoToolbox gate tests above.
+    struct GateHarness {
+        ctx: *mut ffmpeg_sys_next::AVCodecContext,
+        gfc: Box<GetFormatCtx>,
+    }
+
+    impl GateHarness {
+        fn new() -> Self {
+            // SAFETY: fresh context owned by this harness; freed in Drop.
+            unsafe {
+                use ffmpeg_sys_next::*;
+                let codec = avcodec_find_decoder(AVCodecID::AV_CODEC_ID_H264);
+                assert!(!codec.is_null(), "H.264 decoder missing from linked FFmpeg");
+                let ctx = avcodec_alloc_context3(codec);
+                assert!(!ctx.is_null(), "avcodec_alloc_context3 failed (OOM)");
+                let gfc = Box::new(GetFormatCtx {
+                    hw_device_ctx: std::ptr::null_mut(),
+                    hwdec_failed: AtomicBool::new(false),
+                });
+                (*ctx).opaque = &*gfc as *const GetFormatCtx as *mut std::ffi::c_void;
+                Self { ctx, gfc }
+            }
+        }
+
+        fn failed(&self) -> bool {
+            self.gfc.hwdec_failed.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for GateHarness {
+        fn drop(&mut self) {
+            // SAFETY: context owned by this harness; Drop runs once.
+            unsafe {
+                ffmpeg_sys_next::avcodec_free_context(&mut self.ctx);
+            }
+        }
+    }
+
+    #[test]
+    fn not_offered_falls_back_loud() {
+        let h = GateHarness::new();
+        let list = offered(&[AVPixelFormat::AV_PIX_FMT_NV12]);
+        // SAFETY: live context + NONE-terminated list.
+        let ret = unsafe { get_format_mediacodec(h.ctx, list.as_ptr()) };
+        assert!(h.failed(), "missing MediaCodec offer must set hwdec_failed");
+        assert_eq!(ret, AVPixelFormat::AV_PIX_FMT_NV12);
+    }
+
+    #[test]
+    fn offered_without_device_falls_back_loud() {
+        let h = GateHarness::new();
+        let list = offered(&[
+            AVPixelFormat::AV_PIX_FMT_NV12,
+            AVPixelFormat::AV_PIX_FMT_MEDIACODEC,
+        ]);
+        // SAFETY: live context + NONE-terminated list. `avctx` is non-null
+        // so `avcodec_default_get_format` returns the first offer.
+        let ret = unsafe { get_format_mediacodec(h.ctx, list.as_ptr()) };
+        assert!(h.failed(), "unusable MediaCodec device must set hwdec_failed");
+        assert_eq!(ret, AVPixelFormat::AV_PIX_FMT_NV12);
+    }
+
+    #[test]
+    fn device_create_fails_closed_without_surface() {
+        // No app surface exists on this box (and no NDK wiring this slice),
+        // so creation fails closed — with and without a would-be device
+        // pointer. Neither path may attempt a surfaceless FFmpeg device.
+        for native_device in [None, Some(0x1 as *mut std::ffi::c_void)] {
+            let err = match HwDeviceCtx::create(HwAccelKind::MediaCodec, None, native_device) {
+                Ok(_) => panic!("MediaCodec device creation must fail closed this slice"),
+                Err(e) => e,
+            };
+            let msg = err.to_string();
+            assert!(
+                msg.contains("ANativeWindow"),
+                "diagnostic must name the surface remainder: {msg}"
+            );
+            assert!(
+                msg.contains("NDK"),
+                "diagnostic must name the NDK-wave follow-up: {msg}"
+            );
+        }
+    }
+
+    /// Extraction gate: a MediaCodec frame fails closed with the NDK-wave
+    /// diagnostic on builds without the Android consumer. Needs the `ffmpeg`
+    /// CLI for the fixture (same skip rule as the materialise tests); the
+    /// gate itself needs no GPU or NDK.
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn mediacodec_frame_fails_closed_without_android_consumer() {
+        use std::process::Command;
+
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target")
+            .join(format!("mediacodec_fixtures_{}", std::process::id()));
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            eprintln!("SKIP: cannot create fixture dir {}: {e}", dir.display());
+            return;
+        }
+        let clip = dir.join("sw.mkv");
+        let gen = Command::new("ffmpeg")
+            .args(["-hide_banner", "-y", "-loglevel", "error"])
+            .args(["-f", "lavfi", "-i", "testsrc=size=64x48:rate=10:duration=1"])
+            .args(["-pix_fmt", "nv12", "-c:v", "rawvideo"])
+            .arg(&clip)
+            .status();
+        match gen {
+            Err(e) => {
+                eprintln!("SKIP: ffmpeg CLI not available: {e}");
+                return;
+            }
+            Ok(s) => assert!(s.success(), "ffmpeg fixture encode failed"),
+        }
+
+        let interrupt = Arc::new(AtomicBool::new(false));
+        let dec = match VideoDecoder::open(
+            clip.to_str().unwrap(),
+            HwAccelKind::Software,
+            None,
+            interrupt,
+        ) {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = std::fs::remove_file(&clip);
+                panic!("software decoder open failed: {e}");
+            }
+        };
+
+        // A synthetic frame header carrying AV_PIX_FMT_MEDIACODEC fails
+        // closed with the NDK-wave diagnostic. `data` stays null: the arm
+        // rejects before any plane is touched.
+        let fmt = AVPixelFormat::AV_PIX_FMT_MEDIACODEC as i32;
+        // SAFETY: zeroed bindgen struct, never passed to FFmpeg. Only
+        // `format` is read before the gate rejects.
+        let mut frame: ffmpeg_sys_next::AVFrame = unsafe { std::mem::zeroed() };
+        frame.format = fmt;
+        let err = dec
+            .extract_surface_handle(&frame, fmt)
+            .expect_err("MediaCodec frame must fail closed off Android");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("AImageReader"),
+            "diagnostic must name the missing consumer: {msg}"
+        );
+        assert!(
+            msg.contains("NDK"),
+            "diagnostic must name the NDK-wave follow-up: {msg}"
+        );
+
+        // The gate does not over-reject: a real software frame from the live
+        // decoder still extracts as software.
+        let mut dec = dec;
+        let mut saw_software = false;
+        while let Ok(Some(frame)) = dec.decode_one_frame() {
+            match &frame.handle {
+                HwSurfaceHandle::Software { .. } => saw_software = true,
+                _ => panic!("expected Software handle, got {:?}", frame.handle),
+            }
+            break;
+        }
+        assert!(saw_software, "fixture produced no frames");
+        let _ = std::fs::remove_file(&clip);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// BOX-GATED device proof (docs/31 §7.1–2): NDK surface handshake against
+    /// a real app surface, `AV_PIX_FMT_MEDIACODEC` offer-and-accept on real
+    /// silicon, first decoded frame with a non-null `AVMediaCodecBuffer`.
+    /// Ignored here: no NDK, no device, no emulator on this box.
+    ///
+    /// Device-box runbook: provisioned NDK box + Vulkan-capable ARM64 device
+    /// (or SwiftShader emulator image) per docs/31 D3; harness lends an
+    /// `ANativeWindow` pair (docs/31 §5); run with
+    /// `cargo test -p engine-decode --features ffmpeg -- --ignored` on that
+    /// box. Assert: (a) `HwDeviceCtx::create(MediaCodec, None,
+    /// Some(window))` succeeds; (b) per-codec probe log shows the
+    /// `get_format_mediacodec` arm returning `AV_PIX_FMT_MEDIACODEC`
+    /// (docs/31 §7.2 artifact); (c) first frame extracts to
+    /// `HwSurfaceHandle::MediaCodec` with non-null `buffer_ptr`;
+    /// (d) `av_mediacodec_release_buffer` with render set against the
+    /// `AImageReader` window acquires one `AImage` per frame (§7.3).
+    /// Pixel proofs (Tier-1 compare, Tier-0 import) belong to M3–M4, not here.
+    #[test]
+    #[ignore = "needs Android device + NDK surface + MediaCodec session (real HW, docs/31 §7.1-2)"]
+    fn hw_mediacodec_negotiation_and_first_frame() {}
+
+    /// BOX-GATED Tier-1 readback proof (docs/31 M3): HW decode → CPU readback
+    /// → upload pixel-compares against Tier-2 software within tolerance, with
+    /// the stall bound recorded. Ignored here: needs the device proof above
+    /// plus the NDK-wave interop readback arm.
+    ///
+    /// Device-box runbook: same box as above; decode the M1 Tier-2 PNG
+    /// fixture through MediaCodec, read back via the interop row, compare
+    /// (8-bit rounding tolerance, not bit-exact); record median frame time
+    /// vs Tier-2. See also `ColorMetadata` (crosses tiers untouched).
+    #[test]
+    #[ignore = "needs Android device + NDK-wave readback arm (Tier-1 compare, docs/31 M3)"]
+    fn hw_mediacodec_tier1_readback_compare() {}
 }
