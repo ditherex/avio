@@ -41,7 +41,7 @@ windows-d3d11va-vulkan = [
     "ash",
 ]
 
-# macOS: VideoToolbox CVPixelBuffer → IOSurface → MTLTexture
+# macOS: VideoToolbox CVPixelBuffer → CVMetalTextureCache → MTLTexture
 macos-videotoolbox-metal = [
     "engine-gpu-metal/metal",
     "engine-decode/ffmpeg",

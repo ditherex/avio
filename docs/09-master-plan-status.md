@@ -124,7 +124,7 @@ code, compile/link-verified only · **DESIGNED** = architecture fixed, not coded
 1. **Step 3** — lavapipe runtime validation (decode→import→render→acquire→release). Unblocks 2C and the only real frame-pool observation.
 2. **Step 4 / Phase 1 completion** — real GPU: VAAPI→DMA-BUF→VkImage→libplacebo→swapchain present. Proves the vertical slice and zero-copy.
 3. **Phase 2 completion** — wire the `VkImage` handoff into the webcore UI compositor on Linux.
-4. **Phase 3** — macOS/Metal (VideoToolbox→IOSurface→MTLTexture + present).
+4. **Phase 3** — macOS/Metal (VideoToolbox→CVMetalTextureCache→MTLTexture + present).
 5. **Phase 4** — Windows/D3D (D3D11VA native + D3D11VA→Vulkan).
 6. **Phase 5** — NVDEC fast path; audio backends (null→PipeWire→WASAPI→AUHAL); subtitle rendering runtime; HDR tone-mapping correctness; format coverage on real HW.
 7. **Phase 6** — freeze `ENGINE_API_VERSION` 1.0 after the UI has shipped on ≥2 platforms.
