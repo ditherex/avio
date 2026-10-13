@@ -219,3 +219,86 @@ fn sink_delay_pulls_speaker_back_and_correction_reanchors_clock() {
         "clock should follow the speaker, got {now}, speaker {expected_speaker}"
     );
 }
+
+// ── Audible-backend delay shape (box-gated, A1) ──────────────────────────────
+//
+// Box runbook: `docs/18-live-environment-tests.md` §7 (A1) + §12 V6/V10.
+// This is the `delay > 0` assertion shape the box runs against the real
+// audible backend selected by `open_default_backend` (cpal interim today,
+// PipeWire/WASAPI/AUHAL when those features are on). Headless runs select
+// `NullBackend` (no device ⇒ silence by design) and SKIP-clean: a null sink
+// drains instantly, so `delay > 0` is unprovable without hardware and must
+// never fail here.
+//
+// Box command (cpal interim):
+// ```sh
+// cargo test -p engine-audio --features cpal-output,ffmpeg --test av_sync_roundtrip audible_backend
+// ```
+// Expected on the box: backend name is not `"null"`, queued frames report
+// `delay_seconds > 0` while playing, and `AvSync` derives a speaker PTS
+// behind the written end (the V6 revalidation: device-delay correction
+// proven against a non-null sink). Fixture recipe: the sine WAVs generated
+// above (no binaries committed).
+#[test]
+fn audible_backend_reports_positive_delay_while_playing() {
+    use engine_audio::AudioBackend;
+
+    if !ffmpeg_available() {
+        eprintln!("SKIP: no ffmpeg CLI");
+        return;
+    }
+    let mut backend = engine_audio::open_default_backend();
+    if backend.name() == "null" {
+        eprintln!(
+            "SKIP: audible proof is box-gated (docs/18 §7 A1, §12 V6): \
+             no output device selected an audible backend on this machine"
+        );
+        return;
+    }
+    eprintln!("audible backend under test: {}", backend.name());
+    let adopted = backend
+        .init(engine_audio::AudioFormat {
+            sample_rate: 48000,
+            channels: 2,
+            format: engine_audio::SampleFormat::S16,
+        })
+        .expect("box backend must init");
+    assert_eq!(adopted.channels, 2);
+
+    // Queue 0.5 s of silence-tagged synthetic audio without starting: the
+    // delay must already be positive (samples in device + on the wire,
+    // `docs/08-audio-design.md` §4), deterministically, with no race.
+    let n = 48_000u32 / 2;
+    let frame = AudioFrame {
+        pts_us: 0,
+        sample_rate: 48000,
+        channels: 2,
+        sample_fmt: engine_audio::SampleFormat::S16.av_value(),
+        nb_samples: n,
+        data: vec![0u8; (n * 2 * 2) as usize],
+        frame_number: 0,
+    };
+    let dur = frame.duration_seconds();
+    backend.write(&frame).expect("write must queue");
+    backend.start();
+    let st = backend.get_state();
+    assert!(
+        st.delay_seconds > 0.0,
+        "audible backend must report delay > 0 while playing, got {}",
+        st.delay_seconds
+    );
+    // Speaker PTS = written end − delay: strictly behind the written end.
+    let written_end_us = (dur * 1_000_000.0) as i64;
+    let speaker_us = written_end_us - (st.delay_seconds * 1_000_000.0) as i64;
+    assert!(
+        speaker_us < written_end_us,
+        "speaker ({speaker_us}) must trail written end ({written_end_us})"
+    );
+    eprintln!(
+        "audible delay = {:.6}s, speaker trails by {} µs",
+        st.delay_seconds,
+        written_end_us - speaker_us
+    );
+    backend.reset();
+    backend.uninit();
+}

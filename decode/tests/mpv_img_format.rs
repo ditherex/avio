@@ -195,3 +195,106 @@ mod ffmpeg_desc {
         }
     }
 }
+
+// ── V9: live-decoder spot-checks (EXPECT-REVALIDATION) ───────────────────────
+//
+// `docs/18-live-environment-tests.md` §12 V9: the curated table above pins
+// descriptor *properties* only — no snapshot, no real-frame formats. The box
+// session re-runs the checks below on real iron:
+//
+// * Software half (runs headless wherever the ffmpeg CLI exists): decode one
+//   lavfi frame and assert the reported `pix_fmt` resolves to a descriptor
+//   with the geometry this table assumes. This is the VM-doable agreement
+//   pin between live decoder output and the curated rows.
+// * Hardware half (box-gated): same fixture decoded through VAAPI / NVDEC /
+//   D3D11VA / VideoToolbox must report the matching HW `pix_fmt` (VAAPI /
+//   CUDA / D3D11VA / VIDEOTOOLBOX) with `hwdec_failed() == false`
+//   (no-fallback-warning rule, docs/18 §5 T1 / §10). Those rows live in
+//   `interop/tests/tier1_readback_box.rs` next to the readback arms that
+//   consume the frames — this file only records the recipe so the two stay
+//   in sync:
+//
+// ```sh
+// ffmpeg -hide_banner -loglevel error -y \
+//   -f lavfi -i "testsrc2=size=320x240:rate=30:duration=2" \
+//   -c:v mpeg4 -pix_fmt yuv420p -g 12 "$OUT/v9.mp4"
+// cargo test -p engine-interop --test tier1_readback_box -- --ignored --nocapture
+// ```
+//
+// Fixtures are regenerated into a temp dir at test time (never committed).
+
+#[cfg(feature = "ffmpeg")]
+mod live_spotcheck {
+    use engine_decode::{HwAccelKind, HwSurfaceHandle, VideoDecoder};
+    use std::process::Command;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    fn ffmpeg_available() -> bool {
+        Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn software_frame_pixfmt_agrees_with_descriptor_table() {
+        if !ffmpeg_available() {
+            eprintln!("SKIP: no ffmpeg CLI");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("engine-v9-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("v9.mp4");
+        let status = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30:duration=2"])
+            .args(["-c:v", "mpeg4", "-pix_fmt", "yuv420p", "-g", "12"])
+            .arg(path.to_str().unwrap())
+            .output()
+            .expect("ffmpeg spawn failed");
+        if !status.status.success() {
+            eprintln!("SKIP: mpeg4 encoder missing");
+            return;
+        }
+        let interrupt = Arc::new(AtomicBool::new(false));
+        let mut dec = VideoDecoder::open(
+            path.to_str().unwrap(),
+            HwAccelKind::Software,
+            None,
+            interrupt,
+        )
+        .expect("software open must succeed");
+        let frame = dec
+            .decode_one_frame()
+            .expect("decode must succeed")
+            .expect("fixture must yield a frame");
+        assert!(!dec.hwdec_failed(), "software path never trips the HW gate");
+        match frame.handle {
+            HwSurfaceHandle::Software { width, height, pix_fmt } => {
+                assert_eq!((width, height), (320, 240), "dims agree with container");
+                // The reported id must resolve to a real descriptor whose
+                // geometry matches a curated-table row family (3-component
+                // 8-bit planar here — the repack-kernel arity assumption).
+                let ptr = unsafe {
+                    ffmpeg_sys_next::av_pix_fmt_desc_get(std::mem::transmute(pix_fmt))
+                };
+                assert!(!ptr.is_null(), "live pix_fmt {pix_fmt} must have a descriptor");
+                let d = unsafe { *ptr };
+                assert_eq!(d.nb_components, 3, "live pix_fmt {pix_fmt}");
+                eprintln!("V9-sw: live pix_fmt {pix_fmt} ({:?}) 320x240", unsafe {
+                    std::ffi::CStr::from_ptr(d.name)
+                });
+            }
+            #[allow(unreachable_patterns)]
+            other => panic!("software decode must yield a software handle, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(not(feature = "ffmpeg"))]
+#[test]
+fn live_spotcheck_skips_without_feature() {
+    eprintln!("SKIP: V9 live spot-check needs the decode `ffmpeg` feature (box: `cargo test -p engine-decode --features ffmpeg --test mpv_img_format`)");
+}
