@@ -397,6 +397,16 @@ impl Renderer {
                 return self.render_vaapi(frame);
             }
         }
+        #[cfg(all(
+            feature = "linux-nvdec-vulkan",
+            feature = "libplacebo",
+            target_os = "linux"
+        ))]
+        {
+            if matches!(frame.handle, engine_decode::HwSurfaceHandle::Nvdec { .. }) {
+                return self.render_nvdec(frame);
+            }
+        }
         Err(EngineError::InvalidState(format!(
             "unsupported surface type {:?}",
             frame.handle
@@ -469,6 +479,119 @@ impl Renderer {
 
         // `vk_frame` drops here, before `frame` returns its surface to the
         // decoder pool — the DMA-BUF fd chain must outlive the import.
+        let out =
+            pipeline
+                .pipeline
+                .render(&vk_frame, &params)
+                .map_err(|e| EngineError::GpuError {
+                    backend: "render".into(),
+                    msg: e.to_string(),
+                })?;
+
+        Ok(OutputFrame {
+            native_handle: out.vk_image as *mut c_void,
+            width: out.width,
+            height: out.height,
+            pts_seconds: frame.pts_seconds(),
+            color: frame.color_metadata.clone(),
+            crop: frame.crop,
+            orientation: frame.orientation,
+            d3d_frame: None,
+            recycle_drop: Some(Box::new(move || drop(out))),
+        })
+    }
+
+    /// NVDEC → Vulkan → libplacebo path (Linux, both features on). Tier 0 is
+    /// the CUDA-external-memory import with the decode-provided plane layout
+    /// (`HwFrame::nvdec_layout` — chroma pointer, device pitches, pixel
+    /// format, CUDA context; mpv `video/out/hwdec/hwdec_cuda.c:238-283`
+    /// `mapper_map`); Tier 1 is the synchronous `cuMemcpy2D` readback arm
+    /// (mpv `hwdec_cuda.c:260`) into the shared `render_software_upload`
+    /// tail — the same entry point as [`render_vaapi`](Self::render_vaapi)
+    /// and Tier 2 (docs/14 §4d, §6: Tier 1 and Tier 2 differ only in where
+    /// the bytes came from).
+    ///
+    /// Tier-1 middle slot (docs/14 §7 rule 2), same shape as `render_vaapi`:
+    /// a failed zero-copy import falls back per-frame to readback + software
+    /// upload on the same render thread (§8 — blocking calls stay here, no
+    /// new threads). The fallback stays silent: `tracing::debug` only, never
+    /// a bus warning (docs/14 §10.5). Readback errors propagate as `Err` into
+    /// the existing warned-once render-loop path — no new warning state.
+    ///
+    /// Without the decode-owned layout neither tier can run (both need the
+    /// chroma pointer, pitches, and context — the plain entries fail closed
+    /// rather than guess), so a layout failure returns before touching the
+    /// driver or device.
+    #[cfg(all(
+        feature = "linux-nvdec-vulkan",
+        feature = "libplacebo",
+        target_os = "linux"
+    ))]
+    fn render_nvdec(&mut self, frame: HwFrame) -> Result<OutputFrame, EngineError> {
+        let pipeline = self.pipeline.as_mut().ok_or_else(|| {
+            EngineError::InvalidState(
+                "NVDEC frame but no render pipeline — call engine_init_renderer first".into(),
+            )
+        })?;
+
+        let params = engine_render::RenderParams {
+            output_width: frame.width,
+            output_height: frame.height,
+            color: frame.color_metadata.clone(),
+            hdr_tonemapping: false,
+            deband: true,
+            scale_filter: String::new(),
+        };
+
+        let layout = frame.nvdec_layout().map_err(EngineError::from)?;
+        let rb_layout = engine_interop::linux_nvdec_vulkan::NvdecReadbackLayout {
+            pix_fmt: layout.pix_fmt,
+            chroma_device_ptr: layout.chroma_device_ptr,
+            src_pitches: layout.src_pitches,
+            cuda_context: layout.cuda_context,
+        };
+
+        let vk_frame =
+            engine_interop::linux_nvdec_vulkan::import_nvdec_to_vulkan_with_layout(
+                &frame,
+                &pipeline.device,
+                &rb_layout,
+            );
+        let vk_frame = match vk_frame {
+            Ok(vk_frame) => vk_frame,
+            Err(import_err) => {
+                tracing::debug!(
+                    error = %import_err,
+                    "nvdec zero-copy import failed; falling back to readback upload"
+                );
+                let cpu =
+                    engine_interop::linux_nvdec_vulkan::readback_nvdec_to_cpu_with_layout(
+                        &frame, &rb_layout,
+                    )
+                    .map_err(EngineError::from)?;
+                let out = pipeline
+                    .pipeline
+                    .render_software_upload(&cpu, &params)
+                    .map_err(|e| EngineError::GpuError {
+                        backend: "render".into(),
+                        msg: e.to_string(),
+                    })?;
+                return Ok(OutputFrame {
+                    native_handle: out.vk_image as *mut c_void,
+                    width: out.width,
+                    height: out.height,
+                    pts_seconds: frame.pts_seconds(),
+                    color: frame.color_metadata.clone(),
+                    crop: frame.crop,
+                    orientation: frame.orientation,
+                    d3d_frame: None,
+                    recycle_drop: Some(Box::new(move || drop(out))),
+                });
+            }
+        };
+
+        // `vk_frame` drops here, before `frame` returns its surface to the
+        // decoder pool — the CUDA/Vulkan handle chain must outlive the import.
         let out =
             pipeline
                 .pipeline
@@ -587,6 +710,21 @@ impl Renderer {
     fn render_vaapi(&mut self, _frame: HwFrame) -> Result<OutputFrame, EngineError> {
         Err(EngineError::InteropError(
             "VAAPI→Vulkan rendering requires the 'linux-vaapi-vulkan' + 'libplacebo' features"
+                .into(),
+        ))
+    }
+
+    /// NVDEC frames on builds without the full render stack (interop +
+    /// libplacebo) cannot be presented yet (same dual-definition pattern as
+    /// `render_vaapi`).
+    #[cfg(not(all(
+        feature = "linux-nvdec-vulkan",
+        feature = "libplacebo",
+        target_os = "linux"
+    )))]
+    fn render_nvdec(&mut self, _frame: HwFrame) -> Result<OutputFrame, EngineError> {
+        Err(EngineError::InteropError(
+            "NVDEC→Vulkan rendering requires the 'linux-nvdec-vulkan' + 'libplacebo' features"
                 .into(),
         ))
     }
@@ -1646,6 +1784,222 @@ mod tests {
             .render_software(synth_frame(4))
             .expect("passthrough must succeed");
         assert_eq!(out2.pts_seconds, 4.0 * 40_000.0 / 1_000_000.0);
+    }
+
+    /// Synthetic NVDEC frame (Linux-only handle). No live AVFrame guard, so
+    /// the Tier-1 layout extraction would fail downstream — but the dispatch
+    /// and pipeline gates run first, which is what these tests pin.
+    #[cfg(target_os = "linux")]
+    fn synth_nvdec_frame(frame_number: u64) -> HwFrame {
+        HwFrame::new(
+            HwSurfaceHandle::Nvdec { cu_device_ptr: 0 },
+            (frame_number * 40_000) as i64,
+            40_000,
+            64,
+            48,
+            frame_number,
+            ColorMetadata::default(),
+        )
+    }
+
+    /// Synthetic VAAPI frame (Linux-only handle). No DRM fd behind it, so
+    /// every render path fails cleanly — the warning-discipline probe below.
+    #[cfg(target_os = "linux")]
+    fn synth_vaapi_frame(frame_number: u64) -> HwFrame {
+        HwFrame::new(
+            HwSurfaceHandle::Vaapi {
+                surface_id: 1,
+                drm_device_fd: -1,
+            },
+            (frame_number * 40_000) as i64,
+            40_000,
+            64,
+            48,
+            frame_number,
+            ColorMetadata::default(),
+        )
+    }
+
+    /// With the full NVDEC stack but no attached pipeline, an NVDEC frame
+    /// must fail with a clean `InvalidState` naming the fix — never a panic,
+    /// never a silent success, never a driver touch (the pipeline gate runs
+    /// before layout extraction, import, and readback).
+    #[cfg(all(
+        feature = "linux-nvdec-vulkan",
+        feature = "libplacebo",
+        target_os = "linux"
+    ))]
+    #[test]
+    fn render_nvdec_needs_pipeline() {
+        let mut renderer = Renderer::new();
+        let err = match renderer.render_frame(synth_nvdec_frame(0)) {
+            Ok(_) => panic!("NVDEC must not render without a pipeline"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("no render pipeline"),
+            "error must name the fix, got: {msg}"
+        );
+    }
+
+    /// Without the NVDEC stack an NVDEC frame must fail with a clean
+    /// `EngineError` — never a panic, never a silent success. (With the
+    /// stack the same frame takes the `render_nvdec` arm above.) Linux-only:
+    /// the `Nvdec` handle variant itself is Linux-gated, like the Windows
+    /// `d3d11va_frame_errors_cleanly_off_target` twin.
+    #[cfg(all(
+        target_os = "linux",
+        not(all(feature = "linux-nvdec-vulkan", feature = "libplacebo"))
+    ))]
+    #[test]
+    fn nvdec_frame_errors_cleanly_without_stack() {
+        let mut renderer = Renderer::new();
+        let err = match renderer.render_frame(synth_nvdec_frame(0)) {
+            Ok(_) => panic!("NVDEC must not render without the Linux+nvdec stack"),
+            Err(e) => e,
+        };
+        assert!(
+            !err.to_string().is_empty(),
+            "import failure must carry a diagnostic, got empty"
+        );
+    }
+
+    /// Warning discipline (docs/14 §9, §10.5): per-frame render failures —
+    /// including Tier-1-exhausted frames — surface through the single
+    /// warned-once path, never as per-frame bus warnings. Drive five failing
+    /// VAAPI frames (no pipeline on any Linux config: stub builds hit the
+    /// unsupported-surface catch-all, full builds hit the no-pipeline gate)
+    /// through a live session and assert exactly one `Warning` reaches the
+    /// bus. The FIFO `EndOfStream` marker lands behind every frame, so the
+    /// observed `EndOfFile` proves all five failures were processed first.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn session_render_failures_warn_once() {
+        let (src_tx, src_rx) = bounded::<HwFrame>(8);
+        let source = Box::new(TestSource {
+            rx: src_rx,
+            seek_count: Arc::new(AtomicUsize::new(0)),
+        });
+
+        let event_bus = Arc::new(EventBus::new(64));
+        let state = Arc::new(Mutex::new(PlaybackState::Idle));
+        let mut session = PlaybackSession::new(
+            source,
+            Arc::clone(&event_bus),
+            Arc::clone(&state),
+            Arc::new(Mutex::new(PropertyRegistry::new())),
+            1,
+            0,
+            Some(1_000_000),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(MediaClock::new()),
+            Arc::new(Mutex::new(PlaybackParams::default())),
+        );
+
+        session.set_playing(true);
+        session.spawn();
+
+        for i in 0..5 {
+            src_tx.send(synth_vaapi_frame(i)).unwrap();
+        }
+        drop(src_tx);
+
+        // Wait for EndOfFile: every failure is FIFO-ahead of it. Count
+        // warnings from the start — the first loop must not discard them.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut saw_eof = false;
+        let mut warnings = 0usize;
+        while std::time::Instant::now() < deadline {
+            if let Some(ev) = event_bus.try_recv() {
+                match ev {
+                    EngineEvent::EndOfFile => {
+                        saw_eof = true;
+                        break;
+                    }
+                    EngineEvent::Warning(msg) => {
+                        warnings += 1;
+                        assert!(!msg.is_empty(), "warning must carry a diagnostic");
+                    }
+                    _ => {}
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(saw_eof, "EndOfFile must fire after the failing frames");
+
+        // Drain everything else: no second warning may arrive late.
+        std::thread::sleep(Duration::from_millis(100));
+        while let Some(ev) = event_bus.try_recv() {
+            if let EngineEvent::Warning(msg) = ev {
+                warnings += 1;
+                assert!(!msg.is_empty(), "warning must carry a diagnostic");
+            }
+        }
+        assert_eq!(
+            warnings, 1,
+            "five per-frame failures must produce exactly one bus warning"
+        );
+        assert_eq!(
+            session.output_len(),
+            0,
+            "failed frames must never reach the output queue"
+        );
+
+        session.shutdown();
+    }
+
+    /// Lavapipe loop core (§10.6), BOX-GATED: synthetic NV12 `CpuFrame` →
+    /// `render_software_upload` (the exact shared tail the Tier-1 per-frame
+    /// fallbacks call) → assert a live output handle with correct dims.
+    ///
+    /// Needs a Vulkan device — lavapipe ICD or real GPU. This VM has neither
+    /// (no ICD), so this stays `#[ignore]`d here and runs on a lavapipe box
+    /// with:
+    /// `cargo test -p engine-ffi --features linux-vaapi-vulkan,libplacebo,linux-nvdec-vulkan tier1_upload_loop_lavapipe -- --ignored`.
+    /// Do NOT claim it ran until it goes green there.
+    #[cfg(all(
+        feature = "linux-nvdec-vulkan",
+        feature = "libplacebo",
+        target_os = "linux"
+    ))]
+    #[test]
+    #[ignore = "box-gated (§10.6): needs a Vulkan device (lavapipe ICD or real GPU)"]
+    fn tier1_upload_loop_lavapipe() {
+        use engine_decode::CpuFrame;
+        use engine_gpu_vulkan::VulkanDevice;
+        use engine_render::{RenderParams, RenderPipeline};
+
+        let device =
+            VulkanDevice::create(None).expect("lavapipe box must create a device");
+        let pipeline =
+            RenderPipeline::create(&device).expect("lavapipe box must create a pipeline");
+
+        // 64×48 NV12, compact strides, mid-grey content.
+        let cpu = CpuFrame::new(
+            64,
+            48,
+            CpuFrame::PIX_FMT_NV12,
+            [vec![0x80u8; 64 * 48], vec![0x80u8; 64 * 24]],
+            [64, 64],
+            ColorMetadata::default(),
+            0,
+        )
+        .expect("synthetic CpuFrame must validate");
+        let params = RenderParams {
+            output_width: 64,
+            output_height: 48,
+            color: ColorMetadata::default(),
+            hdr_tonemapping: false,
+            deband: true,
+            scale_filter: String::new(),
+        };
+        let out = pipeline
+            .render_software_upload(&cpu, &params)
+            .expect("lavapipe upload must succeed");
+        assert_ne!(out.vk_image, 0, "upload must yield a live VkImage");
+        assert_eq!((out.width, out.height), (64, 48));
     }
 
     /// The frame-channel bound feeds the D3D11VA pool formula: changing one
