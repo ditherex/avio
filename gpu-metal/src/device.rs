@@ -70,14 +70,16 @@
 //! 6. Unmap: release each plane ref + `CVMetalTextureCacheFlush(cache, 0)`
 //!    (`hwdec_vt_pl.m:135-148`).
 //!
-//! NOTE (flagged for the interop owner, not fixed here): the Tier-0 doc
-//! comment in `interop/src/macos_videotoolbox_metal.rs:1-12` describes
-//! `CVPixelBufferGetIOSurface` → `newTextureWithDescriptor:iosurface:plane:`.
-//! Both APIs are real (the selector is verified above; `GetIOSurface` is a
-//! real CoreVideo C function), but mpv's shipped path is the texture-cache
-//! variant, which never calls `GetIOSurface`. The Mac box should reconcile
-//! the two before hardware runs — texture-cache first (it is the proven
-//! sequence), IOSurface-direct only with its own proof.
+//! NOTE (reconciled by the Tier-0 rewrite in
+//! `interop/src/macos_videotoolbox_metal.rs`): that module's import stub now
+//! documents the texture-cache sequence (`CVMetalTextureCacheCreate` →
+//! per-plane create-from-image → `GetTexture` → flush, with mpv cites) and
+//! keeps the IOSurface-direct composition
+//! (~~`CVPixelBufferGetIOSurface` →
+//! `newTextureWithDescriptor:iosurface:plane:`~~) only as a struck-out
+//! legacy note (ships on the GL flavor, `hwdec_mac_gl.c:92`, never Metal).
+//! Both APIs stay real (the selector is verified above; `GetIOSurface` is a
+//! real CoreVideo C function) — only the composition claim changed.
 //!
 //! ## 2. Sizing ownership (`ass_set_frame_size` analogue)
 //!
