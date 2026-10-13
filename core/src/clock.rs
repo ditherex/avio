@@ -91,7 +91,7 @@ impl MediaClock {
     ///
     /// Called when a new file is loaded; mirrors mpv resetting
     /// `mpctx->playback_pts = MP_NOPTS_VALUE` before starting the next file
-    /// (`playloop.c:266`), so a fresh file reports position 0 rather than the
+    /// (`playloop.c:253-285`), so a fresh file reports position 0 rather than the
     /// previous file's clock.
     pub fn reset(&self) {
         self.position_us.store(-1, Ordering::Release);

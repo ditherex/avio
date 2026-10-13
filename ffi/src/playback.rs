@@ -100,8 +100,8 @@ pub(crate) enum PlaybackCommand {
 
 /// Clamp an absolute seek target (seconds) to the playable range, in
 /// microseconds. Mirrors mpv: the reported playback position is clamped to
-/// `[0, length]` (`get_playback_time`, `playloop.c:555-569`) and negative
-/// targets clamp to 0 (`cmd_seek`, `command.c:5953-5960`). When the duration is
+/// `[0, length]` (`get_playback_time`, `playloop.c:573-586`) and negative
+/// targets clamp to 0 (`cmd_seek`, `command.c:5986-6025`). When the duration is
 /// unknown the target is only clamped below 0; the demuxer clamps within its
 /// own range either way.
 pub(crate) fn clamp_seek_us(seconds: f64, duration_us: Option<i64>) -> i64 {
@@ -1963,7 +1963,7 @@ impl RenderThread {
         self.shared.event_bus.push(EngineEvent::EndOfFile);
         // Freeze the position at the end of the stream (mpv stops the video
         // clock at EOF; the reported position clamps to the file length —
-        // `get_playback_time`, `playloop.c:555-569`).
+        // `get_playback_time`, `playloop.c:573-586`).
         self.clock.pause();
         tracing::info!("end of stream: all frames presented");
     }
@@ -2998,8 +2998,8 @@ mod tests {
     }
 
     /// `clamp_seek_us` mirrors mpv's clamp semantics: negative targets clamp to
-    /// 0 (`cmd_seek`, `command.c:5953-5960`) and targets past the end clamp to
-    /// the duration (`get_playback_time`, `playloop.c:555-569`).
+    /// 0 (`cmd_seek`, `command.c:5986-6025`) and targets past the end clamp to
+    /// the duration (`get_playback_time`, `playloop.c:573-586`).
     #[test]
     fn clamp_seek_us_clamps_to_playable_range() {
         assert_eq!(clamp_seek_us(-5.0, Some(1_000_000)), 0);

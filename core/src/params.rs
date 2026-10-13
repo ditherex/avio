@@ -7,7 +7,8 @@
 //! speed; event bus for all) and are wired to audio hardware in Phase 5.
 //!
 //! mpv reference: `MPOpts` fields `softvol_volume`, `playback_speed`,
-//! `softvol_mute` (`player/command.c` property table, lines ~4609–4693).
+//! `softvol_mute` (`player/command.c` volume rows `mp_property_volume` /
+//! `mp_property_volume_gain`, lines ~1777–1803).
 
 /// Mutable playback parameters, shared across threads via `Arc<Mutex<PlaybackParams>>`.
 ///
@@ -30,7 +31,7 @@ pub struct PlaybackParams {
     /// thread's pacing. Pitch correction is not implemented (Phase 5).
     ///
     /// mpv: `MPOpts::playback_speed`, `mp_property_playback_speed`,
-    /// `command.c:452`.
+    /// `command.c:456`.
     pub speed: f64,
 
     /// Soft-mute flag (mpv `mute`, default false).

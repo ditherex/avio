@@ -107,7 +107,8 @@ mod tests {
     /// Commands accepted mid-seek. mpv treats seeks as asynchronous: a
     /// play/pause/seek/load issued while one is in flight is honoured and the
     /// seek's completion lands in the resulting state (`player/command.c`
-    /// command dispatcher; seek coalescing in `handle_seek_command`).
+    /// command dispatcher; seek coalescing via `queue_seek` /
+    /// `execute_queued_seek` / `mp_seek`, `player/playloop.c:307+`).
     #[test]
     fn commands_allowed_during_seek() {
         assert!(PlaybackState::Seeking.can_play());

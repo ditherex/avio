@@ -191,7 +191,7 @@ unsafe fn stream_language(st: *const ffmpeg_sys_next::AVStream) -> Option<String
     }
 }
 
-/// Collect `fmt_ctx->chapters`, mirroring mpv `demux_lavf.c:1584-1590`
+/// Collect `fmt_ctx->chapters`, mirroring mpv `demux_lavf.c:1610-1615`
 /// (title via `av_dict_get(c->metadata, "title", NULL, 0)`, start rescaled
 /// from the chapter time base). Ends are rescaled the same way; the chapter
 /// title is the only tag surfaced (mpv moves the whole dict into chapter

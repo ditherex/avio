@@ -2,7 +2,7 @@
 //!
 //! Control-plane only: owned by `EngineCtx` (`ffi/src/lib.rs`), never shared
 //! with the decode/render threads. mpv reference: playlist core behind
-//! `player/command.c:4722-4728` (verified 2026-10-10).
+//! `player/command.c:4723-4734` (verified 2026-10-10).
 
 /// One playlist entry: the path exactly as handed to append/load.
 #[derive(Debug, Clone, PartialEq, Eq)]
