@@ -59,6 +59,8 @@ use engine_decode::{
     VideoDecoder,
 };
 use engine_gpu_d3d::{D3dDevice, D3dFrame};
+#[cfg(target_os = "macos")]
+use engine_gpu_metal::MetalDevice;
 use parking_lot::Mutex;
 
 // ── Frames-in-flight bounds (Mode-A sync contract, docs/24 §2.4) ────────────
@@ -345,6 +347,16 @@ pub(crate) struct Renderer {
     /// it; `None` off the D3D11 path. `D3dDevice` is `Clone` (COM AddRef),
     /// so the `EngineCtx` copy stays alive independently.
     d3d11_device: Option<D3dDevice>,
+    /// macOS Metal device, moved into the render thread at spawn (mirrors
+    /// `attach_d3d11_device`). The `render_videotoolbox` arm imports through
+    /// it; `None` off the VideoToolbox path. `MetalDevice` is `Send + Sync`,
+    /// so sharing it here is thread-safe. Always `None` until the Phase-3
+    /// `engine_metal_wrap_device` spawn wiring lands (see
+    /// `attach_metal_device`) — until then VT frames fail clean, never silent.
+    ///
+    /// COMPILE-UNVERIFIABLE-HERE: macOS-only field; compiled out on Linux.
+    #[cfg(target_os = "macos")]
+    metal_device: Option<MetalDevice>,
     /// Warn about the software passthrough at most once.
     warned_software: bool,
 }
@@ -355,6 +367,8 @@ impl Renderer {
             #[cfg(feature = "libplacebo")]
             pipeline: None,
             d3d11_device: None,
+            #[cfg(target_os = "macos")]
+            metal_device: None,
             warned_software: false,
         }
     }
@@ -370,6 +384,21 @@ impl Renderer {
     /// stays alive). Called once when the threads spawn.
     pub(crate) fn attach_d3d11_device(&mut self, device: Option<D3dDevice>) {
         self.d3d11_device = device;
+    }
+
+    /// Attach the shared Metal device (Phase-3 follow-up wires
+    /// `engine_metal_wrap_device` through at spawn, mirroring the D3D11
+    /// path in `ffi/src/lib.rs`). Called once when the threads spawn.
+    /// Until then the field stays `None` and VideoToolbox frames fail clean
+    /// (never silent).
+    ///
+    /// COMPILE-UNVERIFIABLE-HERE: macOS-only; compiled out on Linux.
+    /// `allow(dead_code)`: no `lib.rs` call site exists yet (that wiring is
+    /// the Phase-3 step) — remove the attribute when the spawn call lands.
+    #[cfg(target_os = "macos")]
+    #[allow(dead_code)]
+    pub(crate) fn attach_metal_device(&mut self, device: Option<MetalDevice>) {
+        self.metal_device = device;
     }
 
     fn render_frame(&mut self, frame: HwFrame) -> Result<OutputFrame, EngineError> {
@@ -406,6 +435,19 @@ impl Renderer {
             if matches!(frame.handle, engine_decode::HwSurfaceHandle::Nvdec { .. }) {
                 return self.render_nvdec(frame);
             }
+        }
+        // `VideoToolbox` exists only on macOS (per-OS handle gating in
+        // `decode/src/hw_frame.rs`, same as `Vaapi`/`Nvdec` on Linux and
+        // `D3d11va` on Windows).
+        //
+        // COMPILE-UNVERIFIABLE-HERE: macOS-only arm; the Linux VM compiles
+        // it out entirely. macOS CI must check it.
+        #[cfg(target_os = "macos")]
+        if matches!(
+            frame.handle,
+            engine_decode::HwSurfaceHandle::VideoToolbox { .. }
+        ) {
+            return self.render_videotoolbox(frame);
         }
         Err(EngineError::InvalidState(format!(
             "unsupported surface type {:?}",
@@ -727,6 +769,94 @@ impl Renderer {
             "NVDEC→Vulkan rendering requires the 'linux-nvdec-vulkan' + 'libplacebo' features"
                 .into(),
         ))
+    }
+
+    /// VideoToolbox → Metal (macOS). Tier 0 is the zero-copy IOSurface →
+    /// `MTLTexture` import (`import_videotoolbox_to_metal`: `CVPixelBuffer`
+    /// → `IOSurfaceRef` → `newTextureWithDescriptor:iosurface:plane:`; mpv
+    /// `video/out/hwdec/hwdec_vt.c:59-140` map/unmap orchestration via
+    /// `interop_map`/`interop_unmap`, `video/out/hwdec/hwdec_vt_pl.m:225`
+    /// plane-count assert, `:238-239` per-plane `GetWidth/HeightOfPlane`).
+    ///
+    /// Tier 1 (docs/14 §7 rule 2, §4c): when the import fails, the frame
+    /// falls back per-frame to `readback_videotoolbox_to_cpu` (Apple lock
+    /// contract: `CVPixelBufferLockBaseAddress(ReadOnly)` blocks until decode
+    /// completes — the row's entire sync story, §8 — then per-plane memcpy +
+    /// unlock) on the same render thread (no new threads). The fallback stays
+    /// silent: `tracing::debug` only, never a bus warning (docs/14 §10.5).
+    /// Readback errors propagate as `Err` into the existing warned-once
+    /// render-loop path — no new warning state.
+    ///
+    /// PHASE-3 GAP (explicit): the Metal CPU-upload helper
+    /// (`newBufferWithBytes` + blit into the `IOSurface`-backed texture,
+    /// docs/14 §6) lives in the Metal row module per §9 steps 5–6 and does
+    /// not exist yet, so a successful readback currently ends in a clean
+    /// `InteropError` — fail-clean into the warned-once path, never a
+    /// silently skipped frame. The readback still runs on hardware: it
+    /// validates the lock/copy arm end to end where the stub Tier 0 cannot.
+    /// Closing the gap is a `gpu-metal`/`interop` task; this arm's shape
+    /// (import → readback → upload tail) does not change when it lands.
+    ///
+    /// COMPILE-UNVERIFIABLE-HERE: macOS-only (`target_os = "macos"`).
+    /// Nothing in this arm compiles on the Linux VM (the `VideoToolbox`
+    /// handle variant, the `macos_videotoolbox_metal` module, and the
+    /// `metal_device` field are all macOS-gated). macOS CI must run
+    /// `cargo check -p engine-ffi` plus the `videotoolbox_*` test below.
+    /// The macOS box enables the readback row explicitly with
+    /// `--features engine-interop/macos-videotoolbox-metal` (same deliberate
+    /// non-coupling as the Windows `d3d11` + `windows-d3d11va-d3d` pair: no
+    /// FFI feature implies the FFmpeg-linked row); without it the module
+    /// stubs fail loud (`NotBuilt`), never silent.
+    #[cfg(target_os = "macos")]
+    fn render_videotoolbox(&mut self, frame: HwFrame) -> Result<OutputFrame, EngineError> {
+        let device = self.metal_device.as_ref().ok_or_else(|| {
+            EngineError::InvalidState(
+                "VideoToolbox frame but no Metal device — engine_metal_wrap_device was not used"
+                    .into(),
+            )
+        })?;
+
+        let metal_frame =
+            engine_interop::macos_videotoolbox_metal::import_videotoolbox_to_metal(&frame, device);
+        let metal_frame = match metal_frame {
+            Ok(metal_frame) => metal_frame,
+            Err(import_err) => {
+                tracing::debug!(
+                    error = %import_err,
+                    "videotoolbox zero-copy import failed; falling back to readback upload"
+                );
+                // Discarded pending the Phase-3 upload helper (see gap note
+                // above): the lock/copy still validates the Tier-1 arm on
+                // hardware. Underscore binding keeps the intent explicit.
+                let _cpu =
+                    engine_interop::macos_videotoolbox_metal::readback_videotoolbox_to_cpu(&frame)
+                        .map_err(EngineError::from)?;
+                // `frame` (and its retained `CVPixelBuffer`) releases when it
+                // drops at function end — the synchronous lock/copy above
+                // already holds no reference, so Tier 1 pins the surface for
+                // less time than Tier 0 holds the texture (docs/14 §5).
+                return Err(EngineError::InteropError(
+                    "VideoToolbox Tier-1 upload to Metal not yet implemented (Phase-3 follow-up)"
+                        .into(),
+                ));
+            }
+        };
+
+        Ok(OutputFrame {
+            native_handle: metal_frame.mtl_texture as *mut c_void,
+            width: metal_frame.width,
+            height: metal_frame.height,
+            pts_seconds: frame.pts_seconds(),
+            color: frame.color_metadata.clone(),
+            crop: frame.crop,
+            orientation: frame.orientation,
+            d3d_frame: None,
+            // No `MetalFrame` field on `OutputFrame`: the retained texture
+            // is released when this closure runs wherever the `OutputFrame`
+            // itself drops. Tier 0 never succeeds while the import is a
+            // stub, so this tail is construction-verified only until Phase 3.
+            recycle_drop: Some(Box::new(move || drop(metal_frame))),
+        })
     }
 
     /// Software frames: Tier-2 upload when the render stack is present,
@@ -1843,6 +1973,30 @@ mod tests {
         );
     }
 
+    /// With the full VAAPI stack but no attached pipeline, a VAAPI frame
+    /// must fail with a clean `InvalidState` naming the fix — never a panic,
+    /// never a silent success, never a driver touch (the pipeline gate runs
+    /// before import and readback). Mirror of `render_nvdec_needs_pipeline`;
+    /// pins the VAAPI Tier-0→Tier-1 tail entry gate.
+    #[cfg(all(
+        feature = "linux-vaapi-vulkan",
+        feature = "libplacebo",
+        target_os = "linux"
+    ))]
+    #[test]
+    fn render_vaapi_needs_pipeline() {
+        let mut renderer = Renderer::new();
+        let err = match renderer.render_frame(synth_vaapi_frame(0)) {
+            Ok(_) => panic!("VAAPI must not render without a pipeline"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("no render pipeline"),
+            "error must name the fix, got: {msg}"
+        );
+    }
+
     /// Without the NVDEC stack an NVDEC frame must fail with a clean
     /// `EngineError` — never a panic, never a silent success. (With the
     /// stack the same frame takes the `render_nvdec` arm above.) Linux-only:
@@ -2050,6 +2204,42 @@ mod tests {
         assert!(
             !err.to_string().is_empty(),
             "import failure must carry a diagnostic, got empty"
+        );
+    }
+
+    /// A VideoToolbox frame on macOS without an attached Metal device must
+    /// fail with a clean `EngineError` naming the fix — never a panic, never
+    /// a silent success, never a driver touch (the device gate runs before
+    /// import and readback). (With the device + import row the same arm
+    /// imports zero-copy; without a device to import with there is only the
+    /// clean error.) macOS-only: the `VideoToolbox` handle variant itself is
+    /// macOS-gated, so Linux has no such frame to feed this arm.
+    ///
+    /// COMPILE-UNVERIFIABLE-HERE: macOS-only test; the Linux VM compiles it
+    /// out (same pattern as `d3d11va_frame_errors_cleanly_off_target` on
+    /// Windows). macOS CI must run it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn videotoolbox_frame_errors_cleanly_without_device() {
+        let frame = HwFrame::new(
+            HwSurfaceHandle::VideoToolbox {
+                cv_pixel_buffer: std::ptr::null_mut(),
+            },
+            0,
+            40_000,
+            64,
+            48,
+            0,
+            ColorMetadata::default(),
+        );
+        let mut renderer = Renderer::new();
+        let err = renderer
+            .render_frame(frame)
+            .expect_err("VideoToolbox must not render without a Metal device");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("no Metal device"),
+            "error must name the fix, got: {msg}"
         );
     }
 
