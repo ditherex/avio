@@ -372,3 +372,19 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     `drm_fourcc_to_vk_format` mapping; the G16 view alternative stays a
     box-probe note, not a second path). Box-gated: live-handle wrap,
     win32 loader on hardware, NT msvc compile (ffmpeg sysroot gate).
+39. Four-way wave merged (coordinator, smallest-first, mid-session box
+    reset recovered via full re-provision): `agent/lavapipe-ci` (1-line
+    `ci-matrix` cover for the landed lavapipe job's `libplacebo` inputs)
+    → `agent/pixel-prep` (docs/18 oracle-first commands + 1080p regen +
+    R11 no-CMake fix, docs/22 VIDEO_SUPPORT-landed marks, ASCII scripts;
+    stale 470/472 counts in docs/20:325 + docs/13:109 + ffi AGENTS.md:12
+    flagged, truth is 474 Unix / 472 Windows) → `agent/boxproof-scaff`
+    (tests-only A1/T0/T1/T2/V9/HDR gated scaffolding, 8 files, no src)
+    → `agent/tier1-tails` (NVDEC `render_nvdec` arm in `ffi/src/playback.rs`
+    + `linux-nvdec-vulkan` ffi feature, additive-only, zero ABI change;
+    warning-discipline test pins §10.5). Matrix on the merged tree:
+    stub/baseline/nvdec-combo/all-targets 0 errors, header ✓, headless
+    505/505, full-feature lib 117/117 (known
+    `stream_load_dispatch_reaches_the_handler` stall skipped per filed
+    flake), C 10/10. Only `main` remains. Left: VAAPI/D3D/VT `render_frame`
+    wiring tails + lavapipe loop (step 8 remainder) + box runs.

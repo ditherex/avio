@@ -96,7 +96,7 @@ code, compile/link-verified only · **DESIGNED** = architecture fixed, not coded
 | Item | Status |
 |---|---|
 | Zero-copy decode→GPU and GPU→UI | DESIGNED/COMPILE; runtime-unverified |
-| Tier-1 fallback (HW→readback→upload) + per-codec probing | PARTIAL — Steps 1–7 code-landed headless (carrier, upload, VAAPI readback, probing cache, D3D staging, VT lock, NVDEC copy). Step 8 lavapipe loop and `render_frame` wiring tails stay pending. Box runs stay pending. |
+| Tier-1 fallback (HW→readback→upload) + per-codec probing | PARTIAL — Steps 1–7 code-landed headless (carrier, upload, VAAPI readback, probing cache, D3D staging, VT lock, NVDEC copy) + NVDEC `render_frame` arm (`render_nvdec`, additive, zero ABI change). Step 8 lavapipe loop and VAAPI/D3D/VT wiring tails stay pending. Box runs stay pending. |
 | Principle 6 ("two platforms prove the architecture first") | respected (D3D last) — but **0** platforms runtime-proven yet |
 | Frame-pool reuse (Step 2C) | NOT STARTED — hardware-gated (needs runnable libplacebo) |
 | A/V sync (audio buffer by PTS + delay→clock correction) | DONE (headless) | `core/sync.rs` (`PtsQueue`/`AvSync`) + `audio/tests/av_sync_roundtrip.rs` |
