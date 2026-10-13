@@ -695,6 +695,63 @@ unsafe extern "C" fn get_format_mediacodec(
     unsafe { avcodec_default_get_format(avctx, pix_fmts) }
 }
 
+/// Called by FFmpeg when a VDPAU decoder needs its output format
+/// (VDPAU readback-first arm).
+///
+/// Same contract as [`get_format_cuda`] for `AV_PIX_FMT_VDPAU`
+/// (`libavutil/pixfmt.h:194`): scan, set up, return the HW format on success,
+/// else record `hwdec_failed` and fall back LOUD to
+/// `avcodec_default_get_format`. mpv oracle: `vd_lavc.c:get_format_hwdec` +
+/// `init_generic_hwaccel`, with the autoprobe contrast that direct `vdpau`
+/// is `HWDEC_FLAG_AUTO` but NOT whitelisted (`vd_lavc.c:278`) while
+/// `vdpau-copy` is (`:287`) — the copy/readback variant is the
+/// `--hwdec=auto`-eligible one, which is why the probe order below leads
+/// with readback (readback-first verdict, docs/04-decisions.md 2026-10-13
+/// VDPAU entry).
+///
+/// No VDPAU or X11 calls here: the setup path is the generic FFmpeg
+/// frames-context sequence (mpv registers no per-hwctx refine for VDPAU;
+/// `AVHWFramesContext.hwctx` is unused for VDPAU,
+/// `libavutil/hwcontext_vdpau.h:41`). On this box the device gate in
+/// [`HwDeviceCtx::create`][crate::hw_accel::HwDeviceCtx] fails closed first
+/// (no X11 display), so the offered-without-device test below pins the loud
+/// fallback, never a silent one.
+#[cfg(feature = "ffmpeg")]
+unsafe extern "C" fn get_format_vdpau(
+    avctx: *mut ffmpeg_sys_next::AVCodecContext,
+    pix_fmts: *const ffmpeg_sys_next::AVPixelFormat,
+) -> ffmpeg_sys_next::AVPixelFormat {
+    use ffmpeg_sys_next::*;
+
+    set_hwdec_failed(avctx, false);
+
+    let offered = offer_contains(pix_fmts, AVPixelFormat::AV_PIX_FMT_VDPAU);
+    if offered {
+        // SAFETY: `avctx` is the live codec context FFmpeg called us with.
+        match unsafe {
+            setup_generic_hw_frames(avctx, AVPixelFormat::AV_PIX_FMT_VDPAU)
+        } {
+            Ok(()) => return AVPixelFormat::AV_PIX_FMT_VDPAU,
+            Err(msg) => {
+                tracing::warn!(
+                    msg,
+                    "VDPAU frames-context setup failed; falling back to software"
+                );
+            }
+        }
+    }
+
+    set_hwdec_failed(avctx, true);
+    if offered {
+        tracing::warn!("VDPAU offered but unusable; software fallback (hwdec_failed)");
+    } else {
+        tracing::warn!(
+            "AV_PIX_FMT_VDPAU not offered by decoder; software fallback (hwdec_failed)"
+        );
+    }
+    unsafe { avcodec_default_get_format(avctx, pix_fmts) }
+}
+
 /// The `get_format` callback for an [`HwAccelKind`].
 ///
 /// Headless-pinned: decoding on real hardware needs a GPU, but this mapping
@@ -712,6 +769,7 @@ fn get_format_callback_for(
         HwAccelKind::Nvdec => get_format_cuda,
         HwAccelKind::VideoToolbox => get_format_videotoolbox,
         HwAccelKind::MediaCodec => get_format_mediacodec,
+        HwAccelKind::Vdpau => get_format_vdpau,
         HwAccelKind::Vaapi | HwAccelKind::Software => get_format_vaapi,
     }
 }
@@ -784,6 +842,82 @@ impl MediacodecProbeTier {
                 HwAccelKind::MediaCodec
             }
             MediacodecProbeTier::Software => HwAccelKind::Software,
+        }
+    }
+}
+
+// ── VDPAU tier-probe order (readback-first arm) ───────────────────────────────
+//
+// Decode-side hook so VDPAU participates in the Tier 0→1→2 ladder with
+// Tier-1-readback-FIRST (docs/04-decisions.md 2026-10-13 VDPAU entry). The
+// future Linux open path trials these in order; each trial decodes with
+// [`decode_kind`][VdpauProbeTier#method.decode_kind] and presents through
+// the named tier's vehicle.
+//
+// There is deliberately NO `ZeroCopy` tier here — not even a gated one.
+// mpv's only VDPAU mapper is the GL/X11-gated `vdpau-gl` driver
+// (`video/out/opengl/hwdec_vdpau.c:239-242`, compiled only with
+// `vdpau-gl-x11` per `meson.build:1544`), there is no Vulkan or dmabuf
+// mapper anywhere in the tree, and the verdict keeps a zero-copy VDPAU→GL
+// mapper OUT. The ladder is HW-decode+readback, then software.
+//
+// The readback tier is box-gated: it needs VDPAU-capable (Nouveau/NVIDIA)
+// hardware plus a running X11 display, neither of which exists on this box
+// (`ldconfig` shows no libvdpau and no libX11). The Nouveau-box consumer
+// skips the gated tier until the ignored proofs below land. Nothing here
+// claims on-device behavior.
+
+/// Decode-side trial tier for one VDPAU probe attempt.
+///
+/// Mirrors the `DecodeTier` vocabulary in `ffi/src/lib.rs` (`Tier1` = HW
+/// decode + readback upload, `Tier2` = SW decode + upload) without depending
+/// on the FFI crate (dependency direction is `ffi → decode`). There is no
+/// `Tier0`/zero-copy member: see the section note above.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VdpauProbeTier {
+    /// HW decode + `av_hwframe_transfer_data` readback upload. FIRST probe:
+    /// pixel-compare against Tier-2 within tolerance is the box proof, and
+    /// mpv's own autoprobe makes the copy variant (`vdpau-copy`,
+    /// `vd_lavc.c:287`) the `--hwdec=auto`-eligible one while direct
+    /// `vdpau` (`:278`) is probed but not eligible.
+    /// BOX-GATED: needs VDPAU-capable hardware + X11 (see above).
+    Readback,
+    /// Software decode + upload. Always available; proves the surface, the
+    /// swapchain, the harness contract, and the clock before any VDPAU work.
+    /// A box with no VDPAU hardware ends here with no spurious warning.
+    Software,
+}
+
+impl VdpauProbeTier {
+    /// Trial order: readback first (gated), software last.
+    pub fn probe_order() -> [VdpauProbeTier; 2] {
+        use VdpauProbeTier::*;
+        [Readback, Software]
+    }
+
+    /// True while the tier needs an on-device proof before trials may run it.
+    pub fn is_box_gated(self) -> bool {
+        matches!(self, VdpauProbeTier::Readback)
+    }
+
+    /// Why a gated tier is gated (informational; `None` when runnable).
+    pub fn box_gate_reason(self) -> Option<&'static str> {
+        match self {
+            VdpauProbeTier::Readback => Some(
+                "VDPAU readback needs VDPAU-capable (Nouveau/NVIDIA) hardware \
+                 plus a running X11 display; this box has neither (no libvdpau, \
+                 no libX11). Trial runs only on the Nouveau box after the \
+                 hw_vdpau_* proofs land",
+            ),
+            VdpauProbeTier::Software => None,
+        }
+    }
+
+    /// The [`HwAccelKind`] a trial at this tier decodes with.
+    pub fn decode_kind(self) -> HwAccelKind {
+        match self {
+            VdpauProbeTier::Readback => HwAccelKind::Vdpau,
+            VdpauProbeTier::Software => HwAccelKind::Software,
         }
     }
 }
@@ -1445,6 +1579,18 @@ impl VideoDecoder {
             }
         }
 
+        // VDPAU: `data[3]` holds the `VdpVideoSurface` — the one HW payload
+        // slot stated in FFmpeg header text (`libavutil/pixfmt.h:194`), which
+        // reaches us verbatim (mpv copies `data[]` into planes verbatim,
+        // `video/mp_image.c:1105-1108`). See [`vdpau_handle_from_frame`] for
+        // the fail-closed gates (null slot, off-Linux builds): the surface
+        // id must never reach the software arm below (that would misread a
+        // surface id as CPU planes) nor pass silent (that would fake device
+        // support).
+        if fmt == AVPixelFormat::AV_PIX_FMT_VDPAU as i32 {
+            return vdpau_handle_from_frame(frame);
+        }
+
         // Fail closed for any other hardware format. FFmpeg marks every
         // hwaccel format with `AV_PIX_FMT_FLAG_HWACCEL`; a flagged format
         // that no arm above claimed means negotiation and extraction
@@ -1469,6 +1615,51 @@ impl VideoDecoder {
         Err(DecodeError::SurfaceExtract(format!(
             "unknown pixel format {fmt} in decoded frame"
         )))
+    }
+}
+
+// ── VDPAU handle reader (Linux) ───────────────────────────────────────────────
+//
+// The `Vdpau` handle variant keeps its single-field shape on purpose: the
+// remaining decode-owned readback input (the frames-context device chain
+// for `av_hwframe_transfer_data`) is read at download time by
+// [`vdpau_transfer_to_cpu`], not stored. A null `data[3]` slot fails closed
+// here. It never falls through to the software arm (that would misread a
+// surface id as CPU planes).
+
+/// Read the `VdpVideoSurface` id out of a live VDPAU `AVFrame`.
+///
+/// `data[3]` carries the surface (`libavutil/pixfmt.h:194`). The
+/// `AvFrameGuard` clone on the owning `HwFrame` keeps the `AVFrame` alive,
+/// so the surface outlives the handle. Off Linux there is no `Vdpau` handle
+/// variant and no consumer (VDPAU is an X11/Linux-only stack; the only
+/// upstream mapper is the GL-gated `vdpau-gl` driver which the verdict keeps
+/// OUT — docs/04-decisions.md 2026-10-13 VDPAU entry), so the format fails
+/// closed there too.
+#[cfg(feature = "ffmpeg")]
+pub(crate) fn vdpau_handle_from_frame(
+    frame: &ffmpeg_sys_next::AVFrame,
+) -> Result<HwSurfaceHandle, DecodeError> {
+    #[cfg(target_os = "linux")]
+    {
+        if frame.data[3].is_null() {
+            return Err(DecodeError::SurfaceExtract(
+                "VDPAU frame with null surface id (data[3])".into(),
+            ));
+        }
+        Ok(HwSurfaceHandle::Vdpau {
+            surface: frame.data[3] as usize as u32,
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = frame;
+        Err(DecodeError::SurfaceExtract(
+            "VDPAU frame on a non-Linux build without a readback consumer \
+             (VDPAU is X11/Linux-only; the zero-copy GL mapper stays OUT \
+             per the 2026-10-13 VDPAU verdict)"
+                .into(),
+        ))
     }
 }
 
@@ -1713,6 +1904,174 @@ impl HwFrame {
         // owned by the guard, which outlives this call (`&self` borrow).
         let av_frame = unsafe { &*av_guard.frame };
         nvdec_layout_from_frame(av_frame)
+    }
+
+    /// Download this frame's `VdpVideoSurface` to an owned [`CpuFrame`]
+    /// (VDPAU readback-first arm, Tier 1).
+    ///
+    /// Runs the generic `av_hwframe_transfer_data` download against the live
+    /// `AVFrame` behind `_drop_guard` (see [`vdpau_transfer_to_cpu`]), then
+    /// converges on the shared carrier: colour metadata and PTS are cloned
+    /// through unchanged, and the byte layout obeys the same `CpuFrame`
+    /// contract the shared `render_software_upload` tail consumes. Returns
+    /// `DecodeError::SurfaceExtract` for non-`Vdpau` handles, for a missing
+    /// guard, and for every transfer failure (no VDPAU hardware here means
+    /// every live-surface call fails closed — never faked green).
+    pub fn vdpau_readback(&self) -> Result<CpuFrame, DecodeError> {
+        let HwSurfaceHandle::Vdpau { .. } = &self.handle else {
+            return Err(DecodeError::SurfaceExtract(
+                "vdpau_readback supports HwSurfaceHandle::Vdpau only \
+                 (software frames use to_cpu_frame; other HW surfaces use \
+                 their own per-row Tier-1 readback arms)"
+                    .into(),
+            ));
+        };
+
+        let guard = self._drop_guard.as_ref().ok_or_else(|| {
+            DecodeError::SurfaceExtract("HwFrame has no live AVFrame drop guard".into())
+        })?;
+        let av_guard = guard.downcast_ref::<AvFrameGuard>().ok_or_else(|| {
+            DecodeError::SurfaceExtract("HwFrame drop guard is not a live AVFrame".into())
+        })?;
+        // SAFETY: `AvFrameGuard::frame` is a valid `av_frame_clone` output
+        // owned by the guard, which outlives this call (`&self` borrow).
+        // This is the same lifetime constraint the VAAPI row documents:
+        // the live frame stays behind the guard and decode is read-only
+        // for this arm — the returned `Vec`s are independent copies.
+        let av_frame = unsafe { &*av_guard.frame };
+        let (pix_fmt, planes, strides) = vdpau_transfer_to_cpu(av_frame)?;
+        CpuFrame::new(
+            av_frame.width as u32,
+            av_frame.height as u32,
+            pix_fmt,
+            planes,
+            strides,
+            self.color_metadata.clone(),
+            self.pts_us,
+        )
+    }
+}
+
+// ── Tier-1 download: VDPAU surface → CPU planes ──────────────────────────────
+//
+// (VDPAU readback-first arm, docs/04-decisions.md 2026-10-13 VDPAU entry.)
+// Bytes leave the `VdpVideoSurface` through FFmpeg's generic HW→SW download
+// `av_hwframe_transfer_data` (`libavutil/hwcontext.h:401`): allocate a
+// destination `AVFrame` in a transfer-listed software format (NV12
+// preferred, P010 second — the v1 `CpuFrame` gate), run the transfer with
+// `flags = 0`, then copy the planes out with the existing
+// `copy_cpu_planes` helper so the bytes converge on `CpuFrame` and the
+// shared `render_software_upload` tail. No upload code is built here.
+//
+// `VdpVideoSurfaceGetBitsYCbCr` is the documented box-gated alternative:
+// it needs the libvdpau link (a new system dependency this crate must not
+// add — and `ldconfig` shows no libvdpau on this box), so it is recorded,
+// never called. The generic transfer needs no VDPAU or X11 headers: only
+// libavutil enums plus the two transfer functions, all bound by
+// `ffmpeg-sys-next`.
+//
+// Lifetime: `src` is borrowed; the caller (`HwFrame::vdpau_readback`) holds
+// the `AvFrameGuard` across the call, so the surface (and its frames
+// context) outlives the transfer. The returned `Vec`s are independent
+// copies. Every failure is `DecodeError::SurfaceExtract` with the FFmpeg
+// return code or the missing link named.
+
+/// Download a live VDPAU `AVFrame` to owned CPU planes.
+///
+/// Returns `(pix_fmt, planes, strides)` for the transfer-picked software
+/// format; the caller builds the `CpuFrame` (supplying colour + PTS).
+#[cfg(feature = "ffmpeg")]
+pub(crate) fn vdpau_transfer_to_cpu(
+    src: &ffmpeg_sys_next::AVFrame,
+) -> Result<(i32, [Vec<u8>; 2], [usize; 2]), DecodeError> {
+    use ffmpeg_sys_next::*;
+
+    if src.format != AVPixelFormat::AV_PIX_FMT_VDPAU as i32 {
+        return Err(DecodeError::SurfaceExtract(format!(
+            "vdpau_transfer_to_cpu needs AV_PIX_FMT_VDPAU, got format {}",
+            src.format,
+        )));
+    }
+    if src.data[3].is_null() {
+        return Err(DecodeError::SurfaceExtract(
+            "VDPAU download with null surface id (data[3])".into(),
+        ));
+    }
+    if src.width <= 0 || src.height <= 0 {
+        return Err(DecodeError::SurfaceExtract(format!(
+            "VDPAU download with invalid dimensions {}x{}",
+            src.width, src.height,
+        )));
+    }
+    if src.hw_frames_ctx.is_null() {
+        // Without the frames context there is no device chain for the
+        // backend to download through. Fail closed before any FFmpeg call.
+        return Err(DecodeError::SurfaceExtract(
+            "VDPAU download with no hw_frames_ctx (device chain unreachable)".into(),
+        ));
+    }
+
+    // SAFETY: every pointer below is null-checked before dereference; `src`
+    // (and its referenced frames context) outlives this call by the
+    // caller's guard. `dst` is owned by us and freed on every path.
+    unsafe {
+        // Pick the download format from the backend's transfer list
+        // (`hwcontext.h:417-430`): NV12 first, P010 second (v1 CpuFrame
+        // gate). Anything else fails closed as UnsupportedFormat.
+        let mut formats: *mut AVPixelFormat = std::ptr::null_mut();
+        let list_ret = av_hwframe_transfer_get_formats(
+            src.hw_frames_ctx,
+            AVHWFrameTransferDirection::AV_HWFRAME_TRANSFER_DIRECTION_FROM,
+            &mut formats,
+            0,
+        );
+        if list_ret < 0 || formats.is_null() {
+            return Err(DecodeError::SurfaceExtract(format!(
+                "av_hwframe_transfer_get_formats(VDPAU) failed (ret={list_ret})"
+            )));
+        }
+        let mut picked: Option<AVPixelFormat> = None;
+        let mut p = formats;
+        while *p != AVPixelFormat::AV_PIX_FMT_NONE {
+            if *p == AVPixelFormat::AV_PIX_FMT_NV12 && picked.is_none() {
+                picked = Some(*p);
+                break; // NV12 preferred: stop at first sight.
+            }
+            if *p == AVPixelFormat::AV_PIX_FMT_P010LE && picked.is_none() {
+                picked = Some(*p); // Keep scanning: NV12 may come later.
+            }
+            p = p.add(1);
+        }
+        av_free(formats as *mut std::ffi::c_void);
+        let dst_fmt = picked.ok_or_else(|| {
+            DecodeError::SurfaceExtract(
+                "VDPAU transfer lists no NV12/P010 download format (v1 CpuFrame gate)".into(),
+            )
+        })?;
+
+        let dst = av_frame_alloc();
+        if dst.is_null() {
+            return Err(DecodeError::SurfaceExtract(
+                "av_frame_alloc failed for VDPAU download destination (OOM)".into(),
+            ));
+        }
+        // From here every failure path frees `dst`.
+        let result: Result<(i32, [Vec<u8>; 2], [usize; 2]), DecodeError> = (|| {
+            (*dst).format = dst_fmt as i32;
+            (*dst).width = src.width;
+            (*dst).height = src.height;
+            let ret = av_hwframe_transfer_data(dst, src as *const AVFrame, 0);
+            if ret < 0 {
+                return Err(DecodeError::SurfaceExtract(format!(
+                    "av_hwframe_transfer_data(VDPAU→{}) failed (ret={ret})",
+                    dst_fmt as i32,
+                )));
+            }
+            let (planes, strides) = crate::hw_frame::copy_cpu_planes(&*dst)?;
+            Ok((dst_fmt as i32, planes, strides))
+        })();
+        av_frame_free(&mut (dst as *mut AVFrame));
+        result
     }
 }
 
@@ -2866,4 +3225,392 @@ mod mediacodec_negotiation_tests {
     #[test]
     #[ignore = "needs Android device + NDK-wave readback arm (Tier-1 compare, docs/31 M3)"]
     fn hw_mediacodec_tier1_readback_compare() {}
+}
+
+// ── VDPAU probe-order tests (readback-first arm) ──────────────────────────────
+//
+// Headless AND stub-build: `VdpauProbeTier` is pure (no FFmpeg types, no
+// GPU, no X11). These run in both suites (`cargo test -p engine-decode` and
+// `--features ffmpeg`).
+
+#[cfg(test)]
+mod vdpau_probe_tests {
+    use super::VdpauProbeTier;
+    use crate::HwAccelKind;
+
+    #[test]
+    fn order_is_readback_first_then_software_no_zero_copy() {
+        // Two tiers only: the verdict keeps a zero-copy VDPAU→GL mapper
+        // OUT, so there is no ZeroCopy member to probe (docs/04-decisions.md
+        // 2026-10-13 VDPAU entry; mpv's only VDPAU mapper is the GL-gated
+        // `vdpau-gl` driver, `video/out/opengl/hwdec_vdpau.c:239`).
+        assert_eq!(
+            VdpauProbeTier::probe_order(),
+            [VdpauProbeTier::Readback, VdpauProbeTier::Software,]
+        );
+    }
+
+    #[test]
+    fn only_readback_is_box_gated() {
+        assert!(VdpauProbeTier::Readback.is_box_gated());
+        assert!(!VdpauProbeTier::Software.is_box_gated());
+
+        // The gate reason must name the missing hardware + display so a
+        // future reader knows exactly what closes it (Nouveau box + X11).
+        let reason = VdpauProbeTier::Readback
+            .box_gate_reason()
+            .expect("gated tier names its proof");
+        assert!(reason.contains("Nouveau"), "reason: {reason}");
+        assert!(reason.contains("X11"), "reason: {reason}");
+        assert!(VdpauProbeTier::Software.box_gate_reason().is_none());
+    }
+
+    #[test]
+    fn decode_kind_per_tier() {
+        // The HW tier decodes with VDPAU; the ladder ends at software.
+        assert_eq!(
+            VdpauProbeTier::Readback.decode_kind(),
+            HwAccelKind::Vdpau
+        );
+        assert_eq!(
+            VdpauProbeTier::Software.decode_kind(),
+            HwAccelKind::Software
+        );
+    }
+
+    #[test]
+    fn kind_spelling_is_mpv_autoprobe_name() {
+        // mpv `vd_lavc.c:278` probes exactly `"vdpau"`; the Display
+        // spelling must agree so logs and trial records match the oracle.
+        assert_eq!(HwAccelKind::Vdpau.to_string(), "vdpau");
+        assert_ne!(HwAccelKind::Vdpau, HwAccelKind::Software);
+        assert_ne!(HwAccelKind::Vdpau, HwAccelKind::Vaapi);
+    }
+}
+
+// ── VDPAU negotiation tests (readback-first arm) ──────────────────────────────
+//
+// Headless: offer scans, callback mapping, gate behavior, handle extraction,
+// and download gates run without a GPU, an X11 display, or libvdpau. Only
+// the offered-plus-working-device path needs VDPAU-capable (Nouveau)
+// hardware under X11 and stays a box-gated `#[ignore]`d proof below.
+
+/// All tests in this module need the `ffmpeg` feature (FFmpeg types).
+#[cfg(all(test, feature = "ffmpeg"))]
+mod vdpau_negotiation_tests {
+    use super::*;
+    use crate::hw_frame::ColorMetadata;
+    use ffmpeg_sys_next::AVPixelFormat;
+
+    /// Offer list ending in `AV_PIX_FMT_NONE`, as FFmpeg passes it.
+    fn offered(formats: &[AVPixelFormat]) -> Vec<AVPixelFormat> {
+        let mut v = formats.to_vec();
+        v.push(AVPixelFormat::AV_PIX_FMT_NONE);
+        v
+    }
+
+    #[test]
+    fn offer_scan_claims_vdpau_only() {
+        let vdpau_only = offered(&[AVPixelFormat::AV_PIX_FMT_VDPAU]);
+        assert!(offer_contains(vdpau_only.as_ptr(), AVPixelFormat::AV_PIX_FMT_VDPAU));
+        assert!(!offer_contains(vdpau_only.as_ptr(), AVPixelFormat::AV_PIX_FMT_CUDA));
+
+        // Wanted format mid-list still matches (scan walks to NONE).
+        let mixed = offered(&[
+            AVPixelFormat::AV_PIX_FMT_NV12,
+            AVPixelFormat::AV_PIX_FMT_VDPAU,
+            AVPixelFormat::AV_PIX_FMT_YUV420P,
+        ]);
+        assert!(offer_contains(mixed.as_ptr(), AVPixelFormat::AV_PIX_FMT_VDPAU));
+
+        // Empty and null lists never match, never trap.
+        let empty = offered(&[]);
+        assert!(!offer_contains(empty.as_ptr(), AVPixelFormat::AV_PIX_FMT_VDPAU));
+        assert!(!offer_contains(
+            std::ptr::null(),
+            AVPixelFormat::AV_PIX_FMT_VDPAU
+        ));
+    }
+
+    #[test]
+    fn callback_mapping_claims_vdpau_kind() {
+        // A new HW kind must extend `get_format_callback_for` or decode
+        // silently falls back to software. Function-pointer equality pins
+        // the wiring without a GPU or X11 display.
+        fn addr(
+            f: unsafe extern "C" fn(
+                *mut ffmpeg_sys_next::AVCodecContext,
+                *const AVPixelFormat,
+            ) -> AVPixelFormat,
+        ) -> usize {
+            f as usize
+        }
+        assert_eq!(
+            addr(get_format_callback_for(HwAccelKind::Vdpau)),
+            addr(get_format_vdpau)
+        );
+        // The VDPAU arm is its own function, not an alias of another
+        // kind's arm (kind match, never a shared fallback).
+        assert_ne!(
+            addr(get_format_callback_for(HwAccelKind::Vdpau)),
+            addr(get_format_vaapi)
+        );
+        assert_ne!(
+            addr(get_format_callback_for(HwAccelKind::Vdpau)),
+            addr(get_format_cuda)
+        );
+        assert_ne!(
+            addr(get_format_callback_for(HwAccelKind::Vdpau)),
+            addr(get_format_mediacodec)
+        );
+    }
+
+    #[test]
+    fn vdpau_pixfmt_value_is_described_hw_format() {
+        // `AV_PIX_FMT_VDPAU` (`libavutil/pixfmt.h:194`) must be a
+        // non-negative, HWACCEL-flagged format distinct from the software
+        // formats — otherwise the extraction gate below could misroute it.
+        let vdpau = AVPixelFormat::AV_PIX_FMT_VDPAU as i32;
+        assert!(vdpau >= 0, "VDPAU pixfmt must be non-negative");
+        assert!(hwaccel_format_flagged(vdpau));
+        for sw in [
+            AVPixelFormat::AV_PIX_FMT_NV12 as i32,
+            AVPixelFormat::AV_PIX_FMT_YUV420P as i32,
+            AVPixelFormat::AV_PIX_FMT_P010LE as i32,
+        ] {
+            assert_ne!(vdpau, sw, "VDPAU arm must not claim software format {sw}");
+        }
+    }
+
+    /// Live `AVCodecContext` with a pinned `GetFormatCtx` whose device is
+    /// null (no VDPAU hardware on this box). Same harness shape as the CUDA /
+    /// VideoToolbox / MediaCodec gate tests above.
+    struct GateHarness {
+        ctx: *mut ffmpeg_sys_next::AVCodecContext,
+        gfc: Box<GetFormatCtx>,
+    }
+
+    impl GateHarness {
+        fn new() -> Self {
+            // SAFETY: fresh context owned by this harness; freed in Drop.
+            unsafe {
+                use ffmpeg_sys_next::*;
+                let codec = avcodec_find_decoder(AVCodecID::AV_CODEC_ID_H264);
+                assert!(!codec.is_null(), "H.264 decoder missing from linked FFmpeg");
+                let ctx = avcodec_alloc_context3(codec);
+                assert!(!ctx.is_null(), "avcodec_alloc_context3 failed (OOM)");
+                let gfc = Box::new(GetFormatCtx {
+                    hw_device_ctx: std::ptr::null_mut(),
+                    hwdec_failed: AtomicBool::new(false),
+                });
+                (*ctx).opaque = &*gfc as *const GetFormatCtx as *mut std::ffi::c_void;
+                Self { ctx, gfc }
+            }
+        }
+
+        fn failed(&self) -> bool {
+            self.gfc.hwdec_failed.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for GateHarness {
+        fn drop(&mut self) {
+            // SAFETY: context owned by this harness; Drop runs once.
+            unsafe {
+                ffmpeg_sys_next::avcodec_free_context(&mut self.ctx);
+            }
+        }
+    }
+
+    #[test]
+    fn not_offered_falls_back_loud() {
+        let h = GateHarness::new();
+        let list = offered(&[AVPixelFormat::AV_PIX_FMT_NV12]);
+        // SAFETY: live context + NONE-terminated list.
+        let ret = unsafe { get_format_vdpau(h.ctx, list.as_ptr()) };
+        assert!(h.failed(), "missing VDPAU offer must set hwdec_failed");
+        assert_eq!(ret, AVPixelFormat::AV_PIX_FMT_NV12);
+    }
+
+    #[test]
+    fn offered_without_device_falls_back_loud() {
+        let h = GateHarness::new();
+        let list = offered(&[
+            AVPixelFormat::AV_PIX_FMT_NV12,
+            AVPixelFormat::AV_PIX_FMT_VDPAU,
+        ]);
+        // SAFETY: live context + NONE-terminated list. `avctx` is non-null
+        // so `avcodec_default_get_format` returns the first offer.
+        let ret = unsafe { get_format_vdpau(h.ctx, list.as_ptr()) };
+        assert!(h.failed(), "unusable VDPAU device must set hwdec_failed");
+        assert_eq!(ret, AVPixelFormat::AV_PIX_FMT_NV12);
+    }
+
+    #[test]
+    fn device_create_fails_closed_without_x11_display() {
+        // A bogus display name fails deterministically on EVERY box
+        // (XOpenDisplay cannot resolve it), so this pins the fail-closed
+        // diagnostic without assuming anything about the local X server.
+        let err =
+            match HwDeviceCtx::create(HwAccelKind::Vdpau, Some("avio-nonexistent-display"), None) {
+                Ok(_) => panic!("VDPAU device creation must fail closed without X11"),
+                Err(e) => e,
+            };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("X11"),
+            "diagnostic must name the X11 requirement: {msg}"
+        );
+        assert!(
+            msg.contains("VDPAU-capable"),
+            "diagnostic must name the driver remainder: {msg}"
+        );
+    }
+
+    /// Synthetic VDPAU frame header: format set, `data[3]` faked (never
+    /// dereferenced — only the pointer value is read). No device, no X11.
+    fn synthetic_vdpau_frame(surface: usize) -> ffmpeg_sys_next::AVFrame {
+        // SAFETY: zeroed bindgen struct, never passed to FFmpeg. Only
+        // `format` and `data[3]` are read before the gate decides.
+        let mut frame: ffmpeg_sys_next::AVFrame = unsafe { std::mem::zeroed() };
+        frame.format = AVPixelFormat::AV_PIX_FMT_VDPAU as i32;
+        frame.data[3] = surface as *mut u8;
+        frame
+    }
+
+    #[test]
+    fn handle_extracts_surface_id_from_data3() {
+        let frame = synthetic_vdpau_frame(0x1234);
+        match vdpau_handle_from_frame(&frame).expect("valid VDPAU frame") {
+            HwSurfaceHandle::Vdpau { surface } => assert_eq!(surface, 0x1234),
+            #[allow(unreachable_patterns)]
+            other => panic!("expected Vdpau handle, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn handle_rejects_null_surface() {
+        let frame = synthetic_vdpau_frame(0);
+        let err = vdpau_handle_from_frame(&frame).expect_err("null surface must fail");
+        assert!(
+            err.to_string().contains("data[3]"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn download_rejects_non_vdpau_format() {
+        // SAFETY: zeroed bindgen struct, never passed to FFmpeg. The format
+        // gate rejects before any plane is touched.
+        let mut frame: ffmpeg_sys_next::AVFrame = unsafe { std::mem::zeroed() };
+        frame.format = AVPixelFormat::AV_PIX_FMT_NV12 as i32;
+        let err = vdpau_transfer_to_cpu(&frame).expect_err("software frame must fail");
+        assert!(
+            err.to_string().contains("AV_PIX_FMT_VDPAU"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn download_rejects_null_surface_before_transfer() {
+        let frame = synthetic_vdpau_frame(0);
+        let err = vdpau_transfer_to_cpu(&frame).expect_err("null surface must fail");
+        assert!(
+            err.to_string().contains("data[3]"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn download_rejects_missing_frames_ctx_before_transfer() {
+        // Valid format + surface + dims, but no device chain: fails closed
+        // with the named link before any FFmpeg transfer call runs.
+        let mut frame = synthetic_vdpau_frame(0x1234);
+        frame.width = 64;
+        frame.height = 48;
+        let err = vdpau_transfer_to_cpu(&frame).expect_err("missing frames ctx must fail");
+        assert!(
+            err.to_string().contains("hw_frames_ctx"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// `HwFrame::vdpau_readback` rejects non-VDPAU handles before the guard
+    /// is touched (HW bytes belong to their own row's arm, never this one).
+    #[test]
+    fn method_rejects_non_vdpau_handle() {
+        let hw = HwFrame::new(
+            HwSurfaceHandle::Software {
+                width: 64,
+                height: 48,
+                pix_fmt: CpuFrame::PIX_FMT_NV12,
+            },
+            0,
+            0,
+            64,
+            48,
+            0,
+            ColorMetadata::default(),
+        );
+        let err = hw.vdpau_readback().expect_err("Software handle must fail");
+        assert!(err.to_string().contains("Vdpau"), "unexpected error: {err}");
+    }
+
+    /// A `Vdpau` handle without a live guard fails closed. It never reads
+    /// freed memory.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn method_needs_live_guard() {
+        let hw = HwFrame::new(
+            HwSurfaceHandle::Vdpau { surface: 0x1234 },
+            0,
+            0,
+            64,
+            48,
+            0,
+            ColorMetadata::default(),
+        );
+        let err = hw.vdpau_readback().expect_err("missing guard must fail");
+        assert!(
+            err.to_string().contains("drop guard"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// BOX-GATED device proof: VDPAU device creation against a real X11
+    /// display, `AV_PIX_FMT_VDPAU` offer-and-accept on real silicon, first
+    /// decoded frame with a non-null `VdpVideoSurface`. Ignored here: no X
+    /// server, no VDPAU driver, no Nouveau hardware on this box.
+    ///
+    /// Nouveau-box runbook: X11 session on VDPAU-capable (Nouveau/NVIDIA)
+    /// hardware with `DISPLAY` set; run with
+    /// `cargo test -p engine-decode --features ffmpeg -- --ignored` on that
+    /// box. Assert: (a) `HwDeviceCtx::create(Vdpau, None, None)` succeeds
+    /// (FFmpeg opens `$DISPLAY`); (b) per-codec probe log shows the
+    /// `get_format_vdpau` arm returning `AV_PIX_FMT_VDPAU`
+    /// (`libavutil/pixfmt.h:194`); (c) first frame extracts to
+    /// `HwSurfaceHandle::Vdpau` with a nonzero `surface`; (d) the surface
+    /// validates under the VDPAU runtime for the decoded size. Pixel proofs
+    /// (Tier-1 compare) belong to the readback proof below, not here.
+    #[test]
+    #[ignore = "needs X11 display + VDPAU-capable (Nouveau) hardware (real HW)"]
+    fn hw_vdpau_negotiation_and_first_frame() {}
+
+    /// BOX-GATED Tier-1 readback proof: HW decode → `av_hwframe_transfer_data`
+    /// → `CpuFrame` → upload pixel-compares against Tier-2 software within
+    /// tolerance, with the stall bound recorded. Ignored here: needs the
+    /// device proof above (no VDPAU hardware on this box).
+    ///
+    /// Nouveau-box runbook: same box as above; decode an H.264 fixture
+    /// through VDPAU, download via `HwFrame::vdpau_readback`, compare against
+    /// the software-decode `CpuFrame` (8-bit rounding tolerance, not
+    /// bit-exact); record median frame time vs Tier-2. The
+    /// `VdpVideoSurfaceGetBitsYCbCr` alternative stays box-gated too: it may
+    /// be trialled only if it links with no new system dependencies (no
+    /// libvdpau link may be added for the trial — if the link is needed and
+    /// absent, the trial stops and reports). See also `ColorMetadata`
+    /// (crosses tiers untouched).
+    #[test]
+    #[ignore = "needs X11 display + VDPAU-capable (Nouveau) hardware (Tier-1 compare)"]
+    fn hw_vdpau_tier1_readback_compare() {}
 }

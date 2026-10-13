@@ -34,6 +34,27 @@ pub enum HwSurfaceHandle {
     #[cfg(target_os = "linux")]
     Nvdec { cu_device_ptr: u64 },
 
+    /// Linux VDPAU: `VdpVideoSurface` id + readback through FFmpeg.
+    ///
+    /// `surface` is extracted from `AVFrame::data[3]` — the one HW payload
+    /// slot stated in FFmpeg header text rather than inferred from usage
+    /// (`libavutil/pixfmt.h:194`: "Picture.data[3] contains a
+    /// `VdpVideoSurface`").
+    ///
+    /// Readback-first by verdict (docs/04-decisions.md 2026-10-13 VDPAU
+    /// entry): bytes leave the surface through the generic
+    /// `av_hwframe_transfer_data` download (`HwFrame::vdpau_readback`),
+    /// never through a zero-copy mapper — mpv's only VDPAU mapper is the
+    /// GL/X11-gated `vdpau-gl` driver (`video/out/opengl/hwdec_vdpau.c:239`)
+    /// and there is no Vulkan or dmabuf mapper anywhere in the tree. A
+    /// zero-copy VDPAU→GL mapper stays OUT.
+    #[cfg(target_os = "linux")]
+    Vdpau {
+        /// The `VdpVideoSurface` id (`AVFrame.data[3]`). Never zero: a null
+        /// slot fails closed at extraction.
+        surface: u32,
+    },
+
     /// macOS VideoToolbox: `CVPixelBufferRef` (retained).
     #[cfg(target_os = "macos")]
     VideoToolbox {

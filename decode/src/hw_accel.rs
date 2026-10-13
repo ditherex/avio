@@ -11,6 +11,7 @@
 //! | `VideoToolbox`          | `AV_HWDEVICE_TYPE_VIDEOTOOLBOX`   |
 //! | `D3d11va`               | `AV_HWDEVICE_TYPE_D3D11VA`        |
 //! | `MediaCodec`            | `AV_HWDEVICE_TYPE_MEDIACODEC`     |
+//! | `Vdpau`                 | `AV_HWDEVICE_TYPE_VDPAU`          |
 //! | `Software`              | *(no hw device)*                  |
 //!
 //! The returned [`HwDeviceCtx`] is held by the [`crate::decoder::VideoDecoder`]
@@ -256,6 +257,14 @@ impl HwDeviceCtx {
                 // The device is Surface-backed by design; creation itself
                 // fails closed at the gate below until the NDK wave wires it.
                 HwAccelKind::MediaCodec => AVHWDeviceType::AV_HWDEVICE_TYPE_MEDIACODEC,
+                // `AV_HWDEVICE_TYPE_VDPAU` (`libavutil/hwcontext.h:29`).
+                // The device context itself carries only the VDPAU device +
+                // proc-address table (`AVVDPAUDeviceContext { device,
+                // get_proc_address }`, `libavutil/hwcontext_vdpau.h:35-38`);
+                // the frames-context hwctx is unused (`:41`). Creation runs
+                // the generic path below (standalone, like mpv's
+                // `vdpau_create_standalone`, `video/vdpau.c:562-...`).
+                HwAccelKind::Vdpau => AVHWDeviceType::AV_HWDEVICE_TYPE_VDPAU,
                 HwAccelKind::Software => {
                     // Software decode uses no hardware device: return an empty
                     // context whose `av_hw_device_ctx` is null. `av_ref()` then
@@ -379,12 +388,35 @@ impl HwDeviceCtx {
             };
 
             if ret < 0 || av_hw_device_ctx.is_null() {
+                // ── VDPAU X11/display gate note (readback-first arm) ──
+                // VDPAU standalone creation opens an X11 display: mpv
+                // `video/vdpau.c:565-567` runs `XInitThreads` then
+                // `XOpenDisplay(NULL)`, and FFmpeg's device string is the
+                // display name (`None` here means `$DISPLAY`). This box has
+                // no X server and no VDPAU-capable driver (`ldconfig` shows
+                // neither libvdpau nor libX11), so creation fails closed
+                // here with the FFmpeg return code below — never faked
+                // green. `device_path`, when given, is the X11 display name.
+                // VDPAU is always standalone: there is no wrap path (that
+                // would need X11 `Display *` handling this crate does not
+                // vendor), so `native_device` is ignored for this kind.
+                // Nouveau-box remainder: re-run `HwDeviceCtx::create(Vdpau,
+                // None, None)` under a running X11 session on VDPAU-capable
+                // (Nouveau/NVIDIA) hardware — see the ignored device proof
+                // `hw_vdpau_negotiation_and_first_frame` in `decoder.rs`.
+                let mut msg = format!(
+                    "av_hwdevice_ctx_create failed (ret={ret}) for path {:?}",
+                    device_path.unwrap_or(default_path)
+                );
+                if kind == HwAccelKind::Vdpau {
+                    msg.push_str(
+                        "; VDPAU needs a running X11 display plus a VDPAU-capable \
+                         driver (Nouveau/NVIDIA); box proof needs VDPAU-capable hardware",
+                    );
+                }
                 return Err(DecodeError::HwAccelInit {
                     accel: kind,
-                    msg: format!(
-                        "av_hwdevice_ctx_create failed (ret={ret}) for path {:?}",
-                        device_path.unwrap_or(default_path)
-                    ),
+                    msg,
                 });
             }
 
