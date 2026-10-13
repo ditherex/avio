@@ -6,8 +6,9 @@
 pub struct MetalFrame {
     /// Raw `id<MTLTexture>` pointer (retained).
     pub mtl_texture: *mut std::ffi::c_void,
-    /// Width / height.
+    /// Frame width in pixels.
     pub width: u32,
+    /// Frame height in pixels.
     pub height: u32,
     /// `MTLPixelFormat` value.
     pub pixel_format: u64,
