@@ -24,8 +24,8 @@
 //!
 //! # References
 //!
-//! * mpv: `video/out/vulkan/utils.c` — `ra_vk_ctx_acquire_next_image`,
-//!   `vk_external_mem_*`
+//! * mpv: `video/out/hwdec/hwdec_vaapi.c:310` (`vaExportSurfaceHandle`)
+//!   + `video/out/hwdec/hwdec_drmprime.c` (DRM-PRIME mapper)
 //! * FFmpeg: `libavutil/hwcontext_vulkan.c` — `vulkan_map_frame_to_mem`
 //! * Vulkan spec §47.2 "File Descriptor External Memory"
 //! * VA-API spec: `va/va_drmcommon.h` — `VADRMPRIMESurfaceDescriptor`

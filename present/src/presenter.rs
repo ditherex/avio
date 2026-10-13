@@ -18,7 +18,7 @@
 //!
 //! # Phase 1 scope
 //!
-//! The blit path is implemented as a skeleton ready for Phase 1 on Linux.
+//! The blit path is code-complete behind the `vulkan` feature on Linux; unexecuted here (no device).
 //! Metal (Phase 3) and D3D11/12 (Phase 4) are stubs.
 
 use crate::{surface::Surface, PresentError};

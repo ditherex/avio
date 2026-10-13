@@ -18,7 +18,7 @@
 //!
 //! # References
 //!
-//! * mpv: `video/out/vulkan/utils.c` — device/queue setup
+//! * mpv: `video/out/vulkan/context.c:481` — device/queue setup (`ra_vk_ctx_init`)
 //! * Vulkan spec §47 "External Memory" + §53 "Image DRM Format Modifier"
 
 use crate::GpuVulkanError;

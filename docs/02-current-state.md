@@ -51,7 +51,7 @@ and `cargo test --workspace --no-default-features`.
 | Item | Status |
 |---|---|
 | GPU runtime (Vulkan device, libplacebo pipeline, swapchain, present) | Compiles; never executed — headless VM, no GPU, no software-Vulkan ICD |
-| Interop matrix | Import: 2 rows compile (VAAPI→Vulkan, D3D11VA→D3D11). Readback: 4 arms landed headless (VAAPI, D3D staging, VT lock, NVDEC copy). D3D11VA→Vulkan stays a stub. Runtime stays unverified. |
+| Interop matrix | Import: 2 rows compile (VAAPI→Vulkan, D3D11VA→D3D11). Readback: 4 arms landed headless (VAAPI, D3D staging, VT lock, NVDEC copy). D3D11VA→Vulkan compiles behind its feature (audited, box-gated). Runtime stays unverified. |
 | Zero-copy decode→GPU and GPU→UI handoff | DESIGNED/COMPILE; runtime-unverified |
 | Frame-pool reuse | NOT STARTED (hardware-gated — needs runnable libplacebo, Step 2C) |
 | On-screen playback / present loop | Impossible in this VM |

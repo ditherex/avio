@@ -42,7 +42,7 @@ automatic fallthrough between them:
 | `pl_tex_upload` (OSD path) | `video/out/vo_gpu_next.c:353` | CPU-bytes → `pl_tex` upload pattern: `host_writable` tex + `pl_tex_transfer_params{ptr, row_pitch}` |
 | `pl_tex_download` | `video/out/vo_gpu_next.c:2099` | the reverse direction (screenshot path); proves the transfer-param shape |
 | VAAPI hwdec mapper | `video/out/hwdec/hwdec_vaapi.c` (+ `video/out/hwdec/hwdec_drmprime.c`) | DRM-PRIME export for the Tier-0 path; download falls through to software upload |
-| D3D11 staging + Map | `video/out/d3d11/hwdec_dxva2dxgi.c:212,227,334` | 16×16 staging texture probe, `CopySubresourceRegion` → `ID3D11DeviceContext_Map` ("should block until the [copy] completes", `:354`) |
+| D3D11 staging + Map | `video/out/d3d11/hwdec_dxva2dxgi.c:212,227,334` | 16×16 staging texture probe, `CopySubresourceRegion` → `ID3D11DeviceContext_Map` ("should block until the [copy] completes", `:332-334`) |
 | CUDA device→host copy | `video/out/hwdec/hwdec_cuda.c:260` | `cuMemcpy2DAsync` — the NVDEC download primitive |
 | VideoToolbox interop | `video/out/hwdec/hwdec_vt.c` | `CVPixelBuffer`-backed hwdec; CPU access is `CVPixelBufferLock` + base address (Apple API contract) |
 
@@ -137,7 +137,7 @@ The mpv pattern verbatim (`video/out/d3d11/hwdec_dxva2dxgi.c:212-337`):
 2. `ID3D11DeviceContext::CopySubresourceRegion` decoder texture →
    staging (subresource-aware: `HwSurfaceHandle::D3d11va.subresource`).
 3. `ID3D11DeviceContext::Map` the staging texture with
-   `D3D11_MAP_READ` — this blocks until the copy completes (mpv `:354`),
+   `D3D11_MAP_READ` — this blocks until the copy completes (mpv `:332-334`),
    so no explicit fence is needed on this row (§8).
 4. Copy out `RowPitch`-strided rows into the owned `CpuFrame` buffer,
    then `Unmap`. Never hand the mapped pointer upstream: the staging
@@ -347,7 +347,7 @@ blocking wait; the decode thread never blocks on the GPU.**
 |-----|---------------|---------------------|
 | VAAPI `av_hwframe_transfer_data` | synchronous by contract (returns after the copy) | FFmpeg's VAAPI backend inserts the driver fence internally; render thread waits by calling |
 | VAAPI DRM-PRIME mmap (alt.) | explicit: `vaSyncSurface` before `mmap` read | render thread calls `vaSyncSurface(surface_id)` then reads |
-| D3D11VA staging + Map | `Map` blocks until `CopySubresourceRegion` completes (mpv `hwdec_dxva2dxgi.c:354`) | GPU completion signals; render thread waits inside `Map` |
+| D3D11VA staging + Map | `Map` blocks until `CopySubresourceRegion` completes (mpv `hwdec_dxva2dxgi.c:332-334`) | GPU completion signals; render thread waits inside `Map` |
 | VideoToolbox lock | `CVPixelBufferLockBaseAddress` blocks until decode completes | VideoToolbox session signals; render thread waits inside lock |
 | NVDEC `cuMemcpy2D` | synchronous memcpy (v1) | CUDA driver signals; render thread waits by calling |
 | Upload → libplacebo | `pl_tex_upload` is queue-synchronous inside libplacebo; `engine_pl_tex_release` takes `sem_in` for the async case | render thread passes `sem_in=0` (matching the Tier-0 wrap at `pipeline.rs:259-269`); libplacebo transitions layouts internally |

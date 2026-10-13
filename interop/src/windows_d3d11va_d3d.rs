@@ -25,8 +25,8 @@
 //!    `D3D11_CPU_ACCESS_READ`; mpv probes 16×16 to dodge driver bugs, ours is
 //!    full-frame because a readback must hold the whole copy).
 //! 2. `CopySubresourceRegion` decoder texture → staging, subresource-aware
-//!    (`:324`, NULL box = whole subresource).
-//! 3. `Map` with `D3D11_MAP_READ` — blocks until the copy completes (`:354`
+//!    (`:323-330`, NULL box = whole subresource).
+//! 3. `Map` with `D3D11_MAP_READ` — blocks until the copy completes (`:332-334`
 //!    "should block until the surface becomes idle"), so no fence, no new
 //!    thread (docs/14 §8). Every context call runs inside the device's
 //!    `ID3D11Multithread` lock (Track-B finding, docs/22 §1a).
@@ -677,7 +677,7 @@ impl D3dStage for D3dStagingDownload {
             ctx.CopySubresourceRegion(&staging, 0, 0, 0, 0, &src_texture, subresource, None)
         };
         // `Map` blocks until the copy completes — the entire sync story on
-        // this row (mpv `:354`; MS ISurfaceQueue practice). Note the
+        // this row (mpv `:332-334`; MS ISurfaceQueue practice). Note the
         // windows-rs 0.62 binding carries no doc comment here (Tier-3 per
         // docs/20 §7): blocking is the oracle's claim, to be confirmed by the
         // Pixel-2 T1-forced probe — never asserted from headers alone.

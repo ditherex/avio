@@ -14,7 +14,7 @@
 //! # References (verified against `../mpv`; the old `utils_win32.c` cite did
 //! not exist)
 //!
-//! * Handle export: mpv `video/out/d3d11/hwdec_dxva2dxgi.c:232-233`
+//! * Handle export: mpv `video/out/d3d11/hwdec_dxva2dxgi.c:231-233`
 //!   (`QueryInterface IID_IDXGIResource`), `:241`
 //!   (`IDXGIResource_GetSharedHandle`). Note: mpv uses the legacy
 //!   `GetSharedHandle`; this row uses `IDXGIResource1::CreateSharedHandle`

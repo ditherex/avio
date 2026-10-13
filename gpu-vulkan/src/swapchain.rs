@@ -26,7 +26,7 @@
 //!
 //! # References
 //!
-//! * mpv: `video/out/vulkan/utils.c` — `ra_vk_ctx_resize`
+//! * mpv: `video/out/vulkan/context.c:526` — `ra_vk_ctx_resize`
 //! * Vulkan spec §34 "Window System Integration (WSI)"
 
 #[cfg(feature = "vulkan")]
