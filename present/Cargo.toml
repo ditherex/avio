@@ -12,6 +12,11 @@ vulkan = ["engine-gpu-vulkan/vulkan", "dep:ash"]
 d3d11  = ["engine-gpu-d3d/d3d11"]
 d3d12  = ["engine-gpu-d3d/d3d12"]
 metal  = ["engine-gpu-metal/metal"]
+cpu-present = ["dep:softbuffer"]
+# Tier-3 CPU present (last-resort fallback, docs/29-tier3-softbuffer-spike.md):
+# softbuffer, exact pin, default features (x11/x11-dlopen/wayland/
+# wayland-dlopen/kms — all pure-Rust client code, dlopen variants avoid
+# link-time X11/Wayland deps). Default OFF so stub builds never link it.
 
 [dependencies]
 engine-core      = { path = "../core" }
@@ -23,3 +28,7 @@ anyhow           = { workspace = true }
 tracing          = { workspace = true }
 raw-window-handle = { workspace = true }
 ash              = { workspace = true, optional = true }
+# Approved Tier-3 dependency (user-approved 2026-10): softbuffer =0.4.8,
+# MIT OR Apache-2.0, matching the workspace. Optional behind `cpu-present`.
+# This is the ONLY new dependency permitted for this work item.
+softbuffer       = { version = "=0.4.8", optional = true, default-features = true }

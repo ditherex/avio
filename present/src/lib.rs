@@ -12,10 +12,16 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
+pub mod cpu;
+#[cfg(feature = "cpu-present")]
+pub mod cpu_present;
 pub mod presenter;
 pub mod surface;
 pub mod window;
 
+pub use cpu::{CpuPixFmt, DamageRect, full_frame_damage};
+#[cfg(feature = "cpu-present")]
+pub use cpu_present::CpuPresenter;
 pub use presenter::Presenter;
 pub use surface::Surface;
 pub use window::BorrowedWindow;
@@ -37,6 +43,12 @@ pub enum PresentError {
     /// Presentation failed.
     #[error("present failed: {0}")]
     Present(String),
+
+    /// Tier-3 CPU frame failed validation (bad dimensions, strides, or
+    /// plane sizes). Fail-closed: the frame is dropped, never presented
+    /// partially.
+    #[error("invalid CPU frame: {0}")]
+    InvalidFrame(String),
 
     /// Vulkan-specific presentation error.
     #[error("vulkan present error: {0}")]
