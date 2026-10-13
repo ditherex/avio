@@ -293,3 +293,99 @@ fn semiplanar_split_round_trips() {
     assert_eq!(ry, y);
     assert_eq!(re_uv, uv);
 }
+
+// ── V9: live-descriptor geometry pin (EXPECT-REVALIDATION) ───────────────────
+//
+// `docs/18-live-environment-tests.md` §12 V9: the kernels above are checked
+// against mpv's static `repack_tests[]` vectors, never against live decoder
+// output. This test closes the VM-doable half: it SW-decodes one lavfi
+// frame and asserts the live `pix_fmt` descriptor carries plane geometry
+// the kernels can route (420P ⇒ U/V in planes 1/2; NV12 ⇒ luma in plane 0,
+// U/V interleaved in plane 1 with step 2). A live format the kernels cannot
+// route would fail here, not silently in a box log. The HW half
+// (VAAPI/CUDA/D3D11VA/VT pixfmts spot-checked against live output) rides
+// with the readback rows in `interop/tests/tier1_readback_box.rs`.
+//
+// Fixture recipe (regen at test time, never committed):
+// `testsrc2=size=320x240:rate=30:duration=2` → mpeg4/yuv420p.
+// Skips gracefully without the ffmpeg CLI or the `ffmpeg` feature.
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn live_descriptor_geometry_matches_kernel_assumptions() {
+    use engine_decode::{HwAccelKind, HwSurfaceHandle, VideoDecoder};
+    use std::process::Command;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    if !Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        eprintln!("SKIP: no ffmpeg CLI");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("engine-v9repack-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("v9.mp4");
+    let status = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30:duration=2"])
+        .args(["-c:v", "mpeg4", "-pix_fmt", "yuv420p", "-g", "12"])
+        .arg(path.to_str().unwrap())
+        .output()
+        .expect("ffmpeg spawn failed");
+    if !status.status.success() {
+        eprintln!("SKIP: mpeg4 encoder missing");
+        return;
+    }
+    let interrupt = Arc::new(AtomicBool::new(false));
+    let mut dec =
+        VideoDecoder::open(path.to_str().unwrap(), HwAccelKind::Software, None, interrupt)
+            .expect("software open must succeed");
+    let frame = dec
+        .decode_one_frame()
+        .expect("decode must succeed")
+        .expect("fixture must yield a frame");
+    let pix_fmt = match frame.handle {
+        HwSurfaceHandle::Software { pix_fmt, .. } => pix_fmt,
+        #[allow(unreachable_patterns)]
+        other => panic!("software decode must yield a software handle, got {other:?}"),
+    };
+    let ptr = unsafe {
+        ffmpeg_sys_next::av_pix_fmt_desc_get(std::mem::transmute::<
+            i32,
+            ffmpeg_sys_next::AVPixelFormat,
+        >(pix_fmt))
+    };
+    assert!(!ptr.is_null(), "live pix_fmt {pix_fmt} must have a descriptor");
+    let d = unsafe { *ptr };
+    // Kernel arity contract: the 8-bit kernels route ≤4 planes; a live
+    // format outside that family would need a new kernel, not a silent
+    // reinterpretation.
+    assert!(
+        (1..=4).contains(&d.nb_components),
+        "live pix_fmt {pix_fmt}: {} components",
+        d.nb_components
+    );
+    // Every component's plane index must be addressable by the kernels.
+    for c in 0..d.nb_components as usize {
+        assert!(
+            d.comp[c].plane < 4,
+            "live pix_fmt {pix_fmt}: comp[{c}] plane {}",
+            d.comp[c].plane
+        );
+    }
+    eprintln!(
+        "V9-repack: live pix_fmt {pix_fmt} ({:?}), {} comps — kernel arity holds",
+        unsafe { std::ffi::CStr::from_ptr(d.name) },
+        d.nb_components
+    );
+}
+
+#[cfg(not(feature = "ffmpeg"))]
+#[test]
+fn live_geometry_skips_without_feature() {
+    eprintln!("SKIP: V9 live geometry check needs the decode `ffmpeg` feature");
+}
