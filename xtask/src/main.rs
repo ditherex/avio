@@ -92,7 +92,7 @@ fn ci_matrix() -> anyhow::Result<()> {
     let matrix = serde_json_lite(&[
         (
             "Linux / Vulkan + VA-API",
-            "linux-vaapi-vulkan,linux-nvdec-vulkan",
+            "linux-vaapi-vulkan,linux-nvdec-vulkan,libplacebo",
         ),
         ("macOS / Metal + VideoToolbox", "macos-videotoolbox-metal"),
         ("Windows / D3D11VA + D3D native", "windows-d3d11va-d3d"),
