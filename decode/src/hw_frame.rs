@@ -49,6 +49,34 @@ pub enum HwSurfaceHandle {
         subresource: u32,
     },
 
+    /// Android MediaCodec: opaque output-buffer pointer (`AVMediaCodecBuffer *`).
+    ///
+    /// FFmpeg 7.1 frames with `AV_PIX_FMT_MEDIACODEC`
+    /// (`libavutil/pixfmt.h:316`) carry the codec output buffer in
+    /// `AVFrame.data[3]` — the same slot VideoToolbox uses for its
+    /// `CVPixelBufferRef`. mpv reads exactly that slot and releases it with
+    /// render set (`video/out/hwdec/hwdec_aimagereader.c:343-346`).
+    ///
+    /// The buffer only exists because a Surface-backed device decoded it:
+    /// `AVMediaCodecDeviceContext { surface, native_window, create_window }`
+    /// (`libavutil/hwcontext_mediacodec.h:27-59`) plus the per-codec
+    /// `AVMediaCodecContext { surface }` binding
+    /// (`libavcodec/mediacodec.h:33-40`, lifecycle `:50-68`, release/render
+    /// `:73-101`). This handle carries the frame payload only, never the
+    /// device or codec context — same split as the VideoToolbox arm.
+    ///
+    /// Android-only: the release (`av_mediacodec_release_buffer`) and import
+    /// (`AImageReader` → `AHardwareBuffer`) consumers live in the NDK wave
+    /// (docs/31 M3–M4). There is deliberately no `AHardwareBuffer` import
+    /// here — no mpv oracle exists for it (docs/31 §3a).
+    #[cfg(target_os = "android")]
+    MediaCodec {
+        /// Raw pointer to the `AVMediaCodecBuffer`. Owned by the backing
+        /// `AVFrame` (kept alive by the `HwFrame` drop guard); released back
+        /// to the codec by the interop row, never freed directly.
+        buffer_ptr: *mut std::ffi::c_void,
+    },
+
     /// Software fallback: frame data lives in a CPU-side buffer.
     ///
     /// This variant is always compiled in so that the type is usable on every

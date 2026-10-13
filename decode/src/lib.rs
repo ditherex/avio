@@ -113,6 +113,9 @@ pub enum HwAccelKind {
     VideoToolbox,
     /// D3D11VA (Windows)
     D3d11va,
+    /// MediaCodec (Android; decode-shape only — device creation fails closed
+    /// until the NDK wave wires the app `ANativeWindow` surface, docs/31 M2).
+    MediaCodec,
     /// Software fallback (CPU decode, no zero-copy).
     Software,
 }
@@ -124,6 +127,7 @@ impl std::fmt::Display for HwAccelKind {
             Self::Nvdec => "nvdec",
             Self::VideoToolbox => "videotoolbox",
             Self::D3d11va => "d3d11va",
+            Self::MediaCodec => "mediacodec",
             Self::Software => "software",
         };
         f.write_str(s)

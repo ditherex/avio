@@ -10,6 +10,7 @@
 //! | `Nvdec`                 | `AV_HWDEVICE_TYPE_CUDA`           |
 //! | `VideoToolbox`          | `AV_HWDEVICE_TYPE_VIDEOTOOLBOX`   |
 //! | `D3d11va`               | `AV_HWDEVICE_TYPE_D3D11VA`        |
+//! | `MediaCodec`            | `AV_HWDEVICE_TYPE_MEDIACODEC`     |
 //! | `Software`              | *(no hw device)*                  |
 //!
 //! The returned [`HwDeviceCtx`] is held by the [`crate::decoder::VideoDecoder`]
@@ -251,6 +252,10 @@ impl HwDeviceCtx {
                 HwAccelKind::Nvdec => AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA,
                 HwAccelKind::VideoToolbox => AVHWDeviceType::AV_HWDEVICE_TYPE_VIDEOTOOLBOX,
                 HwAccelKind::D3d11va => AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA,
+                // `AV_HWDEVICE_TYPE_MEDIACODEC` (`libavutil/hwcontext.h:38`).
+                // The device is Surface-backed by design; creation itself
+                // fails closed at the gate below until the NDK wave wires it.
+                HwAccelKind::MediaCodec => AVHWDeviceType::AV_HWDEVICE_TYPE_MEDIACODEC,
                 HwAccelKind::Software => {
                     // Software decode uses no hardware device: return an empty
                     // context whose `av_hw_device_ctx` is null. `av_ref()` then
@@ -265,6 +270,30 @@ impl HwDeviceCtx {
                 }
             };
 
+            // ── MediaCodec surface gate (Android Phase 7 decode-shape slice) ──
+            // The device is Surface-backed by design: `AVMediaCodecDeviceContext
+            // { surface, native_window, create_window }`
+            // (`libavutil/hwcontext_mediacodec.h:27-59`), and our path always
+            // receives a real app surface (docs/31 §2a, §5). Without one there
+            // is nothing FFmpeg can decode with, so fail closed HERE — never
+            // attempt a surfaceless device that would misreport success.
+            //
+            // NDK-wave remainder (docs/31 M2, device proofs §7.1–2): thread the
+            // harness `ANativeWindow *` through `native_device`, then
+            // `av_hwdevice_ctx_alloc(MEDIACODEC)` → store `surface` → init
+            // (mpv `video/out/hwdec/hwdec_aimagereader.c:92-105`), plus the
+            // per-codec `AVMediaCodecContext` surface binding
+            // (`libavcodec/mediacodec.h:33-60`). No `ndk`/`jni` crates this
+            // slice (D4 deps land with the NDK wave that can compile them).
+            if kind == HwAccelKind::MediaCodec {
+                return Err(DecodeError::HwAccelInit {
+                    accel: kind,
+                    msg: "MediaCodec decode needs an app ANativeWindow surface \
+                          (native_device); surface wiring lands with the Android \
+                          NDK wave (docs/31 M2)"
+                        .into(),
+                });
+            }
             // ── D3D11VA wrap path (Blocker B) ────────────────────────────────
             // A caller-supplied `ID3D11Device *` means decode must run on OUR
             // shared device (single-device rule, docs/19 §1f), not on one
