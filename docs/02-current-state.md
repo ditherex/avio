@@ -388,3 +388,21 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     `stream_load_dispatch_reaches_the_handler` stall skipped per filed
     flake), C 10/10. Only `main` remains. Left: VAAPI/D3D/VT `render_frame`
     wiring tails + lavapipe loop (step 8 remainder) + box runs.
+40. Second wave merged (coordinator, smallest-first): `agent/metal3-prep`
+    (Metal backend-side Mode-A stubs + Phase-3 plan in `gpu-metal/src`
+    only; darwin check green no-SDK; follow-ups: `objc2-quartz-core` dep
+    needs user approval, VT texture-cache-vs-IOSurface reconcile on Mac
+    box) → `agent/d3d12-wrap` (real `D3d12Device` wrap + `CpuFrame`
+    committed-resource upload v1 in `gpu-d3d/src` only; msvc
+    d3d11+d3d12+tests 0 errors; D3D12 pixels need newer-than-HD2500 iron;
+    stale `create_d3d12`-NotBuilt text at ffi `lib.rs:4234` flagged for
+    the FFI wiring wave) → `agent/softbuf-spike` (docs/29 proposal) →
+    `agent/softbuf-impl` (`softbuffer =0.4.8` behind `cpu-present`,
+    `present/`-only converter + `CpuPresenter`, 20+24 tests; dispatch
+    hook deferred, dep approved by user) → `agent/tier1-wiring`
+    (`render_videotoolbox` macOS arm + VAAPI gate test, +190/-0
+    `playback.rs`-only; VAAPI/D3D tails verified already-landed
+    `73938ff`/`dc812d2`, untouched). Key correction this wave: brief
+    was stale on two of three tails. Merged-tree matrix: stub/baseline/
+    nvdec-combo/all-targets 0 errors, header ✓, headless 522/522, C
+    10/10 (474 Unix, matching corrected counts). Only `main` remains.

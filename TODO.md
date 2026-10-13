@@ -77,7 +77,7 @@
 ## NEXT (in order)
 
 1. **FFI soundness — DONE** (panic guard over all externs, float saturation, union zero-init, EOS-safe flush, Send comment, create-args audit. C 10/10).
-2. **Tier-1 tails (docs/14 step 8 remainder)** — NVDEC `render_frame` arm landed; left: VAAPI/D3D/VT wiring tails + lavapipe loop. VM-testable.
+2. **Tier-1 tails (docs/14 step 8 remainder)** — all `render_frame` arms landed (VAAPI/D3D pre-existing, NVDEC + VT this wave); left: VT→Metal upload helper (Phase-3 task) + lavapipe loop. VM-testable remainder is thin.
 3. **Tier-1 box proofs (D3D staging, VT lock, NVDEC copy)** — code landed headless. Driver runs stay box-gated.
 4. **`engine_audio_delay` extern** — filed follow-up for the ≤40 ms A/V-sync assertion. Additive, VM-doable.
 5. **Lavapipe runtime validation (`docs/05-next-steps.md` Step 3)** — needs a machine with a software-Vulkan ICD; unblocks frame-pool 2C. One-agent-sized, hardware-gated.
