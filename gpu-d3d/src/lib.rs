@@ -34,13 +34,6 @@ pub use converter::VideoConverter;
 use engine_core::EngineError;
 use thiserror::Error;
 
-/// `E_NOTIMPL` (0x80004001). Kept as a named constant so a real failure is
-/// never confused with "this path was never built".
-///
-/// Gated to the one combo that still uses it (the d3d12-without-d3d11
-/// swapchain arm): an ungated const warns `never used` in every other combo.
-#[cfg(all(feature = "d3d12", not(feature = "d3d11")))]
-pub(crate) const E_NOTIMPL: u32 = 0x8000_4001;
 /// `E_FAIL` (0x80004005).
 pub(crate) const E_FAIL: u32 = 0x8000_4005;
 /// `E_INVALIDARG` (0x80070057).

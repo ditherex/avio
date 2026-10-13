@@ -29,6 +29,21 @@ default = []
 # diagnostic instead of rendering — never silent.
 d3d11 = ["engine-gpu-d3d/d3d11"]
 
+# Phase 4 (Windows): D3D12 wrapped-device ownership + committed-resource
+# upload + DXGI swapchain tail (2026-10-12 decision: v1 is D3D11 staging →
+# CpuFrame → committed-resource upload → present; no readback heap, no
+# native decode interop). Enables `engine-gpu-d3d/d3d12` so
+# `engine_d3d12_wrap_device` adopts a real device instead of the stub.
+# Off by default; Linux builds never enable it.
+#
+# Deliberately NOT coupled to `engine-interop/windows-d3d11va-d3d` (same
+# non-coupling rule as `d3d11` above: that row implies
+# `engine-decode/ffmpeg`, whose build script refuses cross-compilation
+# without a Windows FFmpeg sysroot). The Windows box enables the staging
+# row explicitly alongside this feature; without it the Tier-1 arm fails
+# clean with a "not built" diagnostic instead of rendering — never silent.
+d3d12 = ["engine-gpu-d3d/d3d12"]
+
 # Phase 1: Linux VA-API decode → Vulkan interop + libplacebo render.
 # Activate with: cargo check/run --features linux-vaapi-vulkan,libplacebo
 linux-vaapi-vulkan = [
