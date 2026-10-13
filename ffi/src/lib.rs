@@ -1858,26 +1858,48 @@ fn vaapi_no_profile(codec: &str) -> bool {
 /// Trial plan for a codec. Codecs with no hardware profile go straight to
 /// Tier 2 without a spurious warning (design §7 rule 3). Unknown codecs
 /// keep the full order. Without the render stack only Tier 2 exists.
-fn tier_trial_plan(codec: Option<&str>) -> &'static [DecodeTier] {
+/// Tier plan for the engine backend.
+///
+/// This USED to be gated entirely on
+/// `cfg(all(feature = "linux-vaapi-vulkan", feature = "libplacebo", target_os = "linux"))`,
+/// so a non-Linux build got `&[DecodeTier::Tier2]` — software only — even when
+/// the engine was created D3D11 on a box that hardware-decodes H.264. That
+/// was SILENT: no error, just `hw=software`, because Tier 0 was never
+/// attempted. Proved on the Intel HD 2500, where `ffmpeg -hwaccel d3d11va`
+/// yields `nv12` yet the engine logged `decoder opened codec_id=27 hw=software`.
+///
+/// Deliberately keyed on the runtime `EngineBackend` value, never a bare
+/// `cfg` — same reasoning as `hw_kind_for_backend`.
+fn tier_plan_for_backend(
+    backend: EngineBackend,
+    codec: Option<&str>,
+) -> &'static [DecodeTier] {
+    // Windows + d3d11: D3D11VA is a real hardware tier.
+    #[cfg(all(target_os = "windows", feature = "d3d11"))]
+    let win_d3d11 = matches!(backend, EngineBackend::D3D11);
+    #[cfg(not(all(target_os = "windows", feature = "d3d11")))]
+    let win_d3d11 = false;
+
+    // Linux + VAAPI + libplacebo: the historical full plan.
     #[cfg(all(
         feature = "linux-vaapi-vulkan",
         feature = "libplacebo",
         target_os = "linux"
     ))]
-    {
-        match codec {
-            Some(c) if vaapi_no_profile(c) => &[DecodeTier::Tier2],
-            _ => &[DecodeTier::Tier0, DecodeTier::Tier1, DecodeTier::Tier2],
-        }
-    }
+    let linux_vaapi = true;
     #[cfg(not(all(
         feature = "linux-vaapi-vulkan",
         feature = "libplacebo",
         target_os = "linux"
     )))]
-    {
-        let _ = codec;
-        &[DecodeTier::Tier2]
+    let linux_vaapi = false;
+
+    if !(win_d3d11 || linux_vaapi) {
+        return &[DecodeTier::Tier2];
+    }
+    match codec {
+        Some(c) if vaapi_no_profile(c) => &[DecodeTier::Tier2],
+        _ => &[DecodeTier::Tier0, DecodeTier::Tier1, DecodeTier::Tier2],
     }
 }
 
@@ -1898,13 +1920,13 @@ fn record_tier(codec: &str, tier: DecodeTier) {
 /// Trial plan honouring the cache. A cached Tier 2 skips the hardware tiers
 /// on the next open of the same codec (§10.4). A cached Tier 0 changes
 /// nothing, so the full order still runs.
-fn cached_trial_plan(codec: Option<&str>) -> Vec<DecodeTier> {
+fn cached_trial_plan(backend: EngineBackend, codec: Option<&str>) -> Vec<DecodeTier> {
     if let Some(c) = codec {
         if cached_tier(c) == Some(DecodeTier::Tier2) {
             return vec![DecodeTier::Tier2];
         }
     }
-    tier_trial_plan(codec).to_vec()
+    tier_plan_for_backend(backend, codec).to_vec()
 }
 
 /// Warning for a won tier. Tier 0 and Tier 1 stay silent: Tier 1 rides the
@@ -1979,10 +2001,41 @@ fn execute_tier_plan<T, E>(
 /// Open a video decoder for `path`, preferring VA-API and falling back to
 /// software decode (mpv `--hwdec=auto` style). Returns the decoder, the active
 /// hw kind, and an optional warning to surface as a `Warning` event.
+/// Map the engine backend to the FFmpeg hardware-accel kind it can actually
+/// use on this build.
+///
+/// The Tier0/Tier1 sites in `open_video_decoder` used to hardcode
+/// `HwAccelKind::Vaapi`. That is correct on Linux/VAAPI and wrong everywhere
+/// else: on Windows it made FFmpeg try `AV_HWDEVICE_TYPE_VAAPI`, which does
+/// not exist there, so Tier 0 failed, Tier 1 had no vehicle, and Tier 2 opened
+/// SOFTWARE. The observable symptom was a SILENT software fallback, not an
+/// error - `decoder opened codec_id=27 hw=software` on an H.264 file this box
+/// hardware-decodes (proved independently by `ffmpeg -hwaccel d3d11va`
+/// producing `nv12`).
+///
+/// Deliberately keyed on the runtime `EngineBackend` value, never a `cfg`: a
+/// `cfg` would bake the answer in at compile time and re-break the moment a
+/// second backend ships in one binary.
+fn hw_kind_for_backend(backend: EngineBackend) -> engine_decode::HwAccelKind {
+    // Windows: the D3D11VA arm exists. decode/hw_accel.rs maps it to
+    // AV_HWDEVICE_TYPE_D3D11VA and the get_format arm is `get_format_d3d11`.
+    #[cfg(all(target_os = "windows", feature = "d3d11"))]
+    if let EngineBackend::D3D11 = backend {
+        return engine_decode::HwAccelKind::D3d11va;
+    }
+    // Everything else keeps the historical VAAPI vehicle, which is what the
+    // tier plan was written against. A build with no VAAPI arm still gets
+    // Vaapi here and fails closed into Tier 2, exactly as before this change -
+    // this fix must not alter Linux behaviour.
+    engine_decode::HwAccelKind::Vaapi
+}
+
 fn open_video_decoder(
     path: &str,
     interrupt: Arc<AtomicBool>,
     protocols: &ProtocolRegistry,
+    backend: EngineBackend,
+    native_device: Option<*mut std::ffi::c_void>,
 ) -> Result<
     (
         engine_decode::VideoDecoder,
@@ -1992,6 +2045,8 @@ fn open_video_decoder(
     EngineError,
 > {
     use engine_decode::{HwAccelKind, VideoDecoder};
+
+    let hw_kind = hw_kind_for_backend(backend);
 
     // S12b: a registered custom scheme routes through the handler's bytes
     // (decode-thread callbacks) instead of the file path. The handler gets
@@ -2016,7 +2071,7 @@ fn open_video_decoder(
             // probe would cost a handler open (often a network handshake),
             // so the codec stays unknown and the full order runs. Wins still
             // record into the shared per-codec cache for file opens.
-            let plan = cached_trial_plan(None);
+            let plan = cached_trial_plan(backend, None);
             let hw_attempted = plan
                 .iter()
                 .any(|t| matches!(t, DecodeTier::Tier0 | DecodeTier::Tier1));
@@ -2029,11 +2084,13 @@ fn open_video_decoder(
                     ))]
                     {
                         match open_source().and_then(|source| {
-                            VideoDecoder::open_custom(
+                            VideoDecoder::open_custom_with_native_device(
                                 &display,
                                 source,
-                                HwAccelKind::Vaapi,
+                                hw_kind,
                                 None,
+
+                                native_device,
                                 Arc::clone(&interrupt),
                             )
                             .map_err(EngineError::from)
@@ -2041,7 +2098,7 @@ fn open_video_decoder(
                             Ok(dec) => Ok(dec),
                             Err(e) => {
                                 tracing::warn!(
-                                    "VAAPI unavailable for '{}'; falling back to software decode ({e})",
+                                    "hardware accel unavailable for '{}'; falling back to software decode ({e})",
                                     redact_url(path),
                                 );
                                 Err(e)
@@ -2062,7 +2119,7 @@ fn open_video_decoder(
                 }
                 DecodeTier::Tier1 => Err(EngineError::DecodeError {
                     code: -1,
-                    msg: "no VAAPI decoder vehicle for Tier-1 readback".into(),
+                    msg: "no hardware decoder vehicle for Tier-1 readback".into(),
                 }),
                 DecodeTier::Tier2 => open_source()
                     .and_then(|source| {
@@ -2080,7 +2137,7 @@ fn open_video_decoder(
                 record_tier(&codec, tier);
             }
             let kind = match tier {
-                DecodeTier::Tier0 | DecodeTier::Tier1 => HwAccelKind::Vaapi,
+                DecodeTier::Tier0 | DecodeTier::Tier1 => hw_kind,
                 DecodeTier::Tier2 => HwAccelKind::Software,
             };
             return Ok((dec, kind, tier_fallback_warning(tier, hw_attempted)));
@@ -2102,20 +2159,22 @@ fn open_video_decoder(
         target_os = "linux"
     )))]
     let probed_codec: Option<String> = None;
-    let plan = cached_trial_plan(probed_codec.as_deref());
+    let plan = cached_trial_plan(backend, probed_codec.as_deref());
     let hw_attempted = plan
         .iter()
         .any(|t| matches!(t, DecodeTier::Tier0 | DecodeTier::Tier1));
     let (dec, tier) = execute_tier_plan(&plan, |tier| match tier {
-        DecodeTier::Tier0 => match VideoDecoder::open(
+        DecodeTier::Tier0 => match VideoDecoder::open_with_native_device(
             path,
-            HwAccelKind::Vaapi,
+            hw_kind,
             None,
+
+            native_device,
             Arc::clone(&interrupt),
         ) {
             Ok(dec) => Ok(dec),
             Err(e) => {
-                tracing::warn!(path, error = %e, "VAAPI unavailable; falling back to software decode");
+                tracing::warn!(path, error = %e, "hardware accel unavailable; falling back to software decode");
                 Err(EngineError::from(e))
             }
         },
@@ -2124,7 +2183,7 @@ fn open_video_decoder(
         // source — fall through to Tier 2.
         DecodeTier::Tier1 => Err(EngineError::DecodeError {
             code: -1,
-            msg: "no VAAPI decoder vehicle for Tier-1 readback".into(),
+            msg: "no hardware decoder vehicle for Tier-1 readback".into(),
         }),
         DecodeTier::Tier2 => VideoDecoder::open(
             path,
@@ -2138,7 +2197,7 @@ fn open_video_decoder(
         record_tier(&codec, tier);
     }
     let kind = match tier {
-        DecodeTier::Tier0 | DecodeTier::Tier1 => HwAccelKind::Vaapi,
+        DecodeTier::Tier0 | DecodeTier::Tier1 => hw_kind,
         DecodeTier::Tier2 => HwAccelKind::Software,
     };
     Ok((dec, kind, tier_fallback_warning(tier, hw_attempted)))
@@ -2422,8 +2481,19 @@ impl EngineCtx {
         // decode thread stuck in I/O.
         let interrupt = Arc::new(AtomicBool::new(false));
 
-        let (decoder, hw_kind, fallback_warning) =
-            match open_video_decoder(path, Arc::clone(&interrupt), &self.protocols) {
+        let native_device = self
+                .d3d11_device
+                .lock()
+                .as_ref()
+                .map(|d| d.device_ptr());
+
+            let (decoder, hw_kind, fallback_warning) = match open_video_decoder(
+                path,
+                Arc::clone(&interrupt),
+                &self.protocols,
+                self.backend,
+                native_device,
+            ) {
                 Ok(x) => x,
                 Err(e) => {
                     // S12a producer: load failures are log-visible (the tap only
@@ -10757,9 +10827,9 @@ mod tests {
     fn tier_plan_covers_hw_codecs_and_unknown() {
         use DecodeTier::{Tier0, Tier1, Tier2};
         let full = [Tier0, Tier1, Tier2];
-        assert_eq!(tier_trial_plan(None), &full);
+        assert_eq!(tier_plan_for_backend(EngineBackend::Vulkan, None), &full);
         for codec in ["h264", "hevc", "vp9", "av1", "vvc", "weird-future-codec"] {
-            assert_eq!(tier_trial_plan(Some(codec)), &full, "codec {codec}");
+            assert_eq!(tier_plan_for_backend(EngineBackend::Vulkan, Some(codec)), &full, "codec {codec}");
         }
     }
 
@@ -10771,7 +10841,7 @@ mod tests {
     #[test]
     fn tier_plan_sw_only_skips_hw_tiers() {
         for codec in ["vp8", "mpeg4", "mpeg1video", "mpeg2video", "vc1", "wmv3", "theora"] {
-            assert_eq!(tier_trial_plan(Some(codec)), &[DecodeTier::Tier2], "codec {codec}");
+            assert_eq!(tier_plan_for_backend(EngineBackend::Vulkan, Some(codec)), &[DecodeTier::Tier2], "codec {codec}");
         }
     }
 
@@ -10783,9 +10853,9 @@ mod tests {
     )))]
     #[test]
     fn tier_plan_stub_is_tier2_only() {
-        assert_eq!(tier_trial_plan(None), &[DecodeTier::Tier2]);
+        assert_eq!(tier_plan_for_backend(EngineBackend::Vulkan, None), &[DecodeTier::Tier2]);
         for codec in ["h264", "vp8", "weird-future-codec"] {
-            assert_eq!(tier_trial_plan(Some(codec)), &[DecodeTier::Tier2], "codec {codec}");
+            assert_eq!(tier_plan_for_backend(EngineBackend::Vulkan, Some(codec)), &[DecodeTier::Tier2], "codec {codec}");
         }
     }
 
@@ -10831,7 +10901,7 @@ mod tests {
         // the same codec never attempts the hardware tiers.
         record_tier("tier1-test-codec-swall", DecodeTier::Tier2);
         assert_eq!(cached_tier("tier1-test-codec-swall"), Some(DecodeTier::Tier2));
-        let plan = cached_trial_plan(Some("tier1-test-codec-swall"));
+        let plan = cached_trial_plan(EngineBackend::Vulkan, Some("tier1-test-codec-swall"));
         assert_eq!(plan, vec![DecodeTier::Tier2]);
         let script = failing_script();
         let mut calls = Vec::new();
@@ -10846,8 +10916,8 @@ mod tests {
         // the full order still runs, so a later failure still falls through.
         record_tier("tier1-test-codec-hwall", DecodeTier::Tier0);
         assert_eq!(
-            cached_trial_plan(Some("tier1-test-codec-hwall")),
-            tier_trial_plan(Some("tier1-test-uncached-hw")).to_vec()
+            cached_trial_plan(EngineBackend::Vulkan, Some("tier1-test-codec-hwall")),
+            tier_plan_for_backend(EngineBackend::Vulkan, Some("tier1-test-uncached-hw")).to_vec()
         );
     }
 
