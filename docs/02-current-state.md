@@ -442,6 +442,13 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     taken on trust (D3D12 has no mpv oracle — marked box-gated in code).
     Merged-tree matrix: stub/baseline/nvdec-combo/all-targets/msvc-ffi
     0 errors, header ✓, headless 534/534, C 10/10. Only `main` remains.
+45. Audio-misc audit merged + findings applied (coordinator): `docs/34`
+    landed; P2/P3 doc fixes applied after re-verification at the pin
+    (`aocontrol` members, WASAPI `share_mode` shape, audio/decode home,
+    audio/filter explicit OUT, OSD math-without-chrome boundary). P1
+    (~30 downmix-coefficient rows, ledger D13) queued as a downmix-slice
+    code task — spec-vs-port divergence stands until then. Player-core
+    + video audits still out.
 44. Mobile + hooks wave merged (coordinator, smallest-first):
     approvals (`docs/04`: Android D1–D5 all, `objc2-quartz-core`,
     VDPAU Tier-1-style) → `agent/android-decode1` (MediaCodec kind,

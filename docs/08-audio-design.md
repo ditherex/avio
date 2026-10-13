@@ -25,7 +25,7 @@ mpv abstracts every audio device behind one vtable
 | callback        | semantics                                                                                  |
 |-----------------|--------------------------------------------------------------------------------------------|
 | `init`          | open device; negotiate format/channels/samplerate, updating `ao` fields on fallback        |
-| `control`       | device queries/commands (`aocontrol` enum: volume, delay, mute, device list)               |
+| `control`       | device queries/commands (`aocontrol` enum: volume, mute, stream title — no delay/device-list members)               |
 | `uninit`        | close device                                                                               |
 | `reset`         | stop playback, clear buffers, return to post-`init` state                                  |
 | `set_pause`     | pause state (push AOs may refuse and let the core emulate via `reset`)                     |
@@ -53,7 +53,7 @@ Linux  ── modern desktop ── PipeWire ───────────�
         └─ X11/Wayland legacy   ── PulseAudio (via libpulse, thin) ┤
         └─ headless / CI        ── null backend (ao_null analog)    ┘
 Windows ── shared-mode WASAPI (IAudioClient, event-driven)          → primary
-        └─ exclusive-mode WASAPI (exact, low-latency; mpv ao_wasapi_exclusive)
+        └─ exclusive-mode WASAPI (exact, low-latency; mpv `share_mode`+`opt_exclusive` in `ao_wasapi.c`)
 macOS   ── CoreAudio AUHAL (pull callback)                          → primary
         └─ CoreAudio default device via AudioQueue (fallback)
 ```

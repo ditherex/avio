@@ -28,7 +28,8 @@ player side. This doc maps every mpv top-level dir to one stance. Stances:
 | `video/mp_image.c`, `img_format.c`, `csputils.c`, `mp_image_pool.c` | PORT tables as test data (done for formats). Pool is Step 2C reference. |
 | `video/hwdec.c`, `hwdec.h`, `video/filter/vf_d3d11vpp.c` | PORT the converter recipe (`gpu-d3d/converter.rs`). |
 | `audio/out/ao_*.c`, `internal.h` | PORT driver shapes into `docs/08`. cpal interim now, natives Phase 5. |
-| `audio/decode/`, `audio/filter/`, `sub/dec_sub.c`, `sd_ass.c`, `sd_lavc.c`, `lavc_conv.c` | PORT plumbing shape into `docs/10`. libass plus libavcodec do the work. |
+| `audio/decode/` | PORT decoder shape into `decode/src/audio.rs`. |
+| `audio/filter/`, `sub/dec_sub.c`, `sd_ass.c`, `sd_lavc.c`, `lavc_conv.c` | PORT plumbing shape into `docs/10`. libass plus libavcodec do the work. `audio/filter/` explicitly OUT (no filter graph in v1). |
 | `filters/` (graph, hwtransfer, autoconvert) | REF for Tier fallback shape (`docs/14`). No filter graph in v1. |
 | `demux/demux_lavf.c`, `demux_playlist.c`, `demux_cue.c`, `timeline.c` | REF. FFmpeg demuxes. Playlist and cue semantics stay ours (`core/`). |
 | `osdep/timer*.c`, `threads*.c`, `terminal-*.c` | REF for platform facts only (QPC, thread setup). Rust std owns ours. |
@@ -43,7 +44,7 @@ player side. This doc maps every mpv top-level dir to one stance. Stances:
 | `player/command.c`, `input/cmd.c` | Command dispatch impl. Parity slices port semantics (`docs/16`), not code. |
 | `player/lua*`, `javascript*`, `scripting.c` | Scripting. NEVER. |
 | `player/configfiles.c`, `options/`, `etc/` | Option layer plus config files. NEVER. |
-| `player/osd.c`, `sub/osd*.c`, `sub/osd_font.otf` | OSD. NEVER. Subtitle rendering (libass overlay) is Phase 5. OSD chrome is not. |
+| `player/osd.c`, `sub/osd*.c`, `sub/osd_font.otf` | OSD. NEVER. Subtitle rendering (libass overlay) is Phase 5. OSD chrome is not. Pixel math (`packer.c`, `draw_bmp.c`) is PORTed into `render/src/ass.rs` — math without chrome. |
 | `player/screenshot.c`, `video/image_writer.c` | Screenshots. Player feature. |
 | `player/discnav.c`, `stream/*dvd*`, `stream/*bluray*`, `stream/*cdda*` | Disc stacks. Out with DVD/Blu-ray. |
 | `player/clipboard/`, `input/dnd.c`, `input/sdl_gamepad.c` | Desktop integration. Out. |
