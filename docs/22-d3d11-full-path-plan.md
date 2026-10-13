@@ -22,7 +22,8 @@ surface (windows 0.62.2, rwh 0.6.2, winit 0.30.x, cpal 0.18.2, rubato 5.0.1).
    `D3D11_CREATE_DEVICE_VIDEO_SUPPORT` (`d3d.c:189`); avio `device.rs:193`
    uses BGRA-only. **The shared device needs `VIDEO_SUPPORT|BGRA_SUPPORT`
    (+ multithread protection) — fix before Track B**, else decode init
-   fails on the present-capable device.
+   fails on the present-capable device. (Landed: creation uses
+   `VIDEO_SUPPORT|BGRA_SUPPORT`. Wrap adopts the caller's device.)
 3. **Capability gate at wrap:** `CheckFormatSupport(NV12) & BIND_DECODER`
    (`d3d.c:74-82`); 11.1 required for the render-side init
    (`hwdec_d3d11va.c:120-126`, QI `ID3D11Device1` fail-closed).
@@ -119,6 +120,7 @@ surface (windows 0.62.2, rwh 0.6.2, winit 0.30.x, cpal 0.18.2, rubato 5.0.1).
 
 1. **Shared-device flags** (`device.rs:193`): add `VIDEO_SUPPORT`; keep
    BGRA, FL11.0 floor, gates. Unblocks decode on the present device.
+   (Landed.)
 2. **Track A / 1b** (`swapchain.rs`): factory-from-device chain →
    `CreateSwapChainForHwnd` → association → format/resize entries →
    `Present` tail; `d3d11_window.rs` example + probes (enumerator, Blt,

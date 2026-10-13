@@ -1,4 +1,4 @@
-# `scripts/windows/` — Windows provisioning
+# `scripts/windows/` - Windows provisioning
 
 Windows counterpart of the Replit/Nix flow in `scripts/*.sh`.
 
@@ -6,7 +6,7 @@ Windows counterpart of the Replit/Nix flow in `scripts/*.sh`.
 `setup-cargo-config.sh`, `setup-mpv.sh`, `setup-native.sh`, `setup-rust.sh`
 and `verify.sh` are unchanged. The only file both flows write is
 `.cargo/config.toml`, which is gitignored (`.gitignore` line 6) and holds
-machine-specific values — so on a given machine exactly one flow's values are
+machine-specific values - so on a given machine exactly one flow's values are
 the current ones.
 
 ## Quick start
@@ -37,7 +37,7 @@ while this branch pins **8.1.2** deliberately.
 The workspace depends on `ffmpeg-sys-next = "8.1.0"`. That crate generates
 its bindings for the FFmpeg 8.1 series, so **8.1.x headers are the ones it
 was written against**. bindgen compiles against whatever headers it finds,
-so a 7.1 header tree still *compiles* — which is why the VM reports green —
+so a 7.1 header tree still *compiles* - which is why the VM reports green -
 but struct layouts and function availability differ across the 8.0/8.1
 boundary. A version skew that still compiles is exactly the kind of thing
 that surfaces as memory corruption at runtime rather than as a build error.
@@ -59,7 +59,7 @@ recording in `docs/03-environment.md`.
 The Gyan `full_build-shared` package is chosen because it is the prebuilt
 Windows FFmpeg that ships **both** `include\` headers and `lib\*.lib` MSVC
 import libraries. The plain `winget`/yt-dlp FFmpeg packages ship `bin\` only
-— not enough for bindgen. `setup-ffmpeg.ps1` asserts the presence of every
+- not enough for bindgen. `setup-ffmpeg.ps1` asserts the presence of every
 required header and import library and fails loudly rather than letting that
 surface 90 seconds into a build as a bindgen error.
 
@@ -67,7 +67,7 @@ The SHA-256 is pinned in the script and checked **before** unpacking.
 
 ## Runtime DLLs
 
-This is a *shared* build, so `bin\*.dll` must be on `PATH` when tests run —
+This is a *shared* build, so `bin\*.dll` must be on `PATH` when tests run -
 otherwise you get a `STATUS_DLL_NOT_FOUND` at load time, not at compile
 time. `Enable-AvioEnv` prepends the directory to `PATH` for the current
 process, which is why tests should be run through `verify.ps1` or after
@@ -89,7 +89,7 @@ fn is_not_built(e: &impl ToString) -> bool {
 ```
 
 Those tests then `return` `Ok`. So `cargo test -p engine-decode` reports
-**green while decoding nothing** — measured on this branch as **11 skip
+**green while decoding nothing** - measured on this branch as **11 skip
 lines before FFmpeg was wired, 0 after**.
 
 `verify.ps1` therefore does not check exit codes alone. It counts the `SKIP`
@@ -101,19 +101,21 @@ is the failure mode this exists to catch.
 
 Not fixed here, and not in scope for this branch:
 
-- **`core/src/sync.rs` 1µs flake.** `audio_master_correction_reanchors_clock_within_tolerance`
-  and `video_master_clock_correction_is_noop` assert a `1e-6` tolerance
-  against a live `Instant`, so they fail under parallel load on Windows
+- **`core/src/sync.rs` 1us flake (fixed).** `audio_master_correction_reanchors_clock_within_tolerance`
+  and `video_master_clock_correction_is_noop` asserted a `1e-6` tolerance
+  against a live `Instant` and failed under parallel load on Windows
   (observed: 103/104/104 across three runs). Same family as the
   `session_coalesces_rapid_seeks` flake already admitted in `docs/02`
-  known debt. **`verify.ps1` will go red on this until it is fixed**, and
-  that must happen before the Windows CI leg can be trusted.
+  known debt. Now pinned with 5 ms bands. `verify.ps1` still surfaces the
+  pass/fail counts so a regression cannot hide inside a green tick.
 - **No VAAPI.** `format_coverage` logs `Failed setup for format vaapi` and
   falls back to software decode. The tests pass, and the Tier-2
-  software-fallback path is genuinely exercised — but it is not hardware
+  software-fallback path is genuinely exercised - but it is not hardware
   coverage.
-- **`gpu-d3d` / `interop` Windows rows are `NotBuilt` stubs.** The D3D11VA
-  interop is Phase-4 work and is not part of provisioning.
+- **`interop` Windows import rows are still `NotBuilt` stubs.** `gpu-d3d`
+  device creation is real (shared `VIDEO_SUPPORT|BGRA_SUPPORT` device
+  behind the `d3d11` feature). The D3D11VA import/converter rows are
+  Phase-4 work (Tracks B/C) and are not part of provisioning.
 - **`../mpv` reference clone.** `scripts/setup-mpv.sh` is Linux-only and
   there is no Windows equivalent here. The mpv reference tree is only
   needed for porting new tests, not to build.

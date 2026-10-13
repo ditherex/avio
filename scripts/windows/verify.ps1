@@ -145,11 +145,11 @@ Write-Host ''
 Invoke-Check -Name 'cargo check --workspace (stub build)' -CargoArgs @('check','--workspace','--no-default-features') | Out-Null
 
 # --- 2. pure-Rust tests ----------------------------------------------------
-# NB: core/src/sync.rs has two tests asserting a 1e-6 tolerance against a
-# live Instant; they fail under parallel load on Windows. Known flake, same
-# family as `session_coalesces_rapid_seeks` (docs/02 known debt). Reported,
-# not hidden: this script surfaces the count so the flake cannot silently
-# disappear into a green tick.
+# NB: core/src/sync.rs once asserted a 1e-6 tolerance against a live
+# Instant and flaked under parallel load on Windows (same family as
+# `session_coalesces_rapid_seeks`, docs/02 known debt). Fixed with 5 ms
+# bands; this script still surfaces the pass/fail counts so a regression
+# cannot silently disappear into a green tick.
 Invoke-Check -Name 'cargo test --workspace (pure Rust)' -CargoArgs @('test','--workspace','--no-default-features') | Out-Null
 
 if (-not $SkipFfmpeg) {
