@@ -442,3 +442,16 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     taken on trust (D3D12 has no mpv oracle — marked box-gated in code).
     Merged-tree matrix: stub/baseline/nvdec-combo/all-targets/msvc-ffi
     0 errors, header ✓, headless 534/534, C 10/10. Only `main` remains.
+44. Mobile + hooks wave merged (coordinator, smallest-first):
+    approvals (`docs/04`: Android D1–D5 all, `objc2-quartz-core`,
+    VDPAU Tier-1-style) → `agent/android-decode1` (MediaCodec kind,
+    handle, `get_format` arm, probing in `decode/src` only; NDK-backed
+    code waits for the toolchain wave) → `agent/vdpau-arm`
+    (readback-first, zero GL/X11/EGL code or deps; `GetBitsYCbCr`
+    stopped correctly) → `agent/hooks-wire` (Tier-3 dispatch behind
+    `cpu-present` + VT-upload tail, +550/-17 `playback.rs`-only; no new
+    externs). Server restart mid-close: merge commit survived, env
+    re-provisioned, matrix re-run from scratch. Merged-tree proof: stub/
+    baseline 0 errors, header ✓, headless 547/547, C 10/10. Only `main`
+    remains. Next: NDK toolchain wave (D2), VDPAU Nouveau proof, Tier-3
+    live-present + VT cache wiring on boxes.
