@@ -40,6 +40,17 @@ libplacebo = [
     "engine-render/libplacebo",
 ]
 
+# Phase 5: Linux NVDEC decode → Vulkan interop (CUDA↔Vulkan external memory
+# fast path + readback fallback). Same shape as `linux-vaapi-vulkan`: the
+# render-thread `render_nvdec` arm (Tier-0 import with decode-provided layout,
+# per-frame Tier-1 readback → shared software-upload tail) compiles only with
+# this plus `libplacebo` on Linux; without it NVDEC frames fail clean.
+linux-nvdec-vulkan = [
+    "engine-interop/linux-nvdec-vulkan",
+    "engine-gpu-vulkan/vulkan",
+    "engine-decode/ffmpeg",
+]
+
 [dependencies]
 engine-audio     = { path = "../audio" }
 engine-core      = { path = "../core" }
