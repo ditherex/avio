@@ -1416,6 +1416,30 @@ mod readback_tests {
         assert!(err.to_string().contains("vaSyncSurface"), "msg: {err}");
     }
 
+    // ── Stub entry contracts (no feature: nothing linked) ──
+
+    /// Without the feature both entries report `NotBuilt` before touching
+    /// anything (mirrors the NVDEC stub test; the device dangle is safe —
+    /// stubs return before dereferencing it).
+    #[cfg(not(feature = "linux-vaapi-vulkan"))]
+    #[test]
+    fn stub_entries_report_not_built() {
+        let frame = vaapi_frame(8, 4);
+        // SAFETY: stubs return `NotBuilt` before touching `device`.
+        let device: &VulkanDevice =
+            unsafe { &*std::ptr::NonNull::<VulkanDevice>::dangling().as_ptr() };
+        assert!(matches!(
+            import_vaapi_to_vulkan(&frame, device)
+                .err()
+                .expect("stub must err"),
+            InteropError::NotBuilt(_)
+        ));
+        assert!(matches!(
+            readback_vaapi_to_cpu(&frame).expect_err("stub"),
+            InteropError::NotBuilt(_)
+        ));
+    }
+
     #[test]
     fn seam_skips_driver_on_bad_input() {
         let mock = MockDownload::ok();
@@ -1509,5 +1533,114 @@ mod readback_tests {
         assert_eq!(offset_of!(VAImage, num_planes), 64);
         assert_eq!(offset_of!(VAImage, pitches), 68);
         assert_eq!(offset_of!(VAImage, offsets), 80);
+    }
+}
+
+// ── Tier-0 import gate tests (feature + Linux; headless slice) ───────────────
+//
+// The Tier-0 import needs a VA driver past these gates, so headless coverage
+// is the gate matrix (`drm_fourcc_to_vk_format`, docs/14 §10.3) plus the
+// pre-driver rejections (wrong handle, dead fd — no libva call, no hang).
+// Everything past the gates stays HW-gated (§10.8 placeholder above).
+
+#[cfg(all(test, target_os = "linux", feature = "linux-vaapi-vulkan"))]
+mod tier0_gate_tests {
+    use super::*;
+
+    #[test]
+    fn fourcc_literals_match_drm() {
+        // `drm_fourcc.h`: little-endian ASCII (`NV12` = 0x3231564E).
+        assert_eq!(u32::from_le_bytes(*b"NV12"), 0x3231_564E);
+        assert_eq!(u32::from_le_bytes(*b"P010"), 0x3031_3050);
+    }
+
+    #[test]
+    fn gate_accepts_nv12_p010() {
+        assert_eq!(
+            drm_fourcc_to_vk_format(u32::from_le_bytes(*b"NV12")).expect("NV12"),
+            ash::vk::Format::G8_B8R8_2PLANE_420_UNORM
+        );
+        assert_eq!(
+            drm_fourcc_to_vk_format(u32::from_le_bytes(*b"P010")).expect("P010"),
+            ash::vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
+        );
+        // The two plane formats must differ (else chroma would mis-sample).
+        assert_ne!(
+            ash::vk::Format::G8_B8R8_2PLANE_420_UNORM,
+            ash::vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
+        );
+    }
+
+    #[test]
+    fn gate_rejects_matrix() {
+        // Planar triples, packed YUV, swapped chroma, RGB, zero/garbage —
+        // none fit the 2-plane import (prober falls through to Tier 1).
+        for fourcc in [
+            u32::from_le_bytes(*b"YV12"),
+            u32::from_le_bytes(*b"I420"),
+            u32::from_le_bytes(*b"YUY2"),
+            u32::from_le_bytes(*b"NV21"),
+            u32::from_le_bytes(*b"ARGB"),
+            u32::from_le_bytes(*b"XR30"),
+            0,
+            0xDEAD_BEEF,
+        ] {
+            let err = drm_fourcc_to_vk_format(fourcc).expect_err("must reject");
+            assert!(
+                matches!(err, InteropError::UnsupportedFormat(_)),
+                "fourcc 0x{fourcc:08x}: wrong variant: {err}"
+            );
+        }
+    }
+
+    fn sw_frame(w: u32, h: u32) -> HwFrame {
+        HwFrame::new(
+            HwSurfaceHandle::Software {
+                width: 8,
+                height: 4,
+                pix_fmt: CpuFrame::PIX_FMT_NV12,
+            },
+            0,
+            0,
+            w,
+            h,
+            0,
+            ColorMetadata::default(),
+        )
+    }
+
+    /// Wrong handle kind and dead fd fail before any libva call (no driver,
+    /// no hang — the device dangle is safe: both paths return first).
+    #[test]
+    fn import_rejects_before_driver() {
+        // SAFETY: pre-driver rejections return before touching `device`.
+        let device: &VulkanDevice =
+            unsafe { &*std::ptr::NonNull::<VulkanDevice>::dangling().as_ptr() };
+        let err = import_vaapi_to_vulkan(&sw_frame(8, 4), device)
+            .err()
+            .expect("mismatch must err");
+        assert!(
+            matches!(err, InteropError::SurfaceTypeMismatch { .. }),
+            "wrong variant: {err}"
+        );
+        let dead = HwFrame::new(
+            HwSurfaceHandle::Vaapi {
+                surface_id: 0,
+                drm_device_fd: -1,
+            },
+            0,
+            0,
+            64,
+            48,
+            0,
+            ColorMetadata::default(),
+        );
+        let err = import_vaapi_to_vulkan(&dead, device)
+            .err()
+            .expect("dead fd must err");
+        assert!(
+            err.to_string().contains("-1"),
+            "unexpected error (must name the dead fd): {err}"
+        );
     }
 }
