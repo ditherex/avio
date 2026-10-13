@@ -49,6 +49,16 @@ pub const VULKAN_REQUIRED_INSTANCE_EXTENSIONS: &[&str] =
 /// tables; the loader + accessor land with the first caller that needs a
 /// win32 function-table call (the import path uses core allocation entry
 /// points only, so none is needed yet).
+///
+/// Audit (2026-10, vs the Vulkan spec § "External Memory" + mpv
+/// `video/out/hwdec/hwdec_cuda_vk.c:97-107`): the NT import needs this
+/// extension *enabled* at device creation but calls no extension
+/// *functions* — the import is core `vkAllocateMemory` with a
+/// `VkImportMemoryWin32HandleInfoKHR` pNext chain. The
+/// `external_memory_win32` function table (constructed in `create()` /
+/// `wrap_external()` on Windows) is reserved for the export direction
+/// (`vkGetMemoryWin32HandleKHR`), which no row needs yet. Box-probe: a live
+/// NT import round-trips with validation layers clean.
 pub const VULKAN_REQUIRED_DEVICE_EXTENSIONS_WINDOWS: &[&str] =
     &["VK_KHR_external_memory_win32"];
 
@@ -834,6 +844,26 @@ mod requirement_tests {
         );
     }
 
+    /// The Windows-only table must stay disjoint from the Linux tables:
+    /// `create()` requests the Linux device table verbatim, so a win32
+    /// entry leaking into it would fail device creation on every Linux
+    /// driver. The win32 extension is requested only under
+    /// `cfg(target_os = "windows")` (`create()` + `wrap_external()`), never
+    /// on Linux. Runs on every config (audit pin, no driver needed).
+    #[test]
+    fn windows_table_disjoint_from_linux_tables() {
+        for ext in VULKAN_REQUIRED_DEVICE_EXTENSIONS_WINDOWS {
+            assert!(
+                !VULKAN_REQUIRED_DEVICE_EXTENSIONS.contains(ext),
+                "win32-only {ext} must not leak into the Linux device table"
+            );
+            assert!(
+                !VULKAN_REQUIRED_INSTANCE_EXTENSIONS.contains(ext),
+                "win32-only {ext} must not leak into the instance table"
+            );
+        }
+    }
+
     /// The `&str` tables must spell exactly what the loader requests.
     /// Compiles only with the `vulkan` feature (needs `ash` + `ext_names`).
     #[cfg(feature = "vulkan")]
@@ -951,17 +981,28 @@ mod wrap_tests {
         }
     }
 
-    /// Stub build: null still fails closed as a caller bug, live handles
-    /// report the build config (`NotBuilt`).
+    /// Stub build: every null position fails closed as a caller bug (same
+    /// per-handle diagnostics as the feature build — the loader is never
+    /// touched on either config); all-live handles report the build config
+    /// (`NotBuilt`).
     #[cfg(not(feature = "vulkan"))]
     #[test]
     fn stub_wrap_null_vs_notbuilt() {
-        // SAFETY: stub never dereferences (validation only, then errors).
-        match unsafe { VulkanDevice::wrap_external(std::ptr::null_mut(), live(), live(), 0, 0, 0) } {
-            Err(GpuVulkanError::InvalidExternalHandle(_)) => {}
-            Err(e) => panic!("stub null must be InvalidExternalHandle, got {e:?}"),
-            Ok(_) => panic!("stub null must be InvalidExternalHandle, got Ok"),
+        for (inst, pdev, dev, what) in [
+            (std::ptr::null_mut(), live(), live(), "VkInstance"),
+            (live(), std::ptr::null_mut(), live(), "VkPhysicalDevice"),
+            (live(), live(), std::ptr::null_mut(), "VkDevice"),
+        ] {
+            // SAFETY: stub never dereferences (validation only, then errors).
+            match unsafe { VulkanDevice::wrap_external(inst, pdev, dev, 0, 0, 0) } {
+                Err(GpuVulkanError::InvalidExternalHandle(msg)) => {
+                    assert!(msg.contains(what), "diagnostic names {what}: {msg}");
+                }
+                Err(e) => panic!("stub null {what} must be InvalidExternalHandle, got {e:?}"),
+                Ok(_) => panic!("stub null {what} must be InvalidExternalHandle, got Ok"),
+            }
         }
+        // SAFETY: stub never dereferences (validation only, then errors).
         match unsafe { VulkanDevice::wrap_external(live(), live(), live(), 0, 0, 0) } {
             Err(GpuVulkanError::NotBuilt) => {}
             Err(e) => panic!("stub live handles must be NotBuilt, got {e:?}"),
