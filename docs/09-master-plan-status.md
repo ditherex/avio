@@ -40,9 +40,9 @@ code, compile/link-verified only · **DESIGNED** = architecture fixed, not coded
 | Row | Status | Where |
 |---|---|---|
 | VAAPI → Vulkan (`VASurfaceID`→DRM fd→`VK_EXT_external_memory_dma_buf`) | **COMPILE + Tier-1 PARTIAL** | Import path compiles. Readback arm `readback_vaapi_to_cpu` landed with headless tests. Per-frame fallback runs in `render_vaapi`. Runtime stays unverified. |
-| NVDEC → Vulkan (CUDA ext-memory fast path) | **PARTIAL** | Import stays a stub. Copy arm `readback_nvdec_to_cpu` landed. CUDA extraction arm and layout sidecar landed. Negotiation arm landed. Driver run stays box-gated. |
+| NVDEC → Vulkan (CUDA ext-memory fast path) | **PARTIAL** | `with_layout` import core real + `render_nvdec` wired; layout-less single-arg entry fails closed by design. Copy arm `readback_nvdec_to_cpu` landed. CUDA extraction arm and layout sidecar landed. Negotiation arm landed. Driver run stays box-gated. |
 | D3D11VA → D3D11/D3D12 (native) | **CODE-COMPLETE + Tier-1 PARTIAL** | Device, swapchain, D3dFrame, import, converter, render arm, and present externs landed. Staging readback arm and classifier landed. `render_frame` wiring and box pixels stay pending. |
-| D3D11VA → Vulkan (NT shared handle) | **NOT STARTED** | Stub only. No change. |
+| D3D11VA → Vulkan (NT shared handle) | **COMPILE + audit** | `import_nt` real code (msvc-verified) with audit G1–G4 + box-gated probes; array-slice selection fix needs box proof. Runtime stays unverified. |
 | VideoToolbox → Metal (texture-cache import, Mac-box rewrite pending) | **PARTIAL** | Import stays a stub. Lock arm `readback_videotoolbox_to_cpu` landed. Link-time and Mac compile checks stay box-gated. The texture-cache sequence from `hwdec_vt_pl.m` leads. Mac-box rewrite stays pending. |
 
 ## §6 — Render pipeline
