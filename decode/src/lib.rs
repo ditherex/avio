@@ -116,6 +116,11 @@ pub enum HwAccelKind {
     /// MediaCodec (Android; decode-shape only — device creation fails closed
     /// until the NDK wave wires the app `ANativeWindow` surface, docs/31 M2).
     MediaCodec,
+    /// VDPAU (Linux/X11; readback-first — decode + `av_hwframe_transfer_data`
+    /// download into the shared `render_software_upload` tail. No zero-copy
+    /// mapper: mpv's only VDPAU mapper is GL/X11-gated (`vdpau-gl`) and the
+    /// verdict keeps it OUT, docs/04-decisions.md 2026-10-13 VDPAU entry).
+    Vdpau,
     /// Software fallback (CPU decode, no zero-copy).
     Software,
 }
@@ -128,6 +133,7 @@ impl std::fmt::Display for HwAccelKind {
             Self::VideoToolbox => "videotoolbox",
             Self::D3d11va => "d3d11va",
             Self::MediaCodec => "mediacodec",
+            Self::Vdpau => "vdpau",
             Self::Software => "software",
         };
         f.write_str(s)
