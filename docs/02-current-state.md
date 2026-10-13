@@ -442,6 +442,13 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     taken on trust (D3D12 has no mpv oracle — marked box-gated in code).
     Merged-tree matrix: stub/baseline/nvdec-combo/all-targets/msvc-ffi
     0 errors, header ✓, headless 534/534, C 10/10. Only `main` remains.
+48. Pool fix proven on iron (Windows box, Intel HD 2500): synthetic 720p
+    H.264 300/300 + 6 real-world files (one with AAC) all play through on
+    D3D11VA with the gap pinned at 2 and `recycle_backlog` 0–1 — bounded
+    retention as modeled, pool 33 never pressured. One garbage input
+    (misnamed non-video) correctly rejected fail-clean with tier-trial
+    diagnostics. Formal P2 sign-off still wants the PNG + debug-layer log
+    per `docs/18` §9.
 46. Cite leftovers applied (coordinator): video-audit D3 (`player/video.c`
     prefix ×4) + staged lib.rs/docs/08/docs/09 refreshes from the cites
     wave (cmd_stop `:6644`, time-pos `:573-586`, property table
