@@ -41,9 +41,12 @@ fn main() {
 
 #[cfg(windows)]
 fn main() {
-    tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::INFO)
-        .init();
+    // `RUST_LOG` controls verbosity (`engine_ffi=debug` surfaces the
+    // pipeline-depths telemetry); default stays INFO so normal runs are
+    // quiet. Requires the `env-filter` dev-dependency below.
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
 
     if let Err(e) = run() {
         eprintln!("d3d11_player failed: {e:#}");
