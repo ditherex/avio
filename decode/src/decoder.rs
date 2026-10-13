@@ -40,7 +40,11 @@ use std::sync::Arc;
 
 /// `AVERROR(EAGAIN)` — the decoder needs more input before it can produce
 /// a frame. Not an error; the caller should send another packet.
-// On Linux/macOS, EAGAIN = 11, so AVERROR(EAGAIN) = -11.
+// errno EAGAIN differs per OS (Linux/Windows: 11; macOS: 35) — a single
+// hardcoded value miscompares on the other platforms.
+#[cfg(target_os = "macos")]
+const AVERROR_EAGAIN: i32 = -35;
+#[cfg(not(target_os = "macos"))]
 const AVERROR_EAGAIN: i32 = -11;
 
 // ── D3D11VA pool sizing + refine gate (Blocker A, docs/22 §4 step 4) ─────────
@@ -75,6 +79,20 @@ pub const D3D11_OUTPUT_QUEUE_DEPTH: u32 = 8;
 /// default of 2 (`video/decode/vd_lavc.c:971`).
 pub const D3D11_MAX_EMBEDDER_HELD: u32 = 2;
 
+/// Frames the render thread holds across `pace_frame` (sleep until PTS):
+/// exactly one — the frame being paced pins its decoder surface for the
+/// whole sleep. mpv has no equivalent holder (its VO thread sleeps with the
+/// frame already mapped); ours must be budgeted explicitly.
+pub const D3D11_RENDER_HELD: u32 = 1;
+
+/// Frames the render→caller output queue may hold: must equal
+/// `engine-ffi`'s `OUTPUT_QUEUE_DEPTH` (`ffi/src/playback.rs` builds the
+/// output queue with it). A named constant — not an inlined literal — on
+/// both sides, plus a headless test asserting equality, so evict-oldest
+/// growth forces this formula to be re-examined (same tie as the channel
+/// depth above).
+pub const D3D11_RENDER_QUEUE_DEPTH: u32 = 3;
+
 /// Numeric `AV_PIX_FMT_YUV420P` (0 — the first real format in `pixfmt.h`).
 /// Drift-pinned against the real binding by `yuv420p_const_matches_ffmpeg`.
 pub const AV_PIX_FMT_YUV420P_I32: i32 = 0;
@@ -83,14 +101,28 @@ pub const AV_PIX_FMT_YUV420P_I32: i32 = 0;
 ///
 /// mpv `hwdec_get_extra_frames` (`vd_lavc.c:955-973`): `extra =
 /// HWDEC_EXTRA_FRAMES`, raised to `vo_refs + HWDEC_EXTRA_INFLIGHT_FRAMES(3)`
-/// for native (non-copying) backends. avio's analog: the output queue plus
-/// embedder-held frames, plus the 1 already included — hence `+ 1`.
-/// Generic across HW kinds (mpv uses one formula for every hwaccel);
-/// [`d3d11_extra_frames`] keeps the D3D11VA name for its existing importers.
-pub fn hw_extra_frames(output_queue_depth: u32, max_embedder_held: u32) -> u32 {
+/// for native (non-copying) backends. avio's analog counts every stage that
+/// pins a surface past decode: the decode→render channel, the frame the
+/// render thread holds across `pace_frame`, the render→caller output queue,
+/// and embedder-held frames, plus the 1 already included — hence `+ 1`.
+/// Deliberately larger than mpv's 5: our decode-ahead channel (8) plus paced
+/// output (3) retain more than mpv's VO (2 refs + 3 inflight) by design, so
+/// budgeting mpv's number would starve the pool while frames are legitimately
+/// in flight. Generic across HW kinds (mpv uses one formula for every
+/// hwaccel); [`d3d11_extra_frames`] keeps the D3D11VA name for its existing
+/// importers.
+pub fn hw_extra_frames(
+    decode_channel_depth: u32,
+    output_queue_depth: u32,
+    max_embedder_held: u32,
+) -> u32 {
     core::cmp::max(
         D3D11_MIN_EXTRA_FRAMES,
-        output_queue_depth + max_embedder_held + 1,
+        decode_channel_depth
+            + D3D11_RENDER_HELD
+            + output_queue_depth
+            + max_embedder_held
+            + 1,
     )
 }
 
@@ -103,29 +135,46 @@ pub fn hw_extra_frames(output_queue_depth: u32, max_embedder_held: u32) -> u32 {
 /// kinds; [`d3d11_pool_size`] keeps the D3D11VA name for its importers.
 pub fn hw_frames_pool_size(
     codec_initial: u32,
+    decode_channel_depth: u32,
     output_queue_depth: u32,
     max_embedder_held: u32,
 ) -> u32 {
     if codec_initial == 0 {
         return 0;
     }
-    codec_initial + hw_extra_frames(output_queue_depth, max_embedder_held) - 1
+    codec_initial
+        + hw_extra_frames(decode_channel_depth, output_queue_depth, max_embedder_held)
+        - 1
 }
 
 /// Extra surfaces beyond libavcodec's included one, floored at mpv's default.
 ///
 /// D3D11VA-named alias of [`hw_extra_frames`] (same engine queue depths feed
 /// every HW pool). Kept so existing importers keep compiling.
-pub fn d3d11_extra_frames(output_queue_depth: u32, max_embedder_held: u32) -> u32 {
-    hw_extra_frames(output_queue_depth, max_embedder_held)
+pub fn d3d11_extra_frames(
+    decode_channel_depth: u32,
+    output_queue_depth: u32,
+    max_embedder_held: u32,
+) -> u32 {
+    hw_extra_frames(decode_channel_depth, output_queue_depth, max_embedder_held)
 }
 
 /// Final `initial_pool_size` for a D3D11VA frames context.
 ///
 /// D3D11VA-named alias of [`hw_frames_pool_size`]. Kept so existing
 /// importers (`ffi/src/playback.rs`) keep compiling.
-pub fn d3d11_pool_size(codec_initial: u32, output_queue_depth: u32, max_embedder_held: u32) -> u32 {
-    hw_frames_pool_size(codec_initial, output_queue_depth, max_embedder_held)
+pub fn d3d11_pool_size(
+    codec_initial: u32,
+    decode_channel_depth: u32,
+    output_queue_depth: u32,
+    max_embedder_held: u32,
+) -> u32 {
+    hw_frames_pool_size(
+        codec_initial,
+        decode_channel_depth,
+        output_queue_depth,
+        max_embedder_held,
+    )
 }
 
 /// Refine gate (mpv `video/d3d.c:144-156`): `true` unless the frames
@@ -283,8 +332,8 @@ unsafe extern "C" fn get_format_vaapi(
 /// (`:953-1088`) restricted to `AV_PIX_FMT_D3D11`:
 ///   1. Linear scan of `pix_fmts` for `AV_PIX_FMT_D3D11` (`:1075-1082`).
 ///   2. `avcodec_get_hw_frames_parameters` → pool formula
-///      ([`d3d11_pool_size`]: codec + queue + held, floored at 6; 0 means
-///      dynamic, left alone) → refine `BindFlags |= SHADER_RESOURCE` unless
+///      ([`d3d11_pool_size`]: codec + channel + render + output + held,
+///      floored at 6; 0 means dynamic, left alone) → refine `BindFlags |= SHADER_RESOURCE` unless
 ///      `sw_format == YUV420P` (mpv `video/d3d.c:144-156`) →
 ///      `av_hwframe_ctx_init`.
 ///   3. Success → return `AV_PIX_FMT_D3D11`. Any failure → record
@@ -397,6 +446,7 @@ unsafe fn setup_d3d11_frames(avctx: *mut ffmpeg_sys_next::AVCodecContext) -> Res
             let pool = d3d11_pool_size(
                 fctx.initial_pool_size as u32,
                 D3D11_OUTPUT_QUEUE_DEPTH,
+                D3D11_RENDER_QUEUE_DEPTH,
                 D3D11_MAX_EMBEDDER_HELD,
             );
             fctx.initial_pool_size = pool as i32;
@@ -542,6 +592,7 @@ unsafe fn setup_generic_hw_frames(
             let pool = hw_frames_pool_size(
                 fctx.initial_pool_size as u32,
                 D3D11_OUTPUT_QUEUE_DEPTH,
+                D3D11_RENDER_QUEUE_DEPTH,
                 D3D11_MAX_EMBEDDER_HELD,
             );
             fctx.initial_pool_size = pool as i32;
@@ -934,6 +985,10 @@ pub struct VideoDecoder {
     video_stream_idx: i32,
     frame_number: u64,
     flushing: bool, // true once EOF packet has been sent
+    /// Packet the decoder refused with `EAGAIN` (input full), retried before
+    /// any new read so no stream data is ever silently dropped.
+    #[cfg(feature = "ffmpeg")]
+    pending_packet: Option<crate::demux::EncodedPacket>,
 
     #[cfg(feature = "ffmpeg")]
     codec_ctx: *mut ffmpeg_sys_next::AVCodecContext,
@@ -1242,6 +1297,8 @@ impl VideoDecoder {
                 video_stream_idx,
                 frame_number: 0,
                 flushing: false,
+                #[cfg(feature = "ffmpeg")]
+                pending_packet: None,
                 codec_ctx,
                 av_frame,
                 time_base,
@@ -1294,8 +1351,15 @@ impl VideoDecoder {
                     continue;
                 }
 
+                // A packet refused with EAGAIN is retried before any new
+                // read: dropping it would lose stream data the decoder may
+                // only report as corruption much later.
+                let pkt = match self.pending_packet.take() {
+                    Some(pkt) => Some(pkt),
+                    None => self.demuxer.read_packet()?,
+                };
                 // ── Read the next packet from the demuxer ──────────────────
-                match self.demuxer.read_packet()? {
+                match pkt {
                     None => {
                         // Container EOF — flush the decoder.
                         let ret = unsafe { avcodec_send_packet(self.codec_ctx, std::ptr::null()) };
@@ -1313,8 +1377,12 @@ impl VideoDecoder {
                         let av_pkt = pkt.av_packet_ptr as *const AVPacket;
                         let ret = unsafe { avcodec_send_packet(self.codec_ctx, av_pkt) };
                         // AVERROR(EAGAIN) here means the internal queue is full;
-                        // the caller should retry after receiving a frame.
-                        if ret < 0 && ret != AVERROR_EAGAIN {
+                        // stash the packet and retry it after receiving a frame.
+                        if ret == AVERROR_EAGAIN {
+                            self.pending_packet = Some(pkt);
+                            continue;
+                        }
+                        if ret < 0 {
                             return Err(DecodeError::ReceiveFrame(ret));
                         }
                     }
@@ -1364,6 +1432,7 @@ impl VideoDecoder {
             // lifetime; flush_buffers only resets internal decoder state.
             unsafe { ffmpeg_sys_next::avcodec_flush_buffers(self.codec_ctx) };
             self.flushing = false;
+            self.pending_packet = None;
             Ok(())
         }
     }
@@ -2353,39 +2422,51 @@ mod d3d11_pool_tests {
     fn generic_pool_matches_d3d11_name() {
         // The shared formula feeds every HW kind; the D3D11VA name stays a
         // thin alias for its existing importers.
-        for (codec, queue, held) in [(10, 4, 2), (10, 1, 1), (0, 4, 2), (24, 8, 2)] {
+        for (codec, channel, output, held) in
+            [(10, 4, 2, 2), (10, 1, 0, 1), (0, 4, 2, 2), (24, 8, 3, 2)]
+        {
             assert_eq!(
-                hw_frames_pool_size(codec, queue, held),
-                d3d11_pool_size(codec, queue, held)
+                hw_frames_pool_size(codec, channel, output, held),
+                d3d11_pool_size(codec, channel, output, held)
             );
             assert_eq!(
-                hw_extra_frames(queue, held),
-                d3d11_extra_frames(queue, held)
+                hw_extra_frames(channel, output, held),
+                d3d11_extra_frames(channel, output, held)
             );
         }
     }
 
     #[test]
-    fn pool_formula_is_codec_plus_queue_plus_held() {        // Non-floor case: extra = queue + held + 1 = 4 + 2 + 1 = 7 (≥ 6).
-        // Final = codec + extra - 1 = 10 + 7 - 1 = 16 = codec + queue + held.
-        assert_eq!(d3d11_pool_size(10, 4, 2), 16);
-        // Floor case: queue + held + 1 = 3 < 6 → floored to mpv's default 6.
-        assert_eq!(d3d11_pool_size(10, 1, 1), 15);
-        // Engine defaults, tied to named constants: 10 + 8 + 2 = 20.
+    fn pool_formula_counts_every_pinning_stage() {
+        // Non-floor case: extra = channel + render + output + held + 1
+        // = 4 + 1 + 2 + 2 + 1 = 10 (≥ 6).
+        // Final = codec + extra - 1 = 10 + 10 - 1 = 19.
+        assert_eq!(d3d11_pool_size(10, 4, 2, 2), 19);
+        // Floor case: 1 + 1 + 0 + 0 + 1 = 3 < 6 → mpv's default 6.
+        assert_eq!(d3d11_pool_size(10, 1, 0, 0), 15);
+        // Engine defaults, tied to named constants:
+        // 8 + 1 + 3 + 2 + 1 = 15 → pool = 10 + 15 - 1 = 24.
         assert_eq!(
-            d3d11_pool_size(10, D3D11_OUTPUT_QUEUE_DEPTH, D3D11_MAX_EMBEDDER_HELD),
-            10 + D3D11_OUTPUT_QUEUE_DEPTH + D3D11_MAX_EMBEDDER_HELD
+            d3d11_pool_size(
+                10,
+                D3D11_OUTPUT_QUEUE_DEPTH,
+                D3D11_RENDER_QUEUE_DEPTH,
+                D3D11_MAX_EMBEDDER_HELD
+            ),
+            24
         );
         // Dynamic pool (codec reports 0) passes through untouched — mpv
         // `vd_lavc.c:997` guards the `+=` identically.
-        assert_eq!(d3d11_pool_size(0, 4, 2), 0);
+        assert_eq!(d3d11_pool_size(0, 4, 2, 2), 0);
         // The floor is mpv's HWDEC_EXTRA_FRAMES (`vd_lavc.c:73`), not ours.
         assert_eq!(D3D11_MIN_EXTRA_FRAMES, 6);
         // Pin the named inputs non-degenerate so emptying one can never stay
         // green (docs/20 §3.3: pin the positive side).
         assert!(D3D11_OUTPUT_QUEUE_DEPTH > 0);
+        assert!(D3D11_RENDER_QUEUE_DEPTH > 0);
         assert!(D3D11_MAX_EMBEDDER_HELD > 0);
-        assert_eq!(d3d11_extra_frames(0, 0), D3D11_MIN_EXTRA_FRAMES);
+        assert_eq!(D3D11_RENDER_HELD, 1);
+        assert_eq!(d3d11_extra_frames(0, 0, 0), D3D11_MIN_EXTRA_FRAMES);
     }
 
     #[test]

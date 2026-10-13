@@ -74,8 +74,8 @@ use parking_lot::Mutex;
 // * D3D12 / Metal: no rule stated. Silent gap, not an invented one.
 //
 // The D3D11VA decoder pool is sized from these bounds
-// (`engine-decode` `d3d11_pool_size`: codec refs + queue + embedder-held,
-// floored at 6): `FRAME_CHANNEL_DEPTH` feeds the formula's queue term, so the
+// (`engine-decode` `d3d11_pool_size`: codec refs + channel + render-held +
+// output queue + embedder-held, floored at 6): `FRAME_CHANNEL_DEPTH` feeds the formula's queue term, so the
 // two crates share the value through the decode-side constant and the
 // `pool_inputs_match_channel_bounds` test pins them together. `OutputQueue`
 // evicts the oldest frame when full, so it never pins more than its capacity.
@@ -1702,6 +1702,11 @@ struct RenderThread {
     warned_error: bool,
     /// Total frames recycled back to this thread (observable for tests/debug).
     recycled: Arc<AtomicUsize>,
+    /// Total frames pushed to the output queue. With `recycled` above, the
+    /// pushed-minus-recycled gap bounds live decoder surfaces: unbounded
+    /// growth means a retention leak, steady pressure means pool sizing.
+    /// Logged periodically below (D3D11VA fixed-pool exhaustion watch).
+    pushed: u64,
     /// Master clock used to pace presentation (see [`Shared::clock`]).
     clock: Arc<MediaClock>,
 }
@@ -1805,7 +1810,24 @@ impl RenderThread {
                 self.pace_frame(frame.pts_us);
 
                 match self.renderer.render_frame(frame) {
-                    Ok(out) => self.output.push(out),
+                    Ok(out) => {
+                        self.output.push(out);
+                        self.pushed += 1;
+                        // Pool-pressure telemetry (D3D11VA fixed-pool
+                        // exhaustion watch): pushed-minus-recycled bounds the
+                        // live surface census. Debug-level so hot paths stay
+                        // quiet; the Windows box reports these lines around
+                        // any future pool failure.
+                        if self.pushed % 120 == 0 {
+                            tracing::debug!(
+                                pushed = self.pushed,
+                                recycled = self.recycled.load(Ordering::Acquire),
+                                frame_channel_len = self.frame_rx.len(),
+                                output_len = self.output.len(),
+                                "pipeline depths"
+                            );
+                        }
+                    }
                     Err(e) => {
                         if !self.warned_error {
                             self.warned_error = true;
@@ -2234,6 +2256,7 @@ impl PlaybackSession {
             anchor_pending: true,
             warned_error: false,
             recycled: Arc::clone(&self.recycled),
+            pushed: 0,
             clock: Arc::clone(&self.shared.clock),
         };
 
@@ -2608,15 +2631,28 @@ mod tests {
     fn pool_inputs_match_channel_bounds() {
         use engine_decode::decoder::{
             d3d11_pool_size, D3D11_MAX_EMBEDDER_HELD, D3D11_OUTPUT_QUEUE_DEPTH,
+            D3D11_RENDER_QUEUE_DEPTH,
         };
         assert_eq!(
             FRAME_CHANNEL_DEPTH, D3D11_OUTPUT_QUEUE_DEPTH as usize,
-            "pool queue term tracks the frame channel"
+            "pool channel term tracks the frame channel"
         );
-        // Non-floor case: pool = codec + queue + held.
         assert_eq!(
-            d3d11_pool_size(10, FRAME_CHANNEL_DEPTH as u32, D3D11_MAX_EMBEDDER_HELD),
-            10 + FRAME_CHANNEL_DEPTH as u32 + D3D11_MAX_EMBEDDER_HELD
+            OUTPUT_QUEUE_DEPTH, D3D11_RENDER_QUEUE_DEPTH as usize,
+            "pool output term tracks the output queue"
+        );
+        // Non-floor case: pool = codec + channel + render + output + held.
+        assert_eq!(
+            d3d11_pool_size(
+                10,
+                FRAME_CHANNEL_DEPTH as u32,
+                OUTPUT_QUEUE_DEPTH as u32,
+                D3D11_MAX_EMBEDDER_HELD
+            ),
+            10 + FRAME_CHANNEL_DEPTH as u32
+                + engine_decode::decoder::D3D11_RENDER_HELD
+                + OUTPUT_QUEUE_DEPTH as u32
+                + D3D11_MAX_EMBEDDER_HELD
         );
     }
 
@@ -3813,6 +3849,7 @@ mod tests {
             anchor_pending: false,
             warned_error: false,
             recycled: Arc::new(AtomicUsize::new(0)),
+            pushed: 0,
             clock,
         };
 

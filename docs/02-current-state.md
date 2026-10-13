@@ -450,6 +450,23 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     `video.c:107-110` (`reset_video_state`, playback.rs:1913) left
     unverified — not inferred. docs/04:556/563 history prose left per
     append-only convention.
+47. D3D11VA pool-exhaustion debug (coordinator, Windows P2 failure
+    `Static surface pool size exceeded`, pool 27): retention audit proved
+    the formula undercounted — it budgeted channel(8)+embedder(2) but the
+    pipeline also pins render-held-across-pace(1) + output queue(3), so
+    worst-case demand exceeded the pool by 4 while legitimately in
+    flight (mpv's VO holds only 2+3; ours retains more by design).
+    Fixed: formula counts every pinning stage (pool 27→31 for the same
+    codec baseline; mpv-identical shape), send-EAGAIN packet loss fixed
+    with pending-packet retry (dropped input = decoder gaps), EAGAIN
+    made per-OS (macOS is 35, was hardcoded -11), pipeline telemetry
+    added (pushed/recycled/channel/output depths per 120 frames).
+    mpv `vd_lavc.c:953-1004` re-read: identical formula shape, so ours
+    was a retention bug, not a sizing-model bug. Threading ruled out
+    (thread_count=1 both sides for HW). If exhaustion recurs, the
+    telemetry gap (pushed-minus-recycled growth vs steady pressure)
+    distinguishes leak from sizing. Decode racing-ahead + paced output
+    is why failure lands seconds in, not at fill time.
 45. Audio-misc audit merged + findings applied (coordinator): `docs/34`
     landed; P2/P3 doc fixes applied after re-verification at the pin
     (`aocontrol` members, WASAPI `share_mode` shape, audio/decode home,

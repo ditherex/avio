@@ -26,6 +26,11 @@ use std::sync::Arc;
 
 /// `AVERROR(EAGAIN)` — the decoder needs more input before it can produce
 /// a frame. Not an error; the caller should send another packet.
+// errno EAGAIN differs per OS (Linux/Windows: 11; macOS: 35) — a single
+// hardcoded value miscompares on the other platforms.
+#[cfg(target_os = "macos")]
+const AVERROR_EAGAIN: i32 = -35;
+#[cfg(not(target_os = "macos"))]
 const AVERROR_EAGAIN: i32 = -11;
 
 // ── AudioFrame ───────────────────────────────────────────────────────────────
