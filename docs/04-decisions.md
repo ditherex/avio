@@ -2,6 +2,35 @@
 
 Recorded decisions with rationale. New entries go on top. Dates are approximate (session dates).
 
+## 2026-10-13 — Approved: Android Phase 7, D1–D5 all (design `docs/31`)
+
+User approved the full decision list: D1 platform adoption as Phase 7
+(post-Phase-4, pre-1.0-freeze), D2 NDK toolchain + `cargo-ndk`, D3
+device/emulator box procurement, D4 `ndk`/`jni` as direct deps, D5 phase
+number. Constraints carried forward: FFmpeg-mediacodec decode (NDK-direct
+rejected for v1 — no mpv oracle), Vulkan/`ANativeWindow` present
+(Tier-1-readback-first; no GLES backend, no ANGLE — standing verdicts),
+C ABI `.so` only with no Java/Kotlin surface (bindings stay NEVER-scope).
+Slice 1 (decode shape, NDK-stubbed) tasked; NDK-backed code waits for the
+toolchain wave that can compile it.
+
+## 2026-10-13 — Approved: `objc2-quartz-core` for `CAMetalLayer` present
+
+User approved the Metal wave's request: `CAMetalLayer` is not in
+`objc2-metal`, so the Mac-box implementation wave vendors
+`objc2-quartz-core` at implementation time. No action in this VM.
+
+## 2026-10-13 — VDPAU: Tier-1-style arm approved (decode + readback + upload, no GL mapper)
+
+User delegated ("include it") and coordinator rules: VDPAU lands as a
+readback-first arm — FFmpeg `vdpau` device + `get_format` + download
+(`av_hwframe_transfer_data` / surface-bits) into the shared
+`render_software_upload` tail. This needs NO GL context and triggers
+none of the GL-verdict machinery (VDPAU has no Vulkan mapper upstream;
+mpv's VDPAU is GL/X11-gated). A zero-copy VDPAU→GL mapper stays OUT.
+Queued behind the Android decode slice (one `decode/` owner at a time);
+box proof needs VDPAU-capable (Nouveau) hardware.
+
 ## 2026-10-13 — Gate: CUDA-on-Windows hole recorded (fail-closed, no code yet)
 
 Finding (`docs/30-hw-decode-windows.md` §6): the `Nvdec` kind claims
