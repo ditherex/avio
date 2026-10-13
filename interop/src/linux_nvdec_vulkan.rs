@@ -456,29 +456,11 @@ pub fn import_nvdec_to_vulkan_with_layout(
         }
     };
     // Pure gates first: bad input never touches the driver or the device
-    // (readback seam discipline).
-    validate_nvdec_dims(frame.width, frame.height)?;
-    let bpp = nvdec_pix_fmt_gate(layout.pix_fmt)?;
-    if luma_ptr == 0 || layout.chroma_device_ptr == 0 {
-        return Err(InteropError::Other(
-            "NVDEC import: null device pointer (fail closed)".into(),
-        ));
-    }
-    let ctx_raw = layout.cuda_context.ok_or_else(|| {
-        InteropError::Other(
-            "NVDEC import: no CUDA context in layout (need the decode \
-             CUcontext for cuCtxPushCurrent; refusing context-less)"
-                .into(),
-        )
-    })?;
-    let row_bytes = frame.width as usize * bpp;
-    for plane in 0..2 {
-        if layout.src_pitches[plane] < row_bytes {
-            return Err(InteropError::Other(format!(
-                "NVDEC import: plane {plane} device pitch narrower than row content {row_bytes}"
-            )));
-        }
-    }
+    // (headless-pinned by the `validate_import_layout` tests below).
+    let checked = validate_import_layout(frame.width, frame.height, luma_ptr, layout)?;
+    let bpp = checked.bpp;
+    let row_bytes = checked.row_bytes;
+    let ctx_raw = layout.cuda_context.expect("validated non-None above");
     let vk_format = match layout.pix_fmt {
         CpuFrame::PIX_FMT_NV12 => vk::Format::G8_B8R8_2PLANE_420_UNORM,
         CpuFrame::PIX_FMT_P010 => vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
@@ -679,6 +661,63 @@ pub fn import_nvdec_to_vulkan_with_layout(
     Err(InteropError::NotBuilt(
         "import_nvdec_to_vulkan_with_layout requires feature 'linux-nvdec-vulkan' on Linux".into(),
     ))
+}
+
+// ── Tier-0 import layout validation (pure; headless) ─────────────────────────
+//
+// The `import_nvdec_to_vulkan_with_layout` core needs a live Vulkan device +
+// CUDA driver past these gates, so no test can drive it headless end to end.
+// This helper holds every check that runs *before* the device/driver is
+// touched (same order, same messages as the core), so the fail-closed
+// contract is pinned without a GPU: dims gate, format gate, null device
+// pointers, missing context, and per-plane pitch violations. The core calls
+// it first and only maps `pix_fmt` → `vk::Format` afterwards (`ash` types
+// stay out so stub-config tests link without `ash`).
+
+/// Validated Tier-0 import inputs: bytes-per-pixel + content row width.
+#[cfg(all(target_os = "linux", any(test, feature = "linux-nvdec-vulkan")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ValidatedImportLayout {
+    /// Bytes per pixel (1 NV12, 2 P010).
+    bpp: usize,
+    /// Content bytes per row (`width * bpp`).
+    row_bytes: usize,
+}
+
+/// Pure gates for [`import_nvdec_to_vulkan_with_layout`](self::import_nvdec_to_vulkan_with_layout)
+/// (feature) — see the section note above for why this is split out.
+#[cfg(all(target_os = "linux", any(test, feature = "linux-nvdec-vulkan")))]
+fn validate_import_layout(
+    width: u32,
+    height: u32,
+    luma_ptr: u64,
+    layout: &NvdecReadbackLayout,
+) -> Result<ValidatedImportLayout, InteropError> {
+    validate_nvdec_dims(width, height)?;
+    let bpp = nvdec_pix_fmt_gate(layout.pix_fmt)?;
+    if luma_ptr == 0 || layout.chroma_device_ptr == 0 {
+        return Err(InteropError::Other(
+            "NVDEC import: null device pointer (fail closed)".into(),
+        ));
+    }
+    if layout.cuda_context.is_none() {
+        return Err(InteropError::Other(
+            "NVDEC import: no CUDA context in layout (need the decode \
+             CUcontext for cuCtxPushCurrent; refusing context-less)"
+                .into(),
+        ));
+    }
+    let row_bytes = (width as usize).checked_mul(bpp).ok_or_else(|| {
+        InteropError::Other("NVDEC import: width*bpp overflow".into())
+    })?;
+    for plane in 0..2 {
+        if layout.src_pitches[plane] < row_bytes {
+            return Err(InteropError::Other(format!(
+                "NVDEC import: plane {plane} device pitch narrower than row content {row_bytes}"
+            )));
+        }
+    }
+    Ok(ValidatedImportLayout { bpp, row_bytes })
 }
 
 // ── Tier-0 NVDEC fast-path import (docs/01 §5 NVDEC row) ─────────────────────
@@ -1006,6 +1045,16 @@ fn readback_nvdec_with_source(
     // `seam_skips_driver_on_bad_input` asserting zero driver calls).
     validate_nvdec_dims(frame.width, frame.height)?;
     let bpp = nvdec_pix_fmt_gate(layout.pix_fmt)?;
+    // Context presence is caller metadata (like pix_fmt), not driver state:
+    // refuse before planning or downloading so a context-less layout never
+    // reaches `dlopen`/push (the real arm re-checks at the unsafe boundary).
+    if layout.cuda_context.is_none() {
+        return Err(InteropError::Other(
+            "NVDEC readback: no CUDA context in layout (need the decode \
+             CUcontext for cuCtxPushCurrent; refusing to copy context-less)"
+                .into(),
+        ));
+    }
     let row_bytes = frame.width as usize * bpp;
     let strides = [row_bytes, row_bytes];
     let src_ptrs = [luma_ptr, layout.chroma_device_ptr];
@@ -1736,6 +1785,16 @@ mod nvdec_readback_tests {
             ..nv12_layout(1, [12, 12])
         };
         assert!(readback_nvdec_with_source(&frame, &bad_fmt, &mock).is_err());
+        // Missing CUDA context: refused before planning or downloading.
+        let frame = nvdec_frame(0x1000, 8, 4);
+        let no_ctx = NvdecReadbackLayout {
+            cuda_context: None,
+            ..nv12_layout(1, [12, 12])
+        };
+        let err =
+            readback_nvdec_with_source(&frame, &no_ctx, &mock).expect_err("no ctx");
+        assert!(matches!(err, InteropError::Other(_)), "{err}");
+        assert!(err.to_string().contains("context"), "msg: {err}");
         assert_eq!(mock.calls.get(), 0, "driver must never run on bad input");
     }
 
@@ -1880,6 +1939,69 @@ mod nvdec_import_tests {
         // Opaque handles stay pointer-sized (never dereferenced here).
         assert_eq!(std::mem::size_of::<CuExternalMemory>(), 8);
         assert_eq!(std::mem::size_of::<CuArray>(), 8);
+    }
+
+    // ── Import-layout validation (headless; every fail-closed branch) ──
+
+    fn import_layout(chroma: u64, pitches: [usize; 2]) -> NvdecReadbackLayout {
+        NvdecReadbackLayout {
+            pix_fmt: CpuFrame::PIX_FMT_NV12,
+            chroma_device_ptr: chroma,
+            src_pitches: pitches,
+            cuda_context: Some(0xC0FFEE),
+        }
+    }
+
+    #[test]
+    fn import_layout_accepts_nv12_p010() {
+        let v = validate_import_layout(8, 4, 0x1000, &import_layout(0x2000, [8, 8]))
+            .expect("nv12 compact");
+        assert_eq!(v, ValidatedImportLayout { bpp: 1, row_bytes: 8 });
+        let p010 = NvdecReadbackLayout {
+            pix_fmt: CpuFrame::PIX_FMT_P010,
+            ..import_layout(0x2000, [16, 16])
+        };
+        let v = validate_import_layout(8, 4, 0x1000, &p010).expect("p010 compact");
+        assert_eq!(v, ValidatedImportLayout { bpp: 2, row_bytes: 16 });
+        // Padded device pitches pass (never assumed equal to content width).
+        let v = validate_import_layout(1920, 1080, 0x1000, &import_layout(0x2000, [2048, 2048]))
+            .expect("padded");
+        assert_eq!((v.bpp, v.row_bytes), (1, 1920));
+    }
+
+    #[test]
+    fn import_layout_rejects_matrix() {
+        let good = import_layout(0x2000, [8, 8]);
+        // Dims gate first (UnsupportedFormat → Tier 2).
+        for (w, h) in [(0, 4), (8, 0), (7, 4), (8, 5)] {
+            let err = validate_import_layout(w, h, 0x1000, &good).expect_err("dims");
+            assert!(matches!(err, InteropError::UnsupportedFormat(_)), "{w}x{h}: {err}");
+        }
+        // Format gate (UnsupportedFormat → Tier 2).
+        let bad_fmt = NvdecReadbackLayout { pix_fmt: 999, ..good };
+        let err = validate_import_layout(8, 4, 0x1000, &bad_fmt).expect_err("fmt");
+        assert!(matches!(err, InteropError::UnsupportedFormat(_)), "{err}");
+        // Null device pointers fail closed (Other — never hand null to CUDA).
+        let err = validate_import_layout(8, 4, 0, &good).expect_err("null luma");
+        assert!(matches!(err, InteropError::Other(_)), "{err}");
+        assert!(err.to_string().contains("null"), "msg: {err}");
+        let err =
+            validate_import_layout(8, 4, 0x1000, &import_layout(0, [8, 8])).expect_err("null chroma");
+        assert!(matches!(err, InteropError::Other(_)), "{err}");
+        // Missing context fails closed before any driver call.
+        let no_ctx = NvdecReadbackLayout { cuda_context: None, ..good };
+        let err = validate_import_layout(8, 4, 0x1000, &no_ctx).expect_err("no ctx");
+        assert!(matches!(err, InteropError::Other(_)), "{err}");
+        assert!(err.to_string().contains("context"), "msg: {err}");
+        // Per-plane pitch violations, independently.
+        let err = validate_import_layout(8, 4, 0x1000, &import_layout(0x2000, [7, 8]))
+            .expect_err("pitch 0");
+        assert!(matches!(err, InteropError::Other(_)), "{err}");
+        assert!(err.to_string().contains("plane 0"), "msg: {err}");
+        let err = validate_import_layout(8, 4, 0x1000, &import_layout(0x2000, [8, 4]))
+            .expect_err("pitch 1");
+        assert!(matches!(err, InteropError::Other(_)), "{err}");
+        assert!(err.to_string().contains("plane 1"), "msg: {err}");
     }
 
     /// Stub builds: both import entries report `NotBuilt`.

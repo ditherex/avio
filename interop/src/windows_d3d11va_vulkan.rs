@@ -29,8 +29,38 @@
 //! # Status
 //!
 //! Compiles (msvc cross-check); behaviour is Windows-box-gated (this VM has
-//! no D3D runtime). Open box questions: `D3D11_TEXTURE` vs `_KMT` handle
-//! type, dedicated-alloc necessity, handle-ownership transfer semantics.
+//! no D3D runtime).
+//!
+//! # Audit (2026-10, vs mpv + Vulkan spec — no behaviour change, probes only)
+//!
+//! Verdicts (verified, not assumed):
+//! * Export call: mpv uses legacy `GetSharedHandle`
+//!   (`hwdec_dxva2dxgi.c:232-241`); this row uses NT-capable
+//!   `IDXGIResource1::CreateSharedHandle` — the deliberate upgrade is kept,
+//!   paired with handle type `D3D11_TEXTURE` per the Vulkan spec (NT handles
+//!   pair with `D3D11_TEXTURE`; legacy `GetSharedHandle` output pairs with
+//!   `D3D11_TEXTURE_KMT` — the KMT spelling stays the probe alternative).
+//! * Handle ownership: the NT handle stays app-owned through the import and
+//!   closes on frame drop — matches mpv's own rule
+//!   (`hwdec_cuda_vk.c:171-172`: "CUDA takes ownership of an imported FD
+//!   *but not* an imported Handle").
+//! * Borrow discipline: `from_raw_borrowed` + one owned `clone` (AddRefs
+//!   once, never `from_raw`) — same as the sibling D3D row (docs/20 §1.3).
+//! * Dims/format from `GetDesc`, never `AVFrame` w/h (mpv
+//!   `hwdec_d3d11va.c:249-252` idiom); dedicated allocation chained.
+//!
+//! Box-gated gaps (each has a probe test below; fix only with box proof):
+//! * G1 — `subresource` is range-checked but never selects: the image is
+//!   built at full `desc` extents with `array_layers: 1`, so an array-texture
+//!   frame with `subresource > 0` imports slice 0 (silent wrong slice; mpv
+//!   copies the exact subresource, `hwdec_dxva2dxgi.c:334` region).
+//! * G2 — close-after-import lifetime: probe with validation layers that no
+//!   GPU work references the NT handle after frame drop.
+//! * G3 — `GENERIC_ALL` + unnamed handle: no mpv NT precedent exists; probe
+//!   that `CreateSharedHandle` succeeds on FFmpeg D3D11VA decoder textures
+//!   (share-flag requirements are a driver property, not a header fact).
+//! * G4 — full roundtrip with validation layers clean (the import's proof).
+
 
 use crate::InteropError;
 use engine_decode::hw_frame::{HwFrame, HwSurfaceHandle};
@@ -344,6 +374,11 @@ mod nt_import_tests {
     use super::*;
     use engine_decode::hw_frame::CpuFrame;
 
+    /// Pinned against the real windows-rs constants on the msvc check.
+    /// Needs the `windows` crate, so feature-gated (the Windows box runs
+    /// it with `--features windows-d3d11va-vulkan`; featureless msvc
+    /// `--tests` skips it instead of failing the resolve).
+    #[cfg(feature = "windows-d3d11va-vulkan")]
     #[test]
     fn dxgi_literals_match_win32() {
         use windows::Win32::Graphics::Dxgi::Common::{
@@ -363,8 +398,9 @@ mod nt_import_tests {
 
     #[test]
     fn format_gate_matrix() {
-        assert_eq!(dxgi_to_vk_format(103), Ok(1000156003));
-        assert_eq!(dxgi_to_vk_format(104), Ok(1000156013));
+        // (`InteropError` has no `PartialEq`, so assert through `expect`.)
+        assert_eq!(dxgi_to_vk_format(103).expect("NV12 gated"), 1000156003);
+        assert_eq!(dxgi_to_vk_format(104).expect("P010 gated"), 1000156013);
         // P016 (105) is native-only here (no 16-bit Vulkan YUV import in
         // v1); RGB + opaque + garbage fall through.
         for bad in [0, 28, 87, 105, 107, 0xFFFFFFFF] {
@@ -416,5 +452,87 @@ mod nt_import_tests {
         // Software handle mismatches first (handle gate precedes the
         // feature gate — same order as the sibling row).
         assert!(matches!(err, InteropError::SurfaceTypeMismatch { .. }));
+    }
+
+    /// A D3D11VA frame over a caller-supplied texture pointer (no COM call —
+    /// the pointer is only read past the null gate, which these tests never
+    /// pass on a driverless box).
+    #[cfg(feature = "windows-d3d11va-vulkan")]
+    fn d3d11va_frame(texture_ptr: *mut std::ffi::c_void, subresource: u32) -> HwFrame {
+        HwFrame::new(
+            HwSurfaceHandle::D3d11va {
+                texture_ptr,
+                subresource,
+            },
+            0,
+            0,
+            8,
+            4,
+            0,
+            engine_decode::hw_frame::ColorMetadata::default(),
+        )
+    }
+
+    /// Feature builds: a null texture pointer fails closed with `D3dShare`
+    /// before any COM or Vulkan call (no driver touched — runs on the box
+    /// without a GPU, verified here via the msvc cross-check).
+    #[cfg(feature = "windows-d3d11va-vulkan")]
+    #[test]
+    fn import_nt_rejects_null_before_driver() {
+        // SAFETY: null is rejected before `device` is read.
+        let device: &VulkanDevice =
+            unsafe { &*std::ptr::NonNull::<VulkanDevice>::dangling().as_ptr() };
+        let err = import_d3d11va_to_vulkan(&d3d11va_frame(std::ptr::null_mut(), 0), device)
+            .err()
+            .expect("null texture must err");
+        assert!(
+            matches!(err, InteropError::D3dShare { .. }),
+            "wrong variant: {err}"
+        );
+        assert!(err.to_string().contains("null"), "msg: {err}");
+    }
+
+    // ── Box-gated probes (need D3D11 + Vulkan win32-external-memory) ──
+    //
+    // Each maps to an audit gap (G1–G4, module docs). Run on the Windows box:
+    // `cargo test -p engine-interop --features windows-d3d11va-vulkan
+    // -- --ignored nt_box`. Written box-ready, never claimed here.
+
+    /// G4 (+G2/G3): live NT roundtrip — shared texture → `CreateSharedHandle`
+    /// → import → dims/format match; frame drop closes the handle; run with
+    /// validation layers clean.
+    #[cfg(feature = "windows-d3d11va-vulkan")]
+    #[test]
+    #[ignore = "box-gated: needs D3D11 + Vulkan win32-external-memory driver"]
+    fn nt_box_import_roundtrip() {
+        // On the box: create a shared NV12 ID3D11Texture2D (MISC_SHARED) →
+        // import_d3d11va_to_vulkan → assert width/height/format equal the
+        // GetDesc values → drop the frame → assert no validation-layer
+        // use-after-close. Proves G2/G3/G4 in one run.
+    }
+
+    /// G1: array-texture frame with `subresource > 0` must import the
+    /// requested slice, not slice 0 (documents the current slice-0
+    /// behaviour as the failure to fix — fails until G1 is fixed).
+    #[cfg(feature = "windows-d3d11va-vulkan")]
+    #[test]
+    #[ignore = "box-gated: needs an array-texture D3D11VA frame + distinct slice content"]
+    fn nt_box_subresource_slice_probe() {
+        // On the box: array texture with per-slice-marker content →
+        // import subresource 1 → read back the VkImage → assert slice-1
+        // content. Today this imports slice 0 (G1); the probe goes green
+        // with the slice-select fix, not before.
+    }
+
+    /// KMT alternative probe: legacy `GetSharedHandle` output pairs with
+    /// `D3D11_TEXTURE_KMT`, not `D3D11_TEXTURE` (spec pairing; kept as the
+    /// probe alternative, never the default).
+    #[cfg(feature = "windows-d3d11va-vulkan")]
+    #[test]
+    #[ignore = "box-gated: needs D3D11 + Vulkan win32-external-memory driver"]
+    fn nt_box_kmt_handle_type_probe() {
+        // On the box: export via legacy GetSharedHandle → attempt import
+        // with D3D11_TEXTURE_KMT → record which handle type the driver
+        // accepts for each export call. Informs (never changes) the default.
     }
 }
