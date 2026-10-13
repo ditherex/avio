@@ -2481,11 +2481,17 @@ impl EngineCtx {
         // decode thread stuck in I/O.
         let interrupt = Arc::new(AtomicBool::new(false));
 
+        // Same dual-cfg shape as the session attach above: off the Windows +
+        // `d3d11` stack there is no device field — pass `None` so the tier
+        // plan probes without a native device.
+        #[cfg(all(target_os = "windows", feature = "d3d11"))]
         let native_device = self
-                .d3d11_device
-                .lock()
-                .as_ref()
-                .map(|d| d.device_ptr());
+            .d3d11_device
+            .lock()
+            .as_ref()
+            .map(|d| d.device_ptr());
+        #[cfg(not(all(target_os = "windows", feature = "d3d11")))]
+        let native_device: Option<*mut std::ffi::c_void> = None;
 
             let (decoder, hw_kind, fallback_warning) = match open_video_decoder(
                 path,
