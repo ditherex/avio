@@ -104,3 +104,31 @@ winit = "0.30"
 
 [build-dependencies]
 # cbindgen is run by xtask, not build.rs, to keep the build clean.
+
+# --- Windows D3D11 examples: required-features gate ---------------------
+#
+# Both harnesses are gated on THIS crate's `d3d11` feature, which is exactly
+# `engine-gpu-d3d/d3d11` (see [features] above). Without this gate both
+# examples break `cargo test --workspace --no-default-features`, which is
+# check 2 of scripts/windows/verify.ps1.
+#
+# Why a plain `#[cfg(windows)]` on the example body is NOT enough: that is
+# a PLATFORM gate, and `cargo test --workspace --no-default-features` runs on
+# Windows. `cfg(windows)` is true, the real body compiles, and every
+# `#[cfg(feature = "d3d11")]` method in gpu-d3d is absent — so the build dies
+# with four `no method named create_d3d11 / resize / clear / present` errors
+# on a machine that never asked for D3D11. Platform and feature are two
+# different axes; both must be gated.
+#
+# Note the run command uses `--features d3d11`, not
+# `--features engine-gpu-d3d/d3d11`. Both enable the same thing, but only
+# `d3d11` is a nameable feature of this crate, so it is the one that can be
+# named in `required-features`.
+
+[[example]]
+name = "d3d11_window"
+required-features = ["d3d11"]
+
+[[example]]
+name = "d3d11_player"
+required-features = ["d3d11"]

@@ -13,7 +13,7 @@
 //! # Run (Windows box only)
 //!
 //! ```powershell
-//! cargo run -p engine-ffi --example d3d11_window --features engine-gpu-d3d/d3d11 -- 300
+//! cargo run -p engine-ffi --example d3d11_window --features d3d11 -- 300
 //! ```
 //!
 //! The optional argument is the number of frames to present before exiting

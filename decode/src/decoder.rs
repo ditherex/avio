@@ -1714,6 +1714,7 @@ struct AvCudaDeviceContextPrefix {
 ///
 /// Reads the luma `CUdeviceptr` from `data[0]`. A null pointer fails
 /// closed. It never guesses a pointer value.
+#[cfg(target_os = "linux")]
 #[cfg(feature = "ffmpeg")]
 pub(crate) fn nvdec_handle_from_frame(
     frame: &ffmpeg_sys_next::AVFrame,
@@ -1885,6 +1886,12 @@ impl HwFrame {
     /// (`interop/src/linux_nvdec_vulkan.rs`). Returns
     /// `DecodeError::SurfaceExtract` for non-`Nvdec` handles, for a missing
     /// guard, and for null planes or bad pitches.
+    // Linux-only arm. `HwSurfaceHandle::Nvdec` is `#[cfg(target_os = "linux")]`
+    // in hw_frame.rs, so this method needs the same axis. Gating only on
+    // `feature = "ffmpeg"` broke `cargo check -p engine-decode --features ffmpeg`
+    // on Windows (check 3 of scripts/windows/verify.ps1) with
+    // "no variant named `Nvdec`". Platform and feature are separate gates.
+    #[cfg(target_os = "linux")]
     pub fn nvdec_layout(&self) -> Result<NvdecFrameLayout, DecodeError> {
         let HwSurfaceHandle::Nvdec { .. } = &self.handle else {
             return Err(DecodeError::SurfaceExtract(
@@ -1917,6 +1924,8 @@ impl HwFrame {
     /// `DecodeError::SurfaceExtract` for non-`Vdpau` handles, for a missing
     /// guard, and for every transfer failure (no VDPAU hardware here means
     /// every live-surface call fails closed — never faked green).
+    // Linux-only arm, same reason as `nvdec_layout` above.
+    #[cfg(target_os = "linux")]
     pub fn vdpau_readback(&self) -> Result<CpuFrame, DecodeError> {
         let HwSurfaceHandle::Vdpau { .. } = &self.handle else {
             return Err(DecodeError::SurfaceExtract(
@@ -2453,6 +2462,9 @@ mod nvdec_extract_tests {
         }
     }
 
+    // Linux-only test: exercises the Nvdec/Vdpau arms, whose
+    // enum variants and methods are #[cfg(target_os = "linux")].
+    #[cfg(target_os = "linux")]
     #[test]
     fn handle_builds_luma_ptr() {
         let frame = synthetic_cuda_frame();
@@ -2465,6 +2477,9 @@ mod nvdec_extract_tests {
         }
     }
 
+    // Linux-only test: exercises the Nvdec/Vdpau arms, whose
+    // enum variants and methods are #[cfg(target_os = "linux")].
+    #[cfg(target_os = "linux")]
     #[test]
     fn handle_rejects_null_luma() {
         let mut frame = synthetic_cuda_frame();
@@ -2514,6 +2529,9 @@ mod nvdec_extract_tests {
     /// The `HwFrame::nvdec_layout` method reads through the live drop
     /// guard exactly as the real path does (clone-backed guard, fake
     /// device pointers, no device chain).
+    // Linux-only test: exercises the Nvdec/Vdpau arms, whose
+    // enum variants and methods are #[cfg(target_os = "linux")].
+    #[cfg(target_os = "linux")]
     #[test]
     fn method_reads_layout_through_live_guard() {
         use ffmpeg_sys_next::*;
@@ -2550,6 +2568,9 @@ mod nvdec_extract_tests {
     }
 
     /// Non-`Nvdec` handles are rejected before the guard is touched.
+    // Linux-only test: exercises the Nvdec/Vdpau arms, whose
+    // enum variants and methods are #[cfg(target_os = "linux")].
+    #[cfg(target_os = "linux")]
     #[test]
     fn method_rejects_non_nvdec_handle() {
         let hw = HwFrame::new(
@@ -2571,6 +2592,9 @@ mod nvdec_extract_tests {
 
     /// An `Nvdec` handle without a live guard fails closed. It never
     /// reads freed memory.
+    // Linux-only test: exercises the Nvdec/Vdpau arms, whose
+    // enum variants and methods are #[cfg(target_os = "linux")].
+    #[cfg(target_os = "linux")]
     #[test]
     fn method_needs_live_guard() {
         let hw = HwFrame::new(
@@ -2826,15 +2850,14 @@ mod negotiation_tests {
         };
 
         // A synthetic frame header carrying an unclaimed HW format fails
-        // closed on Linux (no arm, no consumer). `data` stays null: the
-        // gate rejects before any plane is touched.
-        for (fmt, want) in [
-            (
-                AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX as i32,
-                "VideoToolbox",
-            ),
-            (AVPixelFormat::AV_PIX_FMT_D3D11 as i32, "no extraction arm"),
-        ] {
+        // closed (no arm, no consumer). `data` stays null: the gate
+        // rejects before any plane is touched.
+        //
+        // D3D11 is NOT in this list: since the D3D11VA import arm landed it
+        // IS a claimed kind on Windows, so it returns its own specific
+        // fail-closed error rather than the generic "no extraction arm".
+        // It is asserted separately, per platform, below.
+        for (fmt, want) in [(AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX as i32, "VideoToolbox")] {
             // SAFETY: zeroed bindgen struct, never passed to FFmpeg. Only
             // `format` is read before the gate rejects.
             let frame: ffmpeg_sys_next::AVFrame = unsafe { std::mem::zeroed() };
@@ -2847,6 +2870,26 @@ mod negotiation_tests {
                 err.to_string().contains(want),
                 "fmt={fmt}: unexpected error: {err}"
             );
+        }
+
+        // D3D11 fails closed too, but with a platform-shaped message: on
+        // Windows the D3D11VA arm is live and rejects the null texture
+        // pointer specifically; elsewhere no arm claims the format at all.
+        {
+            // SAFETY: zeroed bindgen struct, never passed to FFmpeg.
+            let mut frame: ffmpeg_sys_next::AVFrame = unsafe { std::mem::zeroed() };
+            let fmt = AVPixelFormat::AV_PIX_FMT_D3D11 as i32;
+            frame.format = fmt;
+            let err = dec
+                .extract_surface_handle(&frame, fmt)
+                .expect_err("D3D11 with no texture must fail closed");
+            let msg = err.to_string();
+            let want = if cfg!(target_os = "windows") {
+                "null texture pointer"
+            } else {
+                "no extraction arm"
+            };
+            assert!(msg.contains(want), "fmt={fmt}: unexpected error: {msg}");
         }
 
         // A real software frame still extracts as software (the gate does
@@ -3478,6 +3521,9 @@ mod vdpau_negotiation_tests {
         frame
     }
 
+    // Linux-only test: exercises the Nvdec/Vdpau arms, whose
+    // enum variants and methods are #[cfg(target_os = "linux")].
+    #[cfg(target_os = "linux")]
     #[test]
     fn handle_extracts_surface_id_from_data3() {
         let frame = synthetic_vdpau_frame(0x1234);
@@ -3488,6 +3534,11 @@ mod vdpau_negotiation_tests {
         }
     }
 
+    // Two platform-shaped expectations, because `vdpau_handle_from_frame`
+    // returns DIFFERENT errors per platform (linux block reads data[3];
+    // the non-Linux block fails closed earlier with its own message). The
+    // old single test asserted only the Linux string and failed on Windows.
+    #[cfg(target_os = "linux")]
     #[test]
     fn handle_rejects_null_surface() {
         let frame = synthetic_vdpau_frame(0);
@@ -3495,6 +3546,21 @@ mod vdpau_negotiation_tests {
         assert!(
             err.to_string().contains("data[3]"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn handle_fails_closed_on_non_linux() {
+        // Same input; on a non-Linux build the arm fails closed before the
+        // null check, with the verdict-cited message rather than a Linux one.
+        let frame = synthetic_vdpau_frame(0);
+        let err = vdpau_handle_from_frame(&frame)
+            .expect_err("VDPAU must fail closed off Linux");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("non-Linux") && msg.contains("VDPAU"),
+            "unexpected error: {msg}"
         );
     }
 
@@ -3537,6 +3603,9 @@ mod vdpau_negotiation_tests {
 
     /// `HwFrame::vdpau_readback` rejects non-VDPAU handles before the guard
     /// is touched (HW bytes belong to their own row's arm, never this one).
+    // Linux-only test: exercises the Nvdec/Vdpau arms, whose
+    // enum variants and methods are #[cfg(target_os = "linux")].
+    #[cfg(target_os = "linux")]
     #[test]
     fn method_rejects_non_vdpau_handle() {
         let hw = HwFrame::new(

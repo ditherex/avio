@@ -127,7 +127,7 @@ Record the gap when it does not.
 ### P0 — window, swapchain, present (no decode)
 
 ```powershell
-cargo run -p engine-ffi --example d3d11_window --features engine-gpu-d3d/d3d11 -- 300
+cargo run -p engine-ffi --example d3d11_window --features d3d11 -- 300
 ```
 
 Expected: a window shows a slowly cycling solid color for about 5 s
