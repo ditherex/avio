@@ -58,7 +58,7 @@ use engine_decode::{
     AudioDecoder, AudioFrame, ColorMetadata, CropRect, DecodeError, FrameOrientation, HwFrame,
     VideoDecoder,
 };
-use engine_gpu_d3d::{D3dDevice, D3dFrame};
+use engine_gpu_d3d::{D3d12Device, D3dDevice, D3dFrame};
 #[cfg(target_os = "macos")]
 use engine_gpu_metal::MetalDevice;
 use parking_lot::Mutex;
@@ -347,6 +347,15 @@ pub(crate) struct Renderer {
     /// it; `None` off the D3D11 path. `D3dDevice` is `Clone` (COM AddRef),
     /// so the `EngineCtx` copy stays alive independently.
     d3d11_device: Option<D3dDevice>,
+    /// Windows D3D12 wrapped device, moved into the render thread at spawn
+    /// (mirrors `attach_d3d11_device`). The `render_d3d11va` D3D12 Tier-1
+    /// arm uploads through it; `None` off the D3D12 path. `D3d12Device` is
+    /// `Clone` (COM AddRef), so the `EngineCtx` copy stays alive
+    /// independently. `allow(dead_code)`: on configs without the D3D12
+    /// Tier-1 arm the field is written but never read — same convention as
+    /// the `EngineCtx` device fields.
+    #[allow(dead_code)]
+    d3d12_device: Option<D3d12Device>,
     /// macOS Metal device, moved into the render thread at spawn (mirrors
     /// `attach_d3d11_device`). The `render_videotoolbox` arm imports through
     /// it; `None` off the VideoToolbox path. `MetalDevice` is `Send + Sync`,
@@ -367,6 +376,7 @@ impl Renderer {
             #[cfg(feature = "libplacebo")]
             pipeline: None,
             d3d11_device: None,
+            d3d12_device: None,
             #[cfg(target_os = "macos")]
             metal_device: None,
             warned_software: false,
@@ -384,6 +394,13 @@ impl Renderer {
     /// stays alive). Called once when the threads spawn.
     pub(crate) fn attach_d3d11_device(&mut self, device: Option<D3dDevice>) {
         self.d3d11_device = device;
+    }
+
+    /// Attach the wrapped D3D12 device (cloned at spawn; the context copy
+    /// stays alive). Called once when the threads spawn, mirroring
+    /// `attach_d3d11_device`.
+    pub(crate) fn attach_d3d12_device(&mut self, device: Option<D3d12Device>) {
+        self.d3d12_device = device;
     }
 
     /// Attach the shared Metal device (Phase-3 follow-up wires
@@ -686,6 +703,15 @@ impl Renderer {
     /// Tier-1 codec and an unpinned one take the same code path here.
     #[cfg(all(target_os = "windows", feature = "d3d11"))]
     fn render_d3d11va(&mut self, frame: HwFrame) -> Result<OutputFrame, EngineError> {
+        // D3D12 v1 (2026-10-12 decision): a context carrying the wrapped
+        // D3D12 device takes the Tier-1-only path below — no native import,
+        // no readback heap, no native decode interop. A D3D11 context falls
+        // through to the Tier-0/1 shape that follows.
+        #[cfg(feature = "d3d12")]
+        if let Some(d3d12) = self.d3d12_device.clone() {
+            return self.render_d3d11va_to_d3d12(frame, &d3d12);
+        }
+
         let device = self.d3d11_device.as_ref().ok_or_else(|| {
             EngineError::InvalidState(
                 "D3D11VA frame but no shared device — engine_create(D3D11) was not used".into(),
@@ -716,6 +742,63 @@ impl Renderer {
                 D3dFrame::upload_cpu_frame(device, &cpu).map_err(EngineError::from)?
             }
         };
+
+        Ok(OutputFrame {
+            native_handle: d3d_frame.resource_ptr,
+            width: d3d_frame.width,
+            height: d3d_frame.height,
+            pts_seconds: frame.pts_seconds(),
+            color: frame.color_metadata.clone(),
+            crop: frame.crop,
+            orientation: frame.orientation,
+            d3d_frame: Some(d3d_frame),
+            // No closure needed: the `d3d_frame` field drops (COM release,
+            // thread-safe) with the `OutputFrame` wherever that happens.
+            recycle_drop: None,
+        })
+    }
+
+    /// D3D11VA → D3D12 (Windows + `d3d11` + `d3d12` features, D3D12 device
+    /// attached). Tier 1 only — there is no native D3D12 decode interop in
+    /// v1 (2026-10-12 decision): D3D11 staging readback
+    /// (`readback_d3d11va_to_cpu`) → `CpuFrame` → committed-resource upload
+    /// (`D3dFrame::upload_cpu_frame_d3d12`), all on the same render thread
+    /// (§8 — blocking calls stay here, no new threads). No D3D12 readback
+    /// heap (docs/14 §4b).
+    ///
+    /// Same warning discipline as the arms above (docs/14 §10.5): no bus
+    /// warning here — readback/upload errors propagate as `Err` into the
+    /// existing warned-once render-loop path, so no new warning state. The
+    /// uploaded frame flows through the same `OutputFrame` / `D3dFrame`
+    /// shape as native (single construction below): the upload resource is
+    /// single-slice at container dims, and `native_handle` is the borrowed
+    /// `ID3D12Resource *` view the embedder samples (docs/24 §2.1).
+    ///
+    /// `frame` (and its decoder-pool surface) releases when it drops at
+    /// function end — the synchronous readback + upload above already hold
+    /// no reference, so Tier 1 pins the slot for less time than a native
+    /// import would hold it (docs/14 §5).
+    ///
+    /// Box-gated: the baseline box has no D3D12 (docs/20 §5.4), so this arm
+    /// is compile-checked only (msvc target) until a newer-than-HD2500
+    /// Windows box runs it. Nothing here is validated or profiled on Linux.
+    #[cfg(all(target_os = "windows", feature = "d3d11", feature = "d3d12"))]
+    fn render_d3d11va_to_d3d12(
+        &mut self,
+        frame: HwFrame,
+        d3d12: &D3d12Device,
+    ) -> Result<OutputFrame, EngineError> {
+        let d3d11 = self.d3d11_device.as_ref().ok_or_else(|| {
+            EngineError::InvalidState(
+                "D3D11VA frame on a D3D12 context but no shared D3D11 device for staging readback"
+                    .into(),
+            )
+        })?;
+        let cpu =
+            engine_interop::windows_d3d11va_d3d::readback_d3d11va_to_cpu(&frame, d3d11)
+                .map_err(EngineError::from)?;
+        let d3d_frame =
+            D3dFrame::upload_cpu_frame_d3d12(d3d12, &cpu).map_err(EngineError::from)?;
 
         Ok(OutputFrame {
             native_handle: d3d_frame.resource_ptr,
@@ -1751,6 +1834,19 @@ impl PlaybackSession {
         }
     }
 
+    /// Attach the wrapped D3D12 device (cloned at spawn) so it moves into
+    /// the render thread at spawn. Mirrors `attach_d3d11_device`.
+    pub(crate) fn attach_d3d12_device(&mut self, device: Option<D3d12Device>) {
+        match &mut self.renderer {
+            Some(r) => r.attach_d3d12_device(device),
+            None => {
+                let mut r = Renderer::new();
+                r.attach_d3d12_device(device);
+                self.renderer = Some(r);
+            }
+        }
+    }
+
     /// Spawn the worker threads. Idempotent (safe to call on resume).
     ///
     /// Must be called after `playing` is set so the threads start working.
@@ -2199,9 +2295,14 @@ mod tests {
             ColorMetadata::default(),
         );
         let mut renderer = Renderer::new();
+        // `err().expect(...)`, not `expect_err(...)`: the latter needs
+        // `OutputFrame: Debug` (it prints the unexpected `Ok` value) and
+        // `OutputFrame` holds a `Box<dyn FnOnce()>` that can never be
+        // `Debug`. Same contract — panics with this message on success.
         let err = renderer
             .render_frame(frame)
-            .expect_err("D3D11VA must not render without the Windows+d3d11 stack");
+            .err()
+            .expect("D3D11VA must not render without the Windows+d3d11 stack");
         assert!(
             !err.to_string().is_empty(),
             "import failure must carry a diagnostic, got empty"

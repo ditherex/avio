@@ -50,6 +50,11 @@ use playback::PlaybackSession;
 // path calls into D3D11, which only exists on Windows.
 #[cfg(all(target_os = "windows", feature = "d3d11"))]
 use engine_gpu_d3d::{converter::probe_video_support, D3dDevice};
+// Windows D3D12 wrapped device (2026-10-12 decision: v1 is wrap-only).
+// Gated on the `d3d12` feature AND the Windows target, same shape as the
+// D3D11 import above.
+#[cfg(all(target_os = "windows", feature = "d3d12"))]
+use engine_gpu_d3d::D3d12Device;
 // Always-compiled D3D11 surface types (real with the feature, stubs without;
 // both exist on every config so the present externs keep one signature —
 // and one `engine.h` — everywhere).
@@ -215,6 +220,16 @@ pub struct EngineCtx {
     #[cfg(all(target_os = "windows", feature = "d3d11"))]
     #[allow(dead_code)]
     d3d11_device: Mutex<Option<D3dDevice>>,
+    /// Windows D3D12 wrapped device (2026-10-12 decision: v1 is wrap-only —
+    /// decode + staging readback stay on the D3D11 path, committed-resource
+    /// upload + present run on D3D12). Stored by
+    /// `engine_d3d12_wrap_device`; kept alive here so the device outlives
+    /// every resource uploaded to it. Read by the playback.rs follow-up
+    /// (the `render_d3d11va` D3D12 Tier-1 arm uploads through the shared
+    /// device) — same convention as `d3d11_device`.
+    #[cfg(all(target_os = "windows", feature = "d3d12"))]
+    #[allow(dead_code)]
+    d3d12_device: Mutex<Option<D3d12Device>>,
     /// Pixel-2 present tail (docs/19 §1f): attached DXGI swapchain + cached
     /// video converter, both created by `engine_d3d11_attach_window` /
     /// lazily on first present. Types exist on every config (stubs report
@@ -259,6 +274,8 @@ impl EngineCtx {
             render_initialized: AtomicBool::new(false),
             #[cfg(all(target_os = "windows", feature = "d3d11"))]
             d3d11_device: Mutex::new(None),
+            #[cfg(all(target_os = "windows", feature = "d3d12"))]
+            d3d12_device: Mutex::new(None),
             d3d11_swapchain: Mutex::new(None),
             d3d11_converter: Mutex::new(None),
         }
@@ -630,6 +647,14 @@ impl EngineCtx {
         session.attach_d3d11_device(self.d3d11_device.lock().clone());
         #[cfg(not(all(target_os = "windows", feature = "d3d11")))]
         session.attach_d3d11_device(None);
+        // Move a clone of the wrapped D3D12 device into the render thread
+        // (same shape as the D3D11 attach above). Off the Windows + `d3d12`
+        // stack there is no device field — attach `None`, and the D3D12
+        // Tier-1 arm fails clean on the missing device, never silent.
+        #[cfg(all(target_os = "windows", feature = "d3d12"))]
+        session.attach_d3d12_device(self.d3d12_device.lock().clone());
+        #[cfg(not(all(target_os = "windows", feature = "d3d12")))]
+        session.attach_d3d12_device(None);
         session.spawn();
         // S8: mpv reinitializes playback on (re)start (`MPV_EVENT_PLAYBACK_RESTART`
         // on start of playback and after seeks — the seek leg is pushed by the
@@ -4230,9 +4255,18 @@ pub unsafe extern "C" fn engine_vulkan_wrap_device(
 
 /// Adopt a caller-created `ID3D12Device` into this context (docs/24 §2.3).
 ///
-/// Same reject-early shape as [`engine_vulkan_wrap_device`]. D3D12 stays a
-/// `docs/19` non-goal (`D3dDevice::create_d3d12` reports `NotBuilt`), so a
-/// well-formed call reports `-1` with a diagnostic. Never a silent success.
+/// Reject-early shape, matching [`engine_vulkan_wrap_device`]: null ctx or
+/// null device reports `-100`; a context created for another backend reports
+/// `-1` with a diagnostic.
+///
+/// D3D12 v1 is wrap-only (2026-10-12 decision): the pointer is adopted via
+/// [`D3d12Device::wrap`](engine_gpu_d3d::D3d12Device::wrap) — exactly one
+/// `AddRef`, released on context destroy — and there is no create path
+/// (`D3D12CreateDevice`, adapter selection, and feature-level negotiation
+/// are follow-ups, not this wave). Staging readback stays on the D3D11
+/// path; no readback heap, no native decode interop (docs/14 §4b). A
+/// well-formed call stores the device and reports 0; without the Windows +
+/// `d3d12` stack it reports `-1` with a diagnostic. Never a silent success.
 ///
 /// # Safety
 ///
@@ -4258,12 +4292,30 @@ pub unsafe extern "C" fn engine_d3d12_wrap_device(
             ));
             return -1;
         }
-        let _ = d3d12_device;
-        ctx.set_error(&EngineError::GpuError {
-            backend: "d3d".into(),
-            msg: "D3D12 device wrap is not built. D3D12 stays a non-goal.".into(),
-        });
-        -1
+        #[cfg(all(target_os = "windows", feature = "d3d12"))]
+        {
+            // SAFETY: forwarded to the caller's own contract above
+            // (`D3d12Device::wrap` borrows, then `AddRef`s exactly once —
+            // never bare `from_raw`, docs/20 §1.3).
+            match unsafe { D3d12Device::wrap(d3d12_device) } {
+                Ok(dev) => {
+                    *ctx.d3d12_device.lock() = Some(dev);
+                    0
+                }
+                Err(e) => {
+                    ctx.set_error(&e.into());
+                    -1
+                }
+            }
+        }
+        #[cfg(not(all(target_os = "windows", feature = "d3d12")))]
+        {
+            ctx.set_error(&EngineError::GpuError {
+                backend: "d3d".into(),
+                msg: "D3D12 device wrap requires Windows + the 'd3d12' feature".into(),
+            });
+            -1
+        }
     })
 }
 

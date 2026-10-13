@@ -14,7 +14,7 @@ use crate::GpuD3dError;
 /// Flip-model swapchain depth for Pixel 0: one front + one back buffer.
 /// mpv sizes this as `swapchain_depth + 1` (`context.c` init); avio has no
 /// consumer-depth option yet, so the double-buffered constant stands in.
-#[cfg(feature = "d3d11")]
+#[cfg(any(feature = "d3d11", feature = "d3d12"))]
 const BUFFER_COUNT: u32 = 2;
 
 /// A DXGI swapchain for a single Win32 window.
@@ -24,14 +24,18 @@ pub struct DxgiSwapchain {
     /// The live flip-model swapchain. `None` never occurs on a successfully
     /// constructed value; the `Option` exists so a future `destroy` can
     /// release before drop without `mem::replace` gymnastics.
-    #[cfg(feature = "d3d11")]
+    ///
+    /// Shared by the D3D11 and D3D12 creation paths: both build a
+    /// flip-model `IDXGISwapChain1` (the D3D12 path creates from a command
+    /// queue, but the resulting swapchain interface is the same), so one
+    /// field serves both and `resize` / `present` / `width` / `height` need
+    /// no per-backend duplicate.
+    #[cfg(any(feature = "d3d11", feature = "d3d12"))]
     swapchain: windows::Win32::Graphics::Dxgi::IDXGISwapChain1,
-    #[cfg(feature = "d3d11")]
+    #[cfg(any(feature = "d3d11", feature = "d3d12"))]
     width: u32,
-    #[cfg(feature = "d3d11")]
+    #[cfg(any(feature = "d3d11", feature = "d3d12"))]
     height: u32,
-    #[cfg(all(feature = "d3d12", not(feature = "d3d11")))]
-    _private: (),
 }
 
 impl DxgiSwapchain {
@@ -72,6 +76,11 @@ impl DxgiSwapchain {
     /// probe ever lands (mpv's `BitsPerColor > 8` branch), it goes through
     /// the same `ResizeBuffers` fixup entry as `resize` below, not through
     /// a second creation format.
+    ///
+    /// The D3D12 entry ([`create_or_resize_d3d12`](Self::create_or_resize_d3d12))
+    /// shares everything below the device borrow; see `create_d3d12` for the
+    /// one D3D12 delta (command queue) and its box-gated notes.
+    #[cfg(not(all(feature = "d3d12", not(feature = "d3d11"))))]
     pub fn create_or_resize(
         device: &super::device::D3dDevice,
         hwnd: *mut std::ffi::c_void,
@@ -83,18 +92,46 @@ impl DxgiSwapchain {
             let _ = (device, hwnd, width, height);
             return Err(GpuD3dError::NotBuilt);
         }
-        #[cfg(all(feature = "d3d12", not(feature = "d3d11")))]
-        {
-            let _ = (device, hwnd, width, height);
-            return Err(GpuD3dError::Swapchain {
-                hresult: crate::E_NOTIMPL,
-                msg: "d3d12 swapchain tail is not built in Phase 4".into(),
-            });
-        }
         #[cfg(feature = "d3d11")]
         {
             Self::create_d3d11(device, hwnd, width, height)
         }
+    }
+
+    /// Create a DXGI swapchain for the window `hwnd` from a D3D12 device.
+    ///
+    /// Same contract as [`create_or_resize`](Self::create_or_resize) (the
+    /// D3D11 entry): `hwnd` must be non-null, zero extents clamp to 1x1,
+    /// BGRA8 flip-model with the FLIP_DISCARD → FLIP_SEQUENTIAL retry, and
+    /// `MakeWindowAssociation` suppresses the Alt+Enter hijack. In a
+    /// d3d12-only build this is also reachable as `create_or_resize` (same
+    /// name, D3D12 device parameter — the complement-cfg twin of the D3D11
+    /// entry above, mirroring the `present_frame` real/stub duality).
+    #[cfg(feature = "d3d12")]
+    pub fn create_or_resize_d3d12(
+        device: &super::device::D3d12Device,
+        hwnd: *mut std::ffi::c_void,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, GpuD3dError> {
+        Self::create_d3d12(device, hwnd, width, height)
+    }
+
+    /// D3D12 `create_or_resize` twin for d3d12-only builds (same name, D3D12
+    /// device parameter). This REPLACES the former `E_NOTIMPL` arm ("d3d12
+    /// swapchain tail is not built in Phase 4"): the tail is now built, via
+    /// [`create_or_resize_d3d12`](Self::create_or_resize_d3d12). In builds
+    /// with `d3d11` the name belongs to the D3D11 entry above (the two cfgs
+    /// are exact complements, so exactly one exists per build — same
+    /// pattern as the `present_frame` real/stub pair).
+    #[cfg(all(feature = "d3d12", not(feature = "d3d11")))]
+    pub fn create_or_resize(
+        device: &super::device::D3d12Device,
+        hwnd: *mut std::ffi::c_void,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, GpuD3dError> {
+        Self::create_or_resize_d3d12(device, hwnd, width, height)
     }
 
     /// Resize the swapchain's buffers to `width` x `height`, keeping the
@@ -108,7 +145,7 @@ impl DxgiSwapchain {
     /// `GetBuffer` result drops at the end of its frame, so no live
     /// reference can exist when `resize` runs. If a stored backbuffer ever
     /// appears, add mpv's explicit guard here first.
-    #[cfg(feature = "d3d11")]
+    #[cfg(any(feature = "d3d11", feature = "d3d12"))]
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), GpuD3dError> {
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
         use windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG;
@@ -141,7 +178,9 @@ impl DxgiSwapchain {
     ///
     /// `Present` returns a bare `HRESULT`, not a `Result` (windows-rs 0.62.2
     /// binding; docs/20 Part 2) — so this is `is_err()`/`ok()`, never `?`.
-    #[cfg(feature = "d3d11")]
+    /// The call is identical for D3D11- and D3D12-created swapchains (same
+    /// `IDXGISwapChain1` interface either way).
+    #[cfg(any(feature = "d3d11", feature = "d3d12"))]
     pub fn present(&self, sync_interval: u32) -> Result<(), GpuD3dError> {
         use windows::Win32::Graphics::Dxgi::DXGI_PRESENT;
         // SAFETY: `self.swapchain` is live; Present only reads it.
@@ -286,13 +325,13 @@ impl DxgiSwapchain {
     }
 
     /// Current buffer width, as last created or resized.
-    #[cfg(feature = "d3d11")]
+    #[cfg(any(feature = "d3d11", feature = "d3d12"))]
     pub fn width(&self) -> u32 {
         self.width
     }
 
     /// Current buffer height, as last created or resized.
-    #[cfg(feature = "d3d11")]
+    #[cfg(any(feature = "d3d11", feature = "d3d12"))]
     pub fn height(&self) -> u32 {
         self.height
     }
@@ -461,6 +500,221 @@ impl DxgiSwapchain {
             height: h,
         })
     }
+
+    /// Build the factory-from-device chain and create the swapchain from a
+    /// D3D12 device.
+    ///
+    /// Mirrors [`create_d3d11`](Self::create_d3d11): same factory derivation
+    /// (device → `IDXGIDevice` → adapter → factory → `IDXGIFactory2` — the
+    /// chain is adapter-based, not API-based), same BGRA8 flip-model desc
+    /// with the FLIP_DISCARD → FLIP_SEQUENTIAL retry, same
+    /// `MakeWindowAssociation`.
+    ///
+    /// The one D3D12 delta: `CreateSwapChainForHwnd` takes the command
+    /// QUEUE, not the device (windows-rs 0.62.2 binds the first parameter
+    /// as generic `Param<IUnknown>`, so the same call shape serves both
+    /// APIs — `&d3d` on the D3D11 path, `&queue` here). One direct queue is
+    /// created for the call and dropped at scope end: the swapchain keeps
+    /// its own reference, so no queue state rides on this struct (a future
+    /// copy-based `present_frame` will own its queue explicitly — that is a
+    /// separate step, not this one).
+    ///
+    /// # Box-gated extrapolations (no mpv oracle)
+    ///
+    /// mpv has no D3D12 backend (verified: zero `ID3D12` references under
+    /// `../mpv/video/` at `c3ac7f3`), so unlike the D3D11 path above there
+    /// is no upstream sequence to port — stated plainly per the wave brief.
+    /// The windows-rs 0.62.2 crate carries no `///` contracts on any of
+    /// these methods (generated bindings: signatures only — docs/20 Part 7,
+    /// Tier 1 shape only). This VM has no D3D12 runtime to probe (docs/20
+    /// Part 7, Tier 3), so the following are construction-mirroring, never
+    /// asserted from headers alone:
+    ///
+    /// * Direct (`D3D12_COMMAND_LIST_TYPE_DIRECT`) queue: the only type a
+    ///   swapchain presents through.
+    /// * Normal priority (`.0`: the desc field is a bare `i32`, not the
+    ///   `D3D12_COMMAND_QUEUE_PRIORITY` newtype), no flags, single node
+    ///   mask (`NodeMask = 1`, matching the upload path's
+    ///   `CreationNodeMask = VisibleNodeMask = 1` in `frame.rs`).
+    /// * The factory QI chain behaving identically for a D3D12 device.
+    ///
+    /// The HW run (newer-than-HD2500 Windows box) confirms or corrects
+    /// every bullet before any pixel claim.
+    #[cfg(feature = "d3d12")]
+    fn create_d3d12(
+        device: &super::device::D3d12Device,
+        hwnd: *mut std::ffi::c_void,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, GpuD3dError> {
+        use windows::core::Interface as _;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Direct3D12::{
+            ID3D12CommandQueue, D3D12_COMMAND_LIST_TYPE_DIRECT,
+            D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_FLAG_NONE,
+            D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_SAMPLE_DESC,
+        };
+        use windows::Win32::Graphics::Dxgi::{
+            IDXGIAdapter, IDXGIDevice, IDXGIFactory, IDXGIFactory1,
+            IDXGIFactory2, IDXGIOutput, IDXGISwapChain1, DXGI_MWA_NO_ALT_ENTER,
+            DXGI_MWA_NO_PRINT_SCREEN, DXGI_MWA_NO_WINDOW_CHANGES,
+            DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+            DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        };
+
+        if hwnd.is_null() {
+            return Err(GpuD3dError::Swapchain {
+                hresult: crate::E_INVALIDARG,
+                msg: "hwnd was null; a live window handle is required".into(),
+            });
+        }
+        // windows-rs has no raw-window-handle bridge (docs/20 Part 2): the
+        // `HWND` tuple struct wraps the raw pointer directly.
+        let hwnd = HWND(hwnd);
+        // mpv substitutes 1x1 for a zero-sized window
+        // (`d3d11_helpers.c` DESC initialisers); a 0-extent swapchain is a
+        // creation failure, not a resize case.
+        let (w, h) = (width.max(1), height.max(1));
+
+        let d3d = borrow_d3d12_device(device)?;
+
+        // Factory derives from the device (mpv `d3d11_helpers.c:903-921` on
+        // the D3D11 path; box-gated extrapolation for D3D12 — see above):
+        // device → IDXGIDevice → adapter → factory → IDXGIFactory2. Never
+        // `CreateDXGIFactory2` directly: that can hand back a factory on a
+        // different adapter than the device.
+        let dxgi_dev = d3d.cast::<IDXGIDevice>().map_err(|e| {
+            GpuD3dError::Swapchain {
+                hresult: hr_to_u32(e.code().0),
+                msg: format!("d3d12 device QI IDXGIDevice failed: {e}"),
+            }
+        })?;
+        // SAFETY: both objects are live (`d3d` borrows the caller's device,
+        // `dxgi_dev` is freshly QI'd from it); GetParent only reads.
+        let adapter: IDXGIAdapter =
+            unsafe { dxgi_dev.GetParent() }.map_err(|e| GpuD3dError::Swapchain {
+                hresult: hr_to_u32(e.code().0),
+                msg: format!("IDXGIDevice::GetParent(adapter) failed: {e}"),
+            })?;
+        // SAFETY: `adapter` is live; same read-only contract.
+        let factory1: IDXGIFactory1 =
+            unsafe { adapter.GetParent() }.map_err(|e| GpuD3dError::Swapchain {
+                hresult: hr_to_u32(e.code().0),
+                msg: format!("IDXGIAdapter::GetParent(factory) failed: {e}"),
+            })?;
+        let factory2: IDXGIFactory2 =
+            factory1.cast().map_err(|e| GpuD3dError::Swapchain {
+                hresult: hr_to_u32(e.code().0),
+                msg: format!(
+                    "QI IDXGIFactory2 failed (pre-Win8 DXGI cannot do flip-model; \
+                     the Win7 bitblt fallback is a follow-up, not this branch): {e}"
+                ),
+            })?;
+
+        // One direct queue for the creation call (box-gated choices — see
+        // above). The swapchain AddRefs what it needs; the queue drops at
+        // scope end.
+        let queue_desc = D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
+            Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
+            NodeMask: 1,
+        };
+        // SAFETY: `d3d` borrows the live device; `queue_desc` is a fully
+        // initialised local; the out-param receives the new reference.
+        let queue: ID3D12CommandQueue =
+            unsafe { d3d.CreateCommandQueue(&queue_desc) }.map_err(|e| {
+                GpuD3dError::Swapchain {
+                    hresult: hr_to_u32(e.code().0),
+                    msg: format!("d3d12 CreateCommandQueue(direct) failed: {e}"),
+                }
+            })?;
+
+        // Same desc contract as `create_d3d11` (BGRA8 verdict there applies
+        // unchanged — the swapchain format is backend-independent).
+        let mut desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: w,
+            Height: h,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Stereo: false.into(),
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: BUFFER_COUNT,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
+            Flags: 0,
+        };
+
+        // FLIP_DISCARD needs Win10+; retry once as FLIP_SEQUENTIAL (the
+        // Win8 flip model) before failing — same retry shape as
+        // `create_d3d11`, without needing OS-version APIs.
+        // SAFETY: `queue` is live; `hwnd` is the caller's live window;
+        // `desc` is a fully initialised local; NULL fullscreen-desc and
+        // NULL output-restriction select windowed-on-current-output.
+        let swapchain: IDXGISwapChain1 = unsafe {
+            factory2.CreateSwapChainForHwnd(
+                &queue,
+                hwnd,
+                &desc,
+                None,
+                None::<&IDXGIOutput>,
+            )
+        }
+        .or_else(|first| {
+            desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+            // SAFETY: same contract as the first attempt.
+            unsafe {
+                factory2.CreateSwapChainForHwnd(
+                    &queue,
+                    hwnd,
+                    &desc,
+                    None,
+                    None::<&IDXGIOutput>,
+                )
+            }
+            .map_err(|second| (first, second))
+        })
+        .map_err(|(first, second)| GpuD3dError::Swapchain {
+            hresult: hr_to_u32(second.code().0),
+            msg: format!(
+                "d3d12 CreateSwapChainForHwnd failed (FLIP_DISCARD: {first}; \
+                 FLIP_SEQUENTIAL retry: {second})"
+            ),
+        })?;
+
+        // Stop DXGI hooking Alt+Enter / fullscreen transitions on our window
+        // (mpv `d3d11_helpers.c:952-954`). mpv ignores this HRESULT; avio
+        // warns rather than failing — a missed association only affects
+        // Alt+Enter handling, never pixels.
+        let factory: IDXGIFactory = factory1.cast().map_err(|e| GpuD3dError::Swapchain {
+            hresult: hr_to_u32(e.code().0),
+            msg: format!("QI IDXGIFactory for MakeWindowAssociation failed: {e}"),
+        })?;
+        // SAFETY: `factory` derives from the live chain; `hwnd` is live.
+        if let Err(e) = unsafe {
+            factory.MakeWindowAssociation(
+                hwnd,
+                DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_PRINT_SCREEN,
+            )
+        } {
+            tracing::warn!("MakeWindowAssociation failed (Alt+Enter stays hooked): {e}");
+        }
+
+        Ok(Self {
+            swapchain,
+            width: w,
+            height: h,
+        })
+    }
 }
 
 /// Borrow the caller's `ID3D11Device` without disturbing its refcount.
@@ -509,7 +763,49 @@ fn borrow_device(
     Ok(borrowed.clone())
 }
 
-#[cfg(feature = "d3d11")]
+/// Borrow the caller's `ID3D12Device` without disturbing its refcount.
+///
+/// `D3d12Device::device_ptr` is a borrowed view (valid while `device` is
+/// alive); `from_raw_borrowed` performs no AddRef and its `&ID3D12Device`
+/// result carries no Drop, so the caller's count is untouched. Same
+/// scoped-AddRef pattern as `borrow_device` above (docs/20 §1.3 — never
+/// bare `from_raw`).
+///
+/// # Safety
+///
+/// The returned borrow is valid only while `device` is alive; never
+/// `mem::transmute` it into an owned handle.
+#[cfg(feature = "d3d12")]
+fn borrow_d3d12_device(
+    device: &super::device::D3d12Device,
+) -> Result<
+    windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    GpuD3dError,
+> {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D12::ID3D12Device;
+
+    let raw = device.device_ptr();
+    if raw.is_null() {
+        return Err(GpuD3dError::Swapchain {
+            hresult: crate::E_INVALIDARG,
+            msg: "d3d12 device pointer was null".into(),
+        });
+    }
+    // SAFETY: `raw` is a live ID3D12Device* borrowed from `device`
+    // (`device_ptr` contract), and the clone below AddRefs exactly one
+    // reference owned by this function's scope — released on drop at the
+    // end of the enclosing call, so no net refcount change outlives us.
+    let borrowed = unsafe { ID3D12Device::from_raw_borrowed(&raw) }.ok_or(
+        GpuD3dError::Swapchain {
+            hresult: crate::E_INVALIDARG,
+            msg: "d3d12 device pointer was null".into(),
+        },
+    )?;
+    Ok(borrowed.clone())
+}
+
+#[cfg(any(feature = "d3d11", feature = "d3d12"))]
 fn hr_to_u32(hr: i32) -> u32 {
     hr as u32
 }

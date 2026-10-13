@@ -1525,9 +1525,18 @@ int engine_vulkan_wrap_device(struct engine_ctx *ctx, void *vk_device);
 /**
  * Adopt a caller-created `ID3D12Device` into this context (docs/24 §2.3).
  *
- * Same reject-early shape as [`engine_vulkan_wrap_device`]. D3D12 stays a
- * `docs/19` non-goal (`D3dDevice::create_d3d12` reports `NotBuilt`), so a
- * well-formed call reports `-1` with a diagnostic. Never a silent success.
+ * Reject-early shape, matching [`engine_vulkan_wrap_device`]: null ctx or
+ * null device reports `-100`; a context created for another backend reports
+ * `-1` with a diagnostic.
+ *
+ * D3D12 v1 is wrap-only (2026-10-12 decision): the pointer is adopted via
+ * [`D3d12Device::wrap`](engine_gpu_d3d::D3d12Device::wrap) — exactly one
+ * `AddRef`, released on context destroy — and there is no create path
+ * (`D3D12CreateDevice`, adapter selection, and feature-level negotiation
+ * are follow-ups, not this wave). Staging readback stays on the D3D11
+ * path; no readback heap, no native decode interop (docs/14 §4b). A
+ * well-formed call stores the device and reports 0; without the Windows +
+ * `d3d12` stack it reports `-1` with a diagnostic. Never a silent success.
  *
  * # Safety
  *
