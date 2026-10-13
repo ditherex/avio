@@ -4017,6 +4017,25 @@ pub unsafe extern "C" fn engine_d3d11_attach_window(
             // converter, matching `present_d3d11_frame_internal`.
             {
                 let previous = ctx.d3d11_swapchain.lock().take();
+                // ClearState() unbinds everything the immediate context still
+                // references: output views, SRVs, the render-target and
+                // depth-stencil targets, and every shader-stage binding. A
+                // binding left pointing at the old backbuffer keeps a
+                // reference alive and makes the drop below ineffective, which
+                // is how DXGI ends up reporting outstanding references.
+                // Flush() then drains the command stream so nothing can
+                // re-establish one.
+                //
+                // Cheap insurance, not a substitute for the drop: the drop is
+                // what actually releases the swapchain's refcount.
+                //
+                // SAFETY: `device` is a live ID3D11Device owned by the ctx, so
+                // its immediate context is valid and per-device. We already
+                // hold `ctx.d3d11_device`, the stricter side of the lock.
+                unsafe {
+                    device.context().ClearState();
+                    device.context().Flush();
+                }
                 drop(previous);
                 // The converter is built against the old backbuffer geometry,
                 // so it must go with it.
