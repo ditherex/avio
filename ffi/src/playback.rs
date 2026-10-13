@@ -771,12 +771,13 @@ impl Renderer {
         ))
     }
 
-    /// VideoToolbox → Metal (macOS). Tier 0 is the zero-copy IOSurface →
-    /// `MTLTexture` import (`import_videotoolbox_to_metal`: `CVPixelBuffer`
-    /// → `IOSurfaceRef` → `newTextureWithDescriptor:iosurface:plane:`; mpv
-    /// `video/out/hwdec/hwdec_vt.c:59-140` map/unmap orchestration via
-    /// `interop_map`/`interop_unmap`, `video/out/hwdec/hwdec_vt_pl.m:225`
-    /// plane-count assert, `:238-239` per-plane `GetWidth/HeightOfPlane`).
+    /// VideoToolbox → Metal (macOS). Tier 0 is the zero-copy texture-cache
+    /// import (`import_videotoolbox_to_metal`: `CVMetalTextureCache` per
+    /// mpv `video/out/hwdec/hwdec_vt_pl.m:118-123` create, `:238-250`
+    /// per-plane textures, `:266` get; Mac-box rewrite pending, see
+    /// docs/30-hw-decode-apple.md; mpv `video/out/hwdec/hwdec_vt.c:59-140`
+    /// map/unmap orchestration via `interop_map`/`interop_unmap`,
+    /// `:225` plane-count assert).
     ///
     /// Tier 1 (docs/14 §7 rule 2, §4c): when the import fails, the frame
     /// falls back per-frame to `readback_videotoolbox_to_cpu` (Apple lock

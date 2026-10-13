@@ -1,15 +1,19 @@
-//! macOS: VideoToolbox `CVPixelBufferRef` → `IOSurfaceRef` → `MTLTexture` (zero-copy).
+//! macOS: VideoToolbox `CVPixelBufferRef` → `MTLTexture` via `CVMetalTextureCache` (zero-copy).
 //!
-//! # Import path
+//! # Import path (mpv-shipped shape; Mac-box rewrite pending)
 //!
-//! 1. `CVPixelBufferGetIOSurface` extracts the underlying `IOSurfaceRef` from
-//!    the `CVPixelBufferRef` that VideoToolbox produces — no copy.
-//! 2. `[MTLDevice newTextureWithDescriptor:iosurface:plane:]` wraps the
-//!    `IOSurfaceRef` directly as an `id<MTLTexture>` — still no copy.
+//! mpv ships the texture-cache variant, not IOSurface-direct wrapping
+//! (docs/30-hw-decode-apple.md verdict; IOSurface-direct is legacy-GL-only,
+//! `hwdec_mac_gl.c:92`):
 //!
-//! This is the cleanest interop story of the three platforms. The same IOSurface
-//! can be shared between the engine and the UI compositor without any
-//! synchronisation primitive beyond a simple Metal semaphore.
+//! 1. `CVMetalTextureCacheCreate` once per renderer (`hwdec_vt_pl.m:118-123`).
+//! 2. Per plane, `CVMetalTextureCacheCreateTextureFromImage` with per-plane
+//!    dims (`:238-250`), then `CVMetalTextureGetTexture` (`:266`).
+//! 3. Unmap releases plus `CacheFlush` (`:135-148`).
+//!
+//! The cached texture can be shared between the engine and the UI
+//! compositor without any synchronisation primitive beyond a simple
+//! Metal semaphore.
 //!
 //! # Tier-1 readback path
 //!

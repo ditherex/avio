@@ -9,7 +9,7 @@
 //! | `linux_nvdec_vulkan`           | NVDEC          | Vulkan      | CUDA↔Vulkan external memory |
 //! | `windows_d3d11va_d3d`          | D3D11VA        | D3D11/12    | Native DXGI, no cross-API hop |
 //! | `windows_d3d11va_vulkan`       | D3D11VA        | Vulkan      | NT shared handle → `VK_KHR_external_memory_win32` |
-//! | `macos_videotoolbox_metal`     | VideoToolbox   | Metal       | `CVPixelBuffer` → `IOSurface` → `MTLTexture` |
+//! | `macos_videotoolbox_metal`     | VideoToolbox   | Metal       | `CVMetalTextureCache` (rewrite pending, docs/30) |
 //!
 //! Every module has the same shape:
 //! 1. Accept a [`HwFrame`](engine_decode::HwFrame) from the decode pipeline.
