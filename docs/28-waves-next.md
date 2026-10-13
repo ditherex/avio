@@ -29,6 +29,8 @@ smallest-first, then updates status docs and pushes.
   each claimed work item. The tier1-wiring brief claimed three tails
   and two had already landed (`73938ff`/`dc812d2`, see `docs/02`
   item 40).
+- Cite `file:line` with pin date plus symbol name on every ported
+  sequence. Re-run the audit grep set when the mpv pin bumps.
 
 ## Agent 1 — VULKAN-DATA ("Vulcan")
 
