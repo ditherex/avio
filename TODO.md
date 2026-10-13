@@ -83,6 +83,7 @@
 5. **Lavapipe runtime validation (`docs/05-next-steps.md` Step 3)** — needs a machine with a software-Vulkan ICD; unblocks frame-pool 2C. One-agent-sized, hardware-gated.
 6. **Platform backends** — Metal present (`gpu-metal/`), then Phase 2 compositor wiring on real hardware. One backend per agent. (D3D present landed.)
 7. **1.0 freeze** — criteria in `docs/11-abi-blueprints.md` Part 1 (stable shape ×2 releases, ≥2 platforms, no headless-testable gaps, frozen errors, compositor consumer builds). Coordinator-owned.
+8. **Windows compile coverage** — see `docs/35-windows-coverage.md`. CI is currently disabled; `main` sat red on Windows for several waves (NVDEC/VDPAU arms, D3D11VA import, both D3D11 examples) while every Linux check stayed green. Cheapest durable guard is `scripts/windows/verify.ps1` run before push (~2 min); a CI matrix entry compiling `--target x86_64-pc-windows-msvc` is the belt to that braces. Deferred: costs CI minutes and needs the coordinator's call on re-enabling CI.
 
 ## NEVER (per `docs/04-decisions.md` — reopen there with new evidence, not in code)
 
