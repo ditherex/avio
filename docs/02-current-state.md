@@ -420,3 +420,11 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     header cite → `hwdec_cuda_vk.c`, `decode/AGENTS.md` `get_format`
     line (4 arms), `interop/AGENTS.md` row-status line, index rows for
     29 + 30x3. No code touched; baselines untouched (docs-only).
+42. Mobile design merged (`agent/mobile-design`, docs-only): Android-first
+    Phase 7 proposal (`docs/31`) — FFmpeg `mediacodec` hwcontext for
+    decode (7.1 symbols read), Vulkan via `ANativeWindow` for present
+    (`ash`/`rwh` already ship the shapes; Tier-1 readback is the honest
+    first target — Tier-0 `AHardwareBuffer` import has no mpv oracle),
+    C ABI `.so` only with no Java/Kotlin surface. Decision requests
+    D1–D5 pending (adoption, NDK toolchain, device box, `ndk`/`jni`
+    deps, phase number) — silence blocks, nothing starts unapproved.

@@ -34,7 +34,7 @@ repo root (`AGENTS.md`), then read the docs in the order that file gives.
 | [30-hw-decode-linux.md](30-hw-decode-linux.md) | Linux HW decode: FFmpeg framework core plus VAAPI/VDPAU/CUDA/PRIME/vk-video map | reference |
 | [30-hw-decode-windows.md](30-hw-decode-windows.md) | Windows HW decode: D3D11VA/DXVA2/D3D12/CUDA map | reference |
 | [30-hw-decode-apple.md](30-hw-decode-apple.md) | Apple HW decode: VideoToolbox/MediaCodec/MMAL plus IOSurface verdict | reference |
-| [archive/](archive/) | Superseded snapshots plus session history, including the frozen `spec-2026-10-11` review pack | history |
+| [31-mobile-android.md](31-mobile-android.md) | Android mobile design: Phase 7 proposal plus decision requests (proposal, docs-only) | proposal || [archive/](archive/) | Superseded snapshots plus session history, including the frozen `spec-2026-10-11` review pack | history |
 
 ## Agent bootstrap
 
