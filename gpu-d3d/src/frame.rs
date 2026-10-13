@@ -59,6 +59,12 @@ pub struct D3dFrame {
     /// The owned `AddRef` on the decoder texture (Windows + `d3d11` only).
     #[cfg(all(target_os = "windows", feature = "d3d11"))]
     owned_texture: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
+    /// The owned D3D12 committed resource (Windows + `d3d12` only), written
+    /// by [`D3dFrame::upload_cpu_frame_d3d12`]. Dropping the frame releases
+    /// it; the wrapped caller device is untouched (its lifetime belongs to
+    /// the embedder — [`crate::D3d12Device`] no-teardown rule).
+    #[cfg(all(target_os = "windows", feature = "d3d12"))]
+    owned_resource: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
     /// Per-plane shader-resource views built at import (NV12 → R8 + R8G8;
     /// P010/P016 → R16 + R16G16). The embedder samples these, never the raw
     /// video texture (docs/19 §1d; mpv format table
@@ -101,6 +107,8 @@ impl D3dFrame {
             source_guard: None,
             #[cfg(all(target_os = "windows", feature = "d3d11"))]
             owned_texture: None,
+            #[cfg(all(target_os = "windows", feature = "d3d12"))]
+            owned_resource: None,
             #[cfg(all(target_os = "windows", feature = "d3d11"))]
             plane_views: [None, None],
         }
@@ -128,6 +136,15 @@ impl D3dFrame {
         plane: usize,
     ) -> Option<&windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView> {
         self.plane_views.get(plane)?.as_ref()
+    }
+
+    /// The owned D3D12 committed resource (the upload written at import), if
+    /// this frame was built by [`D3dFrame::upload_cpu_frame_d3d12`].
+    #[cfg(all(target_os = "windows", feature = "d3d12"))]
+    pub fn resource_d3d12(
+        &self,
+    ) -> Option<&windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+        self.owned_resource.as_ref()
     }
 
     /// Wrap a borrowed D3D11VA decode texture: `AddRef`, read dims/format from
@@ -277,6 +294,8 @@ impl D3dFrame {
             pts_us,
             source_guard,
             owned_texture: Some(texture),
+            #[cfg(all(target_os = "windows", feature = "d3d12"))]
+            owned_resource: None,
             plane_views,
         })
     }
@@ -476,6 +495,8 @@ impl D3dFrame {
             pts_us: cpu.pts_us,
             source_guard: None,
             owned_texture: Some(texture),
+            #[cfg(all(target_os = "windows", feature = "d3d12"))]
+            owned_resource: None,
             plane_views,
         })
     }
@@ -487,6 +508,283 @@ impl D3dFrame {
     #[cfg(not(all(target_os = "windows", feature = "d3d11")))]
     pub fn upload_cpu_frame(
         _device: &crate::D3dDevice,
+        _cpu: &CpuFrame,
+    ) -> Result<Self, GpuD3dError> {
+        Err(GpuD3dError::NotBuilt)
+    }
+
+    /// Tier-1 re-upload for D3D12: `CpuFrame` bytes → owned committed
+    /// resource in an `UPLOAD` heap (Windows + `d3d12` only).
+    ///
+    /// This is the D3D12 tail of the v1 path (2026-10-12 decision): the
+    /// already-landed D3D11 staging readback (`readback_d3d11va_to_cpu`)
+    /// produces the `CpuFrame`, and this entry uploads it into the caller's
+    /// wrapped D3D12 device via `CreateCommittedResource` + two
+    /// `WriteToSubresource` calls (luma plane = subresource 0, chroma plane
+    /// = subresource 1). No D3D12 readback heap exists in v1 (docs/14 §4b);
+    /// no native D3D12 decode interop either.
+    ///
+    /// The pure head (`upload_dxgi_format` gate, even-dimension rule,
+    /// `compact_upload_buffer` stride-independent compaction) is shared with
+    /// the D3D11 [`D3dFrame::upload_cpu_frame`], so the two tails cannot
+    /// drift on format or layout math — only this device-specific tail
+    /// differs.
+    ///
+    /// Runs synchronously on the calling (render) thread: `WriteToSubresource`
+    /// is a CPU-side write that completes before it returns, so no command
+    /// queue, no fence, and no new thread appear here (docs/14 §8). The CPU
+    /// round-trip is adapter-agnostic, so no same-adapter check against the
+    /// D3D11 decode device runs. Every failure is fail-closed via
+    /// [`GpuD3dError`] with the driver's real HRESULT — never a black
+    /// screen.
+    ///
+    /// No resource pool: one committed resource per re-uploaded frame,
+    /// owned by the returned frame and released on drop (the wrapped caller
+    /// device itself is never torn down — [`crate::D3d12Device`]
+    /// no-teardown rule). In-flight uploads are bounded by the same
+    /// evict-oldest output queue plus embedder-held frames that already
+    /// bounds native frames.
+    ///
+    /// # Box-gated construction choices (all must be confirmed by the HW run)
+    ///
+    /// The windows-rs 0.62.2 crate carries no `///` contracts on any of
+    /// these methods (generated bindings: signatures only), and this VM has
+    /// no D3D12 runtime to probe (docs/20 Part 7, Tier 3). The following are
+    /// construction-mirroring, never asserted from headers alone — the
+    /// `#[ignore]`d `hw_upload_d3d12_writes_both_planes` test names the
+    /// proof (synthetic NV12 `CpuFrame` → read back both planes → clean
+    /// D3D11on12/debug-layer log):
+    ///
+    /// * `UPLOAD` heap + `GENERIC_READ` initial state (upload heaps admit no
+    ///   other initial state).
+    /// * Single-node masks (`CreationNodeMask = VisibleNodeMask = 1`).
+    /// * `Layout = UNKNOWN` (driver-chosen), `Flags = NONE`,
+    ///   `Alignment = 0` (default), single array slice, one mip.
+    /// * Planar NV12/P010 addressed as two subresources (luma 0, chroma 1)
+    ///   with the compact pitch as `SrcRowPitch` and the plane byte counts
+    ///   as `SrcDepthPitch`.
+    /// * Whether a later present stage may sample an `UPLOAD`-heap texture
+    ///   directly (vs requiring a copy into a `DEFAULT`-heap resource) is
+    ///   explicitly NOT claimed here — that needs the Pixel-stage HW run.
+    #[cfg(all(target_os = "windows", feature = "d3d12"))]
+    pub fn upload_cpu_frame_d3d12(
+        device: &crate::D3d12Device,
+        cpu: &CpuFrame,
+    ) -> Result<Self, GpuD3dError> {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_HEAP_FLAG_NONE,
+            D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_UPLOAD,
+            D3D12_MEMORY_POOL_UNKNOWN, D3D12_RESOURCE_DESC,
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            ID3D12Device, ID3D12Resource,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010,
+        };
+        use windows::core::Interface as _;
+
+        // Gate first: a rejected pixfmt must never allocate (same
+        // gate-before-copy ordering as the D3D11 upload and the staging arm).
+        let dxgi_u32 = upload_dxgi_format(cpu.pix_fmt).ok_or(GpuD3dError::DeviceCreate {
+            hresult: crate::E_INVALIDARG,
+            msg: format!(
+                "d3d12 cpu upload (v1: NV12/P010 only, got pix_fmt {})",
+                cpu.pix_fmt
+            ),
+        })?;
+        let dxgi_format: DXGI_FORMAT = if cpu.pix_fmt == CpuFrame::PIX_FMT_NV12 {
+            DXGI_FORMAT_NV12
+        } else {
+            DXGI_FORMAT_P010
+        };
+        debug_assert_eq!(dxgi_format.0 as u32, dxgi_u32);
+        if cpu.width == 0 || cpu.height == 0 || cpu.width % 2 != 0 || cpu.height % 2 != 0 {
+            return Err(GpuD3dError::DeviceCreate {
+                hresult: crate::E_INVALIDARG,
+                msg: format!(
+                    "d3d12 cpu upload given invalid dimensions {}x{} (must be nonzero even)",
+                    cpu.width, cpu.height
+                ),
+            });
+        }
+        let (bytes, row_pitch) = compact_upload_buffer(cpu)?;
+        let row_pitch_u32 = upload_row_pitch_u32(cpu.width, cpu.pix_fmt).ok_or_else(|| {
+            GpuD3dError::DeviceCreate {
+                hresult: crate::E_INVALIDARG,
+                msg: format!("d3d12 cpu upload RowPitch {row_pitch} does not fit u32"),
+            }
+        })?;
+
+        // The compact buffer holds luma rows then chroma rows at the compact
+        // pitch (`compact_upload_buffer`: chroma base = pitch * height).
+        let luma_len = row_pitch * cpu.height as usize;
+        let chroma_len = row_pitch * cpu.height as usize / 2;
+        let (luma, chroma) = bytes.split_at(luma_len);
+        debug_assert_eq!(luma.len(), luma_len);
+        debug_assert_eq!(chroma.len(), chroma_len);
+        // `WriteToSubresource` takes both pitches as `u32`: a plane whose
+        // byte count does not fit fails closed here, before the driver is
+        // touched (same cast-is-the-gate rule as the `u32` row-pitch gate).
+        let luma_depth_u32: u32 = luma_len.try_into().map_err(|_| GpuD3dError::DeviceCreate {
+            hresult: crate::E_INVALIDARG,
+            msg: format!("d3d12 cpu upload luma plane {luma_len} bytes does not fit u32 depth pitch"),
+        })?;
+        let chroma_depth_u32: u32 =
+            chroma_len.try_into().map_err(|_| GpuD3dError::DeviceCreate {
+                hresult: crate::E_INVALIDARG,
+                msg: format!(
+                    "d3d12 cpu upload chroma plane {chroma_len} bytes does not fit u32 depth pitch"
+                ),
+            })?;
+
+        // Borrow the shared device (no refcount change — `device` stays owned
+        // by the caller; `CreateCommittedResource` only reads the vtable).
+        // Scoped AddRef/Release pair nets zero (docs/20 §1.3).
+        let raw = device.device_ptr();
+        if raw.is_null() {
+            return Err(GpuD3dError::DeviceCreate {
+                hresult: crate::E_INVALIDARG,
+                msg: "d3d12 cpu upload given a null device pointer".into(),
+            });
+        }
+        // SAFETY: `raw` is a live `ID3D12Device *` borrowed from `device`
+        // (`device_ptr` contract), valid for the `&D3d12Device` borrow.
+        let borrowed = unsafe { ID3D12Device::from_raw_borrowed(&raw) }.ok_or(
+            GpuD3dError::DeviceCreate {
+                hresult: crate::E_INVALIDARG,
+                msg: "d3d12 cpu upload given a null device pointer".into(),
+            },
+        )?;
+        let d3d: ID3D12Device = borrowed.clone();
+
+        // Single-slice texture at container dims (the readback already
+        // cropped padding: no 1088-row surplus rides along). See the
+        // box-gated note above for every choice in these two structs.
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_UPLOAD,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_UNKNOWN,
+            CreationNodeMask: 1,
+            VisibleNodeMask: 1,
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: cpu.width as u64,
+            Height: cpu.height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: dxgi_format,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let mut resource: Option<ID3D12Resource> = None;
+        // SAFETY: `d3d` is live; `heap`/`desc` are fully initialised locals;
+        // `resource` receives the new reference; no clear value (not a
+        // render-target/depth texture).
+        unsafe {
+            d3d.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut resource,
+            )
+        }
+        .map_err(|e| GpuD3dError::DeviceCreate {
+            hresult: e.code().0 as u32,
+            msg: format!("d3d12 cpu upload CreateCommittedResource failed: {e}"),
+        })?;
+        let resource = resource.ok_or_else(|| GpuD3dError::DeviceCreate {
+            hresult: crate::E_FAIL,
+            msg: "d3d12 cpu upload CreateCommittedResource succeeded with no resource".into(),
+        })?;
+
+        // CPU-side writes, synchronous by contract: each returns after its
+        // plane lands, so no queue and no fence (docs/14 §8). NULL box
+        // writes the whole subresource.
+        // SAFETY: `resource` is a live UPLOAD-heap texture; `luma`/`chroma`
+        // hold the validated plane ranges for the call.
+        unsafe {
+            resource.WriteToSubresource(
+                0,
+                None,
+                luma.as_ptr() as *const c_void,
+                row_pitch_u32,
+                luma_depth_u32,
+            )
+        }
+        .map_err(|e| GpuD3dError::DeviceCreate {
+            hresult: e.code().0 as u32,
+            msg: format!("d3d12 cpu upload WriteToSubresource(luma) failed: {e}"),
+        })?;
+        // SAFETY: same contract for the chroma plane (subresource 1).
+        unsafe {
+            resource.WriteToSubresource(
+                1,
+                None,
+                chroma.as_ptr() as *const c_void,
+                row_pitch_u32,
+                chroma_depth_u32,
+            )
+        }
+        .map_err(|e| GpuD3dError::DeviceCreate {
+            hresult: e.code().0 as u32,
+            msg: format!("d3d12 cpu upload WriteToSubresource(chroma) failed: {e}"),
+        })?;
+
+        // Dims + format from GetDesc, never assumed from the request (the
+        // D3D11 `wrap_d3d11va` precedent — the texture size is authoritative).
+        // SAFETY: `resource` is live; `GetDesc` only reads it.
+        let got = unsafe { resource.GetDesc() };
+        if got.Format != dxgi_format
+            || got.Width != cpu.width as u64
+            || got.Height != cpu.height
+        {
+            return Err(GpuD3dError::DeviceCreate {
+                hresult: crate::E_FAIL,
+                msg: format!(
+                    "d3d12 cpu upload GetDesc mismatch: want {:?} {}x{}, got {:?} {}x{}",
+                    dxgi_format, cpu.width, cpu.height,
+                    got.Format, got.Width, got.Height,
+                ),
+            });
+        }
+
+        // Borrowed view only: the resource stays owned by `owned_resource`.
+        let resource_ptr = resource.as_raw();
+
+        Ok(Self {
+            resource_ptr,
+            subresource: 0,
+            width: cpu.width,
+            height: cpu.height,
+            dxgi_format: dxgi_u32,
+            is_d3d12: true,
+            pts_us: cpu.pts_us,
+            source_guard: None,
+            #[cfg(all(target_os = "windows", feature = "d3d11"))]
+            owned_texture: None,
+            #[cfg(all(target_os = "windows", feature = "d3d12"))]
+            owned_resource: Some(resource),
+            #[cfg(all(target_os = "windows", feature = "d3d11"))]
+            plane_views: [None, None],
+        })
+    }
+
+    /// Stub `upload_cpu_frame_d3d12` for non-Windows / non-`d3d12` builds.
+    ///
+    /// Same name and signature so the (Windows-only) Tier-1 wiring calls one
+    /// API on every config; always reports "not built".
+    #[cfg(not(all(target_os = "windows", feature = "d3d12")))]
+    pub fn upload_cpu_frame_d3d12(
+        _device: &crate::D3d12Device,
         _cpu: &CpuFrame,
     ) -> Result<Self, GpuD3dError> {
         Err(GpuD3dError::NotBuilt)
@@ -813,5 +1111,28 @@ mod upload_tests {
     fn hw_upload_creates_sampleable_texture() {
         // On the HW box: `upload_cpu_frame` on a synthetic NV12 CpuFrame →
         // assert owned texture + SRVs + debug-layer clean.
+    }
+
+    /// Full D3D12 upload (`CreateCommittedResource` + two
+    /// `WriteToSubresource` + `GetDesc` round-trip): HW-gated, ignored here.
+    /// Kept as a named placeholder so the acceptance case is not lost.
+    ///
+    /// Box/HW needs: any D3D12-capable device on the Windows box
+    /// (newer-than-HD2500 hardware or D3D12 WARP — the baseline HD2500 box
+    /// has no D3D12 at all, docs/20 §5.4), synthetic NV12 `CpuFrame`;
+    /// assert the returned `D3dFrame` has `is_d3d12 == true` and
+    /// `resource_d3d12().is_some()`, read back both planes (subresources 0
+    /// and 1) and byte-compare against the source, and record a clean
+    /// D3D12 debug-layer log. That run is what promotes the box-gated
+    /// construction choices in `upload_cpu_frame_d3d12` (node masks,
+    /// `UNKNOWN` layout, plane-as-subresource, compact pitch) from
+    /// mirroring to measured.
+    #[cfg(all(target_os = "windows", feature = "d3d12"))]
+    #[test]
+    #[ignore = "needs D3D12 device (newer-than-HD2500 HW or D3D12 WARP on the Windows box)"]
+    fn hw_upload_d3d12_writes_both_planes() {
+        // On the HW box: `D3d12Device::wrap` a live device →
+        // `upload_cpu_frame_d3d12` on a synthetic NV12 CpuFrame → assert
+        // owned resource + plane readback match + debug-layer clean.
     }
 }

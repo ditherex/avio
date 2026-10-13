@@ -427,26 +427,161 @@ impl Drop for DeviceLockGuard<'_> {
     }
 }
 
-/// Create or wrap a D3D12 device.
+/// A wrapped caller-owned D3D12 device (v1: wrap-only).
 ///
-/// Out of scope for this branch (`docs/19` §0 lists D3D12 as a non-goal), so
-/// it stays a stub. It returns `NotBuilt` when the `d3d12` feature is off and
-/// `DeviceCreate` when it is on, so callers can tell "not compiled" from
-/// "compiled but unavailable".
-impl D3dDevice {
-    pub fn create_d3d12(native_device: Option<*mut std::ffi::c_void>) -> Result<Self, GpuD3dError> {
-        let _ = native_device;
-        #[cfg(not(feature = "d3d12"))]
-        return Err(GpuD3dError::NotBuilt);
-        #[cfg(feature = "d3d12")]
-        {
-            Err(GpuD3dError::DeviceCreate {
-                hresult: crate::E_NOTIMPL,
-                msg: "D3D12 device creation is a docs/19 §0 non-goal".into(),
-            })
+/// Created by [`D3d12Device::wrap`], which adopts the embedder's
+/// `ID3D12Device *` with exactly one `AddRef` — the same
+/// `from_raw_borrowed` + `clone` discipline as the D3D11 wrap path
+/// (`adopt_device`), never bare `from_raw` (docs/20 §1.3).
+///
+/// # Ownership
+///
+/// * **Wrapped** (the only v1 path): we `AddRef` the caller's device exactly
+///   once and release exactly that one reference on drop. The caller keeps
+///   whatever refs it held and may drop them at any time. We never release a
+///   reference we did not acquire.
+/// * There is **no create path** in v1: `wrap` takes a live pointer, never
+///   `None`. Device creation (`D3D12CreateDevice`, adapter selection,
+///   feature-level negotiation) is a follow-up, not this wave.
+///
+/// # Drop: no teardown of the caller's device
+///
+/// Dropping this struct releases only the single reference `wrap` acquired
+/// (the Vulkan `wrap_external` analogue: `gpu-vulkan/src/device.rs` —
+/// borrowed devices perform no teardown). In particular there is no command
+/// queue drain, no `DeviceRemoved`-style reset, and no destroy call: the
+/// embedder owns the device's lifetime. D3D12 reference counting is
+/// thread-safe, so `Drop` may run on any thread.
+///
+/// # v1 scope
+///
+/// The D3D12 v1 path reuses the D3D11 decode path end to end (2026-10-12
+/// decision): D3D11VA decode → D3D11 staging readback
+/// (`readback_d3d11va_to_cpu`) → `CpuFrame` →
+/// [`crate::D3dFrame::upload_cpu_frame_d3d12`] (`CreateCommittedResource`
+/// upload) → present. There is no D3D12 readback heap and no native D3D12
+/// decode interop here (docs/14 §4b). The CPU round-trip is adapter-agnostic,
+/// so no same-adapter (LUID) check runs at wrap time.
+///
+/// # Box-gated
+///
+/// The baseline box (HD 2500, docs/20 §5.4) has no D3D12 at all, so every
+/// live-device claim below is compile-checked only (msvc target) until a
+/// newer-than-HD2500 Windows box runs the `#[ignore]`d HW tests. Nothing
+/// here is validated, presented, or profiled on this VM.
+#[cfg(feature = "d3d12")]
+#[derive(Clone)]
+pub struct D3d12Device {
+    device: windows::Win32::Graphics::Direct3D12::ID3D12Device,
+}
+
+/// Stub [`D3d12Device`] without the `d3d12` feature.
+///
+/// Same name and shape so callers compile on every config; every fallible
+/// entry reports "not built" (mirrors the `D3dDevice` stub above).
+#[cfg(not(feature = "d3d12"))]
+#[derive(Clone)]
+pub struct D3d12Device {
+    _priv: (),
+}
+
+#[cfg(feature = "d3d12")]
+impl D3d12Device {
+    /// Adopt a caller-created `ID3D12Device *` into the engine.
+    ///
+    /// Reject-early shape, matching the D3D11 wrap (`create_d3d11_on` wrap
+    /// path): a null pointer is `E_INVALIDARG`, never dereferenced. A live
+    /// pointer is borrowed via `from_raw_borrowed` (no refcount change, no
+    /// `Drop`) and then `clone`d exactly once — that single `AddRef` is the
+    /// only reference ever released.
+    ///
+    /// What is deliberately NOT validated here (and why): D3D12 has no
+    /// `SINGLETHREADED` creation flag to reject (that gate is D3D11-only —
+    /// `reject_singlethreaded`), and feature-level / format-support probes
+    /// (`CheckFeatureSupport`) are follow-ups that need HW proof before they
+    /// may reject a healthy device (docs/20 §1.1 lesson). An unsupported
+    /// device fails closed later with the driver's real HRESULT (e.g. from
+    /// `CreateCommittedResource`), never as a black screen.
+    ///
+    /// # Safety
+    ///
+    /// `device`, when non-null, must be a live `ID3D12Device *`. Passing
+    /// anything else is undefined behaviour (a bogus COM pointer aborts in
+    /// the `AddRef`, it does not error — docs/20 §3.2).
+    pub unsafe fn wrap(device: *mut std::ffi::c_void) -> Result<Self, GpuD3dError> {
+        use windows::Win32::Graphics::Direct3D12::ID3D12Device;
+        use windows::core::Interface;
+
+        if device.is_null() {
+            return Err(GpuD3dError::DeviceCreate {
+                hresult: crate::E_INVALIDARG,
+                msg: "d3d12 wrap given a null device pointer; v1 is wrap-only, pass a live ID3D12Device *"
+                    .into(),
+            });
         }
+        // SAFETY: caller contract — `device` is a live ID3D12Device*.
+        // `from_raw_borrowed` performs no AddRef and its result has no Drop,
+        // so it cannot disturb the caller's refcount (docs/20 §1.3 — never
+        // `from_raw`, which Releases without AddRef-ing and costs the caller
+        // one).
+        let borrowed = unsafe { ID3D12Device::from_raw_borrowed(&device) }.ok_or(
+            GpuD3dError::DeviceCreate {
+                hresult: crate::E_INVALIDARG,
+                msg: "d3d12 wrap given a null device pointer".into(),
+            },
+        )?;
+        // SAFETY: `borrowed` is a live borrow of the caller's device, so
+        // cloning AddRefs a reference that exists. The returned handle owns
+        // exactly this one reference and releases it on drop.
+        Ok(Self {
+            device: borrowed.clone(),
+        })
+    }
+
+    /// The `ID3D12Device *` for upload and present callers.
+    ///
+    /// Borrowed view only: the device stays owned by `self`, and the caller
+    /// must AddRef before keeping it past this borrow.
+    pub fn device_ptr(&self) -> *mut std::ffi::c_void {
+        use windows::core::Interface as _;
+        self.device.as_raw()
     }
 }
+
+/// Stub [`D3d12Device::wrap`] without the `d3d12` feature.
+///
+/// Same name and signature so callers compile on every config. Null is still
+/// `E_INVALIDARG` (a caller bug); a live pointer is `NotBuilt` (a build
+/// config) — the two are reported distinctly, mirroring the Vulkan
+/// `wrap_external` stub.
+#[cfg(not(feature = "d3d12"))]
+impl D3d12Device {
+    /// Stub wrap — always errors, never dereferences.
+    ///
+    /// # Safety
+    ///
+    /// Same contract as the real entry; never dereferences (always errors).
+    pub unsafe fn wrap(device: *mut std::ffi::c_void) -> Result<Self, GpuD3dError> {
+        if device.is_null() {
+            return Err(GpuD3dError::DeviceCreate {
+                hresult: crate::E_INVALIDARG,
+                msg: "d3d12 wrap given a null device pointer".into(),
+            });
+        }
+        Err(GpuD3dError::NotBuilt)
+    }
+
+    /// Stub device pointer — always null (there is no device without the
+    /// `d3d12` feature).
+    pub fn device_ptr(&self) -> *mut std::ffi::c_void {
+        std::ptr::null_mut()
+    }
+}
+
+// SAFETY: `ID3D12Device` is `Send + Sync` in windows-rs 0.62.2 (its
+// `AddRef`/`Release` are thread-safe), and this struct holds nothing else.
+unsafe impl Send for D3d12Device {}
+unsafe impl Sync for D3d12Device {}
 
 /// Adopt a caller-supplied `ID3D11Device *` as an owned reference.
 ///
