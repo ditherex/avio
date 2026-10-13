@@ -43,7 +43,7 @@ code, compile/link-verified only · **DESIGNED** = architecture fixed, not coded
 | NVDEC → Vulkan (CUDA ext-memory fast path) | **PARTIAL** | Import stays a stub. Copy arm `readback_nvdec_to_cpu` landed. CUDA extraction arm and layout sidecar landed. Negotiation arm landed. Driver run stays box-gated. |
 | D3D11VA → D3D11/D3D12 (native) | **CODE-COMPLETE + Tier-1 PARTIAL** | Device, swapchain, D3dFrame, import, converter, render arm, and present externs landed. Staging readback arm and classifier landed. `render_frame` wiring and box pixels stay pending. |
 | D3D11VA → Vulkan (NT shared handle) | **NOT STARTED** | Stub only. No change. |
-| VideoToolbox → Metal (CVPixelBuffer→IOSurface→MTLTexture) | **PARTIAL** | Import stays a stub. Lock arm `readback_videotoolbox_to_cpu` landed. Link-time and Mac compile checks stay box-gated. |
+| VideoToolbox → Metal (texture-cache import, Mac-box rewrite pending) | **PARTIAL** | Import stays a stub. Lock arm `readback_videotoolbox_to_cpu` landed. Link-time and Mac compile checks stay box-gated. The texture-cache sequence from `hwdec_vt_pl.m` leads. Mac-box rewrite stays pending. |
 
 ## §6 — Render pipeline
 

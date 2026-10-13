@@ -11,7 +11,7 @@ observation in a comment, delete the probe. Five of the eleven D3D/DXGI
 facts caused silent test failures rather than compile errors.
 
 Cites are `file:line` in this worktree unless marked otherwise. mpv cites are
-against `../mpv` at `f05190b`.
+against `../mpv` at `c3ac7f3`.
 
 ---
 
@@ -322,7 +322,7 @@ i5-3470 / Intel HD 2500 (Ivy Bridge GT1) / 8 GB. D3D11 feature level 11.0.
    With x264's default GOP the `smoke.c` seek rows land at pts 0 instead of
    0.480.
 
-7. **Harness test-count parity across platforms.** 470 vs 472 is
+7. **Harness test-count parity across platforms.** 472 vs 474 is
    `eof.c:197-222` taking a platform branch: Unix runs 3 CHECKs, non-Unix 1
    (3−1 = 2). Pinned in `ffi/tests/c/run.ps1`.
 

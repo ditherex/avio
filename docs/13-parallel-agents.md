@@ -106,8 +106,8 @@ editing `engine_get_property` and `engine_set_property` simultaneously.
   merge before its vertical slice completes — Pixel-stage completion is the
   default merge point, banking is the exception with coordinator approval.
 - **Count asserts per binary, never only the total (seen 2026-10-11):**
-  platform deltas hide in totals (472 Unix vs 470 Windows = the `eof.c` pipe
-  branch). Runners print per-binary lines; review diffs them.
+  platform deltas hide in totals (474 Unix vs 472 Windows = the `eof.c` pipe
+  branch). Runners print per-binary lines. Review diffs them.
 - **Mid-session box reset recovery (seen 2026-10-11): the toolchain +
   `~/.nix-profile` can vanish mid-session, not just between sessions.
   Recovery order: `bootstrap.sh` (full re-provision) → re-run

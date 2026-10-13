@@ -13,7 +13,7 @@ cargo check -p engine-gpu-metal   # stub on Linux; real builds on macOS CI
 ## Boundaries
 
 - One backend per agent (`docs/13-parallel-agents.md`). Prefer the same owner as `interop/src/macos_videotoolbox_metal.rs`.
-- Cleanest interop story (IOSurface) — validates the ABI is genuinely platform-agnostic once running.
+- Texture-cache import leads the Metal row — proves the ABI is genuinely platform-agnostic once the Mac box runs it.
 
 ## Do NOT do here
 
