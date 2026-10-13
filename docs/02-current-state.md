@@ -428,3 +428,17 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     C ABI `.so` only with no Java/Kotlin surface. Decision requests
     D1–D5 pending (adoption, NDK toolchain, device box, `ndk`/`jni`
     deps, phase number) — silence blocks, nothing starts unapproved.
+43. Backend-completion wave merged (coordinator, smallest-first):
+    `agent/metal-full` (VT upload helper + Tier-0 texture-cache rewrite,
+    darwin-checked; hooks deferred) → `agent/vulkan-full` (wrap gates,
+    NVDEC layout validation, NT audit with silent-slice G1 recorded;
+    `docs/09` NT/NVDEC rows corrected) → `agent/d3d12-full` (EngineCtx
+    `d3d12_device` + wrap routing + Tier-1 upload arm + swapchain tail
+    replacing `E_NOTIMPL`; pre-existing `expect_err` E0277 fixed in
+    passing; macOS twin left for macOS CI). Merge incident: stale
+    worktree metadata left the checkout on the rebased branch — caught
+    by `worktree list` before merging, `main` ref verified intact via
+    `show-ref`, checked out, merged normally. Zero mpv-oracle gaps
+    taken on trust (D3D12 has no mpv oracle — marked box-gated in code).
+    Merged-tree matrix: stub/baseline/nvdec-combo/all-targets/msvc-ffi
+    0 errors, header ✓, headless 534/534, C 10/10. Only `main` remains.
