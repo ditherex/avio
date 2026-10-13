@@ -85,7 +85,7 @@ mpv line = `../mpv/include/mpv/client.h`. Ours line = this repo at `4c69040`.
 | 18 | `mpv_command` (argv, :908) | COVERED | `engine_command_argv` (`ffi/src/lib.rs`; space-join + delegate to `engine_command` internals, explicit `argc`; Q1 edges ⇒ `-100`) |
 | 19 | `mpv_command_node` (:948) | COVERED | `engine_command_node` (`ffi/src/lib.rs`; NODE-array ⇒ argv, MAP `_name`-only per the `:948` caveat) |
 | 20 | `mpv_command_ret` (:964) | COVERED | `engine_command_ret` (`ffi/src/lib.rs`; argv in, empty-MAP result NODE out — no result-bearing commands yet) |
-| 21 | `mpv_command_string` (:973) | COVERED | `engine_command` (`ffi/src/lib.rs:1634`; `command.c:7485` table cited in its doc comment) |
+| 21 | `mpv_command_string` (:973) | COVERED | `engine_command` (`ffi/src/lib.rs:1634`; `command.c:7566` table cited in its doc comment) |
 | 22 | `mpv_command_async` (:995) | COVERED | `engine_command_async` (`ffi/src/lib.rs`; validate + reserve + enqueue, sync-in-wait dispatch, `COMMAND_REPLY` 16) |
 | 23 | `mpv_command_node_async` (:1012) | COVERED | `engine_command_node_async` (NODE validated + reduced to argv at issue; same table, `COMMAND_REPLY` 16) |
 | 24 | `mpv_abort_async_command` (:1045) | COVERED | `engine_abort_async_command` (command-only mark-cancelled, in-flight runs to completion with reply suppressed, property/unknown ids silent no-ops; returns 0/`-100` — mpv returns void) |
@@ -252,7 +252,7 @@ Verification: §7 matrix.
 Closes rows 15, 36; unlocks S6/S9/S10/S12 payloads. Owner: new
 `core/src/node.rs` (**parallel-safe**) + `ffi/src/lib.rs` (**hotspot**) +
 regen `engine.h`.
-Design: `#[repr(C)]` tagged union mirroring `mpv_node` (`client.h:657–765` —
+Design: `#[repr(C)]` tagged union mirroring `mpv_node` (`client.h:657–810` —
 verify layout field-by-field: `format` discriminant, `u` union of
 `string/flag/int64/double/list/byte_array`); `EngineNodeList` (num + values
 pointers); alloc convention = the 0.6 `libc::malloc` + `engine_free` contract
@@ -464,8 +464,8 @@ this is the only item in the doc that is closed without a reopen hook.
    `pretty_print` (`options/m_property.c:146-154`); time renders via
    `pretty_print_time` = `mp_format_time(t, false)` = `%H:%M:%S`, no fractions
    (`common/common.c:92`, `options/m_option.c:2905`); `volume` honours its
-   PRINT override `"%.f"` (`player/command.c:1760`) with the `%` glyph living
-   in the OSD *template* (`command.c:5099`), not the property string; `speed`
+   PRINT override `"%.f"` (`player/command.c:1781`) with the `%` glyph living
+   in the OSD *template* (`command.c:5105-5106`), not the property string; `speed`
    falls back to `pretty_print_double` (`%.4f` trimmed); flags print
    `yes`/`no`. Frozen as `format_osd_time` / `format_osd_speed` /
    `property_osd_string` in `ffi/src/lib.rs`, pinned by unit + `playlist.c`

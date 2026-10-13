@@ -48,7 +48,7 @@ All of this is **headless-testable** — no GPU or display server needed.
 //! speed; event bus for all) and are wired to audio hardware in Phase 5.
 //!
 //! mpv reference: `MPOpts` fields `softvol_volume`, `playback_speed`,
-//! `softvol_mute` (`player/command.c` property table, lines ~4609–4693).
+//! `softvol_mute` (`player/command.c` volume rows, lines ~1777–1803).
 
 /// Mutable playback parameters, shared across threads via `Arc<Mutex<PlaybackParams>>`.
 ///
@@ -71,7 +71,7 @@ pub struct PlaybackParams {
     /// thread's pacing. Pitch correction is not implemented (Phase 5).
     ///
     /// mpv: `MPOpts::playback_speed`, `mp_property_playback_speed`,
-    /// `command.c:452`.
+    /// `command.c:456`.
     pub speed: f64,
 
     /// Soft-mute flag (mpv `mute`, default false).
@@ -141,7 +141,7 @@ pub fn from_name(name: &str) -> Option<Self> {
 ```
 
 The aliases (`time-pos`, `playback-speed`) mirror mpv's own property name table
-(`command.c:4609, 4643, 4690`).
+(`command.c:4656, 4683, 4687`).
 
 **2c. Update `value_for` signature** to take `params: &PlaybackParams`:
 
@@ -528,7 +528,7 @@ fn set_property(&mut self, name: &str, value: f64) -> c_int {
 /// -100  out-of-range value, or null ctx
 ///
 /// mpv reference: `mpv_set_property`, `player/client.c:1311`;
-/// property table `player/command.c:4609–4693`.
+/// property table `player/command.c:4653–4888`.
 #[no_mangle]
 pub unsafe extern "C" fn engine_set_property(
     ctx: *mut EngineCtx,
@@ -565,7 +565,7 @@ mpv analog: `mpv_command_string(ctx, cmd_string)`.
 
 The command parser is intentionally minimal — only the commands needed right now.
 Add more as needed; the design follows mpv's `cmd_set`, `cmd_add_cycle`,
-`cmd_seek`, `cmd_quit` (`command.c:7790–7805`).
+`cmd_seek`, `cmd_quit` (fns `command.c:5986–6238`; table `command.c:7566`).
 
 ```rust
 /// Execute a command from a string (mpv `mpv_command_string` analog).
@@ -590,7 +590,7 @@ Add more as needed; the design follows mpv's `cmd_set`, `cmd_add_cycle`,
 /// Returns 0 on success, negative error code on failure.
 ///
 /// mpv reference: `mpv_command_string` → `mp_input_parse_cmd` →
-/// `run_command`; command table at `command.c:7485`.
+/// `run_command` (`command.c:5888`); command table at `command.c:7566`.
 #[no_mangle]
 pub unsafe extern "C" fn engine_command(
     ctx: *mut EngineCtx,
@@ -707,7 +707,7 @@ fn command(&mut self, cmd: &str) -> c_int {
 
         "stop" => {
             // Pause + seek to 0 (mpv `cmd_stop`: sets `stop_play = PT_STOP`,
-            // which flushes the queue and seeks to 0; `command.c:7556`).
+            // which flushes the queue and seeks to 0; `command.c:6644`).
             self.do_pause();
             self.do_seek(0.0)
         }
@@ -878,8 +878,8 @@ Update `docs/09-master-plan-status.md` — mark:
 |---|---|---|
 | **0.5** | Write-side properties + command dispatch (`engine_set_property`, `engine_get_property`, `engine_command`; volume/speed/mute) | `11-next-feature-plan.md` steps 1–11 green; `ENGINE_API_VERSION` = 0.5 |
 | **0.6** (this plan) | Typed property values + string properties + media-metadata plumbing | string getter/setter + `format`/`codec`/`media-title`/`filename`/`path` props; tests green; 0.6 |
-| **0.7** | Playlist API (`engine_playlist_append/next/prev/clear`, current-index props) **incl. EOF auto-advance** | next entry auto-plays at EOF (`STATUS_EOF`, `playloop.c:912`); playlist props mirror `command.c:4682–4686` |
-| **0.8** | Chapters + track-list | chapter/track properties + seek-to-chapter; `MP_EVENT_CHANGE_PLAYLIST`/chapter events (`command.c:4874–4888`) |
+| **0.7** | Playlist API (`engine_playlist_append/next/prev/clear`, current-index props) **incl. EOF auto-advance** | next entry auto-plays at EOF (`STATUS_EOF`, `loadfile.c:2281–2294`); playlist props mirror `command.c:4728–4734` |
+| **0.8** | Chapters + track-list | chapter/track properties + seek-to-chapter; `MP_EVENT_CHANGE_PLAYLIST`/chapter events (`command.c:4897–4936`) |
 | **0.9** | Subtitles (libass via FFI, `10-subtitle-design.md`) + first real audio backend (PipeWire) | rendered subtitle track + audible audio on Linux |
 | **1.0** | Freeze | see criteria below |
 
@@ -978,15 +978,15 @@ void engine_free(void *ptr);
 
 | Property | Format | New in 0.6? | Source / mpv ref |
 |---|---|---|---|
-| `position` / `time-pos` | DOUBLE | — | clock; `playloop.c:555-569` |
+| `position` / `time-pos` | DOUBLE | — | clock; `playloop.c:573-586` |
 | `duration` | DOUBLE | — | session |
 | `state` | DOUBLE | — | state machine (`int` code, kept double for observe) |
 | `volume` | DOUBLE | — | `command.c` `volume` |
 | `speed` / `playback-speed` | DOUBLE | — | `command.c` `speed` |
 | `mute` | FLAG | — | `command.c` `mute` |
-| `filename` | STRING | yes | basename of loaded path; `command.c:4614` |
-| `path` | STRING | yes | path as given to `engine_load_file`; `command.c:4618` |
-| `media-title` | STRING | yes | demuxer metadata tag `title`, fallback = `filename`; `command.c:4619` (`mp_property_media_title` falls back to filename) |
+| `filename` | STRING | yes | basename of loaded path; `command.c:4661` |
+| `path` | STRING | yes | path as given to `engine_load_file`; `command.c:4665` |
+| `media-title` | STRING | yes | demuxer metadata tag `title`, fallback = `filename`; `command.c:4666` (`mp_property_media_title` falls back to filename) |
 | `format` | STRING | yes | `AVFormatContext.iformat->name`; mpv `demuxer-lavf-format` |
 | `video-codec` | STRING | yes | first video stream codec name; `avcodec_get_name` |
 | `audio-codec` | STRING | yes | first audio stream codec name; mpv `audio-codec` |
@@ -1006,7 +1006,7 @@ names) and `Demuxer` (no container name, no tags). Add:
 3. **`Demuxer.tags: Vec<(String, String)>`** — iterate `fmt_ctx->metadata` with the `av_dict_get(fmt_ctx->metadata, "", prev, AV_DICT_IGNORE_SUFFIX)` loop (FFmpeg's canonical dict-iteration idiom; never read `AVDictionaryEntry` list pointers directly).
 
 mpv's analog is `mp_tags` on the demuxer (`demux/demux.c`) surfaced as the
-`metadata` property (`command.c:4648`). We do **not** expose the `metadata` map
+`metadata` property (`command.c:4696`). We do **not** expose the `metadata` map
 itself in 0.6 (needs NODE/list) — only the scalar strings that read from it.
 
 Flow: `open_video_decoder` → `PlaybackSession` → `EngineCtx` (`engine_load_file`
@@ -1142,8 +1142,8 @@ All of this is **headless-testable** — no GPU or display server needed.
 | mpv piece | location (verified 2026-10-10) | what it tells us |
 |---|---|---|
 | EOF → next file | `player/loadfile.c:2281–2294` (`run_playloop`: `stop_play == AT_END_OF_FILE` → `mp_next_file(+1)` → `play_current_file`); `STATUS_EOF` sites `player/playloop.c:144/848/927` (drained-signal plumbing) | EOF is a *drained* signal (final frame presented first — our `handle_eof_marker` already mirrors this), and the core — not the video driver — decides what plays next |
-| Playlist property table | `player/command.c:4722–4728` | `playlist-pos` / `playlist-pos-1` / `playlist-current-pos` / `playlist-playing-pos` scalar properties; `playlist-count` is an alias of `playlist/count` (line 4728). Empty-pos is `-1`: `mp_property_playlist_pos_x` returns `pos < 0 ? -1 : pos + base` (`command.c:3655–3660`), and `playlist_entry_to_index` returns `-1` for NULL/not-on-list (`common/playlist.c:378–383`) — confirmed |
-| Playlist-change events | `player/command.c:4929–4931` (notify table; event enum `player/command.h:111`) | what mpv emits on playlist mutation (`MP_EVENT_CHANGE_PLAYLIST` family) — **assigned to 0.8**, see §9 |
+| Playlist property table | `player/command.c:4723–4734` | `playlist-pos` / `playlist-pos-1` / `playlist-current-pos` / `playlist-playing-pos` scalar properties; `playlist-count` is an alias of `playlist/count` (line 4734). Empty-pos is `-1`: `mp_property_playlist_pos_x` returns `pos < 0 ? -1 : pos + base` (`command.c:3655–3660`), and `playlist_entry_to_index` returns `-1` for NULL/not-on-list (`common/playlist.c:378–383`) — confirmed |
+| Playlist-change events | `player/command.c:4935–4936` (notify table; event enum `player/command.h:111`) | what mpv emits on playlist mutation (`MP_EVENT_CHANGE_PLAYLIST` family) — **assigned to 0.8**, see §9 |
 | Client event surface | `player/client.c` (`append_event`/`send_event` ringbuffer, `mpv_wait_event`) | `wait_event` stays a pure dequeue in mpv; our advance-inside-`wait_event` (§4) is a *documented divergence* forced by the no-new-threads rule, not mpv parity |
 
 Design consequences taken from this survey:
@@ -1168,7 +1168,7 @@ Design consequences taken from this survey:
 //!
 //! Control-plane only: owned by `EngineCtx` (`ffi/src/lib.rs`), never shared
 //! with the decode/render threads. mpv reference: playlist core behind
-//! `player/command.c:4722-4728` (verified 2026-10-10).
+//! `player/command.c:4723-4734` (verified 2026-10-10).
 
 /// One playlist entry: the path exactly as handed to append/load.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1259,12 +1259,12 @@ exactly like `volume`/`speed`/`mute` do (plan 11, Step 7a).
 pub enum PropertyKind {
     // … 1–12 unchanged …
     /// Current playlist index as f64, -1.0 when the queue is empty
-    /// (mpv `playlist-pos`, `command.c:4722-4728`; empty → -1 confirmed at
+    /// (mpv `playlist-pos`, `command.c:4723-4734`; empty → -1 confirmed at
     /// `command.c:3655-3660`).
     PlaylistPos = 13,
     /// Number of playlist entries as f64, 0.0 when empty
     /// (mpv `playlist-count`, alias of `playlist/count`,
-    /// `command.c:4728` — verified).
+    /// `command.c:4734` — verified).
     PlaylistCount = 14,
 }
 ```
@@ -1767,7 +1767,7 @@ ships a complete playlist:
 |---|---|---|
 | current index / length | `playlist-pos` / `playlist-count` (DOUBLE, observe-able) | unchanged |
 | entry paths | `engine_playlist_get(i, out)` (0.6 malloc contract) | plus `playlist` list property (NODE) |
-| boundary signalling | `EndOfFile` → `FileLoaded` composition (§4b) | plus dedicated playlist-changed event (`MP_EVENT_CHANGE_PLAYLIST`, `command.c:4929–4931` analog) |
+| boundary signalling | `EndOfFile` → `FileLoaded` composition (§4b) | plus dedicated playlist-changed event (`MP_EVENT_CHANGE_PLAYLIST`, `command.c:4935–4936` analog) |
 | metadata map | — (0.6 scalar strings only) | `metadata` property (needs NODE/list) |
 | chapters / track-list | — | chapter/track properties + seek-to-chapter |
 | shuffle / loop | — (`playlist-shuffle`, `loop-playlist` deferred) | decide per mpv semantics then |
@@ -1784,7 +1784,7 @@ layout, it has crossed into 0.8 — split the PR.
 |---|---|
 | `ENGINE_FORMAT_NODE` + `playlist` list property | 0.8 |
 | `metadata` key-value map property | 0.8 (needs NODE/list) |
-| Dedicated playlist-changed event | 0.8 (`MP_EVENT_CHANGE_PLAYLIST`, `command.c:4929–4931` / `command.h:111`) |
+| Dedicated playlist-changed event | 0.8 (`MP_EVENT_CHANGE_PLAYLIST`, `command.c:4935–4936` / `command.h:111`) |
 | `playlist-shuffle`, `loop-playlist` | 0.8 (needs shuffle RNG + loop-mode semantics) |
 | Skip-broken-entry on advance failure (0.7 stops in `Error`, §6) | 0.8 or NEVER — decide in `04-decisions.md` with mpv evidence |
 | Frame-generation guard for cross-session release (§4e) | hardening pass (pre-existing class, not 0.7's to fix) |
@@ -1798,7 +1798,7 @@ layout, it has crossed into 0.8 — split the PR.
 ## Step 10 — Open questions (resolve before / during implementation)
 
 1. **[Verified 2026-10-10]** `playlist-pos`/`playlist-count` spellings and
-   empty-queue values (`command.c:4722–4728`): empty-pos is `-1`
+   empty-queue values (`command.c:4723–4734`): empty-pos is `-1`
    (`mp_property_playlist_pos_x`, `command.c:3655–3660`; `playlist-count` is
    an alias of `playlist/count`). Sibling scalars in range (`playlist-pos-1`,
    `playlist-current-pos`, `playlist-playing-pos`) are 0.8 candidates, not

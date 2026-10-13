@@ -34,13 +34,13 @@ pub enum PropertyKind {
     Speed = 5,
     /// Mute flag as 0.0/1.0 (mpv `mute`).
     Mute = 6,
-    /// Basename of the loaded file (mpv `filename`, `command.c:4614`).
+    /// Basename of the loaded file (mpv `filename`, `command.c:4661`).
     /// String-typed: not double-readable (see [`PropertyValue`]).
     Filename = 7,
-    /// Path as given to `engine_load_file` (mpv `path`, `command.c:4618`).
+    /// Path as given to `engine_load_file` (mpv `path`, `command.c:4665`).
     Path = 8,
     /// `title` metadata tag, falling back to [`PropertyKind::Filename`]
-    /// (mpv `media-title`, `command.c:4619`).
+    /// (mpv `media-title`, `command.c:4666`).
     MediaTitle = 9,
     /// Container format name(s) from `iformat->name` (mpv
     /// `demuxer-lavf-format`). Exposed as-is, e.g. the mov-demuxer list
@@ -54,11 +54,11 @@ pub enum PropertyKind {
     /// this may name a subtitle/data stream; fixtures carry audio only.
     AudioCodec = 12,
     /// Current playlist index as f64, -1.0 when the queue is empty
-    /// (mpv `playlist-pos`, `command.c:4722-4728`; empty → -1 confirmed at
+    /// (mpv `playlist-pos`, `command.c:4723-4734`; empty → -1 confirmed at
     /// `command.c:3655-3660`).
     PlaylistPos = 13,
     /// Number of playlist entries as f64, 0.0 when empty
-    /// (mpv `playlist-count`, alias of `playlist/count`, `command.c:4728`).
+    /// (mpv `playlist-count`, alias of `playlist/count`, `command.c:4723-4734`).
     PlaylistCount = 14,
     /// Chapter list of the loaded file (mpv `chapter-list`,
     /// `command.c:4723`). NODE-typed: an array of entry maps with

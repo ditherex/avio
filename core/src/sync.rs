@@ -9,7 +9,8 @@
 //! * Audio chunks are buffered by **PTS, not wall time** — the playback layer
 //!   drains a PTS-ordered [`PtsQueue`] into the sink as device free space allows.
 //! * Seek = clear the queue + `MediaClock::seek`, the pairing mpv does in
-//!   `mp_seek` → `clear_audio_output_buffers` (`playloop.c:402-403`).
+//!   `mp_seek` (`playloop.c:307`) → `clear_audio_output_buffers` +
+//!   `reset_playback_state` (`playloop.c:420-422`).
 //!
 //! The delay→clock correction mirrors mpv's `playing_audio_pts` computation:
 //! `ao->pts - ao->get_delay()` (`audio/out/ao.c`). Here [`AudioSync`] keeps the

@@ -133,7 +133,7 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
 10. ABI 0.7: playlist queue + EOF auto-advance (`agent/0-7-impl`):
     `core/src/playlist.rs` (`PlaylistQueue` + unit tests), `PropertyKind`
     13–14 (`playlist-pos`/`playlist-count`, DOUBLE, mpv cites verified at
-    `command.c:4722–4728`/`3655–3660`/`4929–4931`), `engine_playlist_*` ×5,
+    `command.c:4723–4734`/`3655–3660`/`4935–4936`), `engine_playlist_*` ×5,
     `playlist-next/prev/clear` + `loadfile` commands, `load_path` refactor
     (no behaviour change — smoke/props/eof still green), advance inside
     `engine_wait_event` with stale-EOF guard, `ENGINE_API_VERSION` 0.6→0.7;
