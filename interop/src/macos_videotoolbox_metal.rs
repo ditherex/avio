@@ -11,9 +11,10 @@
 //!    dims (`:238-250`), then `CVMetalTextureGetTexture` (`:266`).
 //! 3. Unmap releases plus `CacheFlush` (`:135-148`).
 //!
-//! The cached texture can be shared between the engine and the UI
-//! compositor without any synchronisation primitive beyond a simple
-//! Metal semaphore.
+//! The cached texture is shared between the engine and the UI
+//! compositor with no fence: one shared device + one shared
+//! `MTLCommandQueue` orders all Tier-0 work (the D3D11 single-device rule
+//! analogue, `gpu-metal/src/device.rs` sync rule).
 //!
 //! # Tier-1 readback path
 //!
@@ -43,7 +44,16 @@ use crate::InteropError;
 use engine_decode::hw_frame::{ColorMetadata, CpuFrame, HwFrame, HwSurfaceHandle};
 use engine_gpu_metal::MetalDevice;
 
-/// Wrap a VideoToolbox `CVPixelBuffer` as a `MTLTexture` (zero-copy).
+/// Wrap a VideoToolbox `CVPixelBuffer` as per-plane `MTLTexture`s (zero-copy).
+///
+/// Shipped shape: the `CVMetalTextureCache` sequence from
+/// `video/out/hwdec/hwdec_vt_pl.m` — NOT IOSurface-direct wrapping.
+/// (~~`CVPixelBufferGetIOSurface` →
+/// `newTextureWithDescriptor:iosurface:plane:`~~: both APIs are real, but
+/// their composition as the Tier-0 path is proven nowhere in mpv — it
+/// ships only on the legacy OpenGL flavor, `hwdec_mac_gl.c:92` +
+/// `CGLTexImageIOSurface2D` `:114`. Texture-cache first; IOSurface-direct
+/// only with its own proof.)
 ///
 /// # Safety
 ///
@@ -61,21 +71,41 @@ pub fn import_videotoolbox_to_metal(
         });
     };
 
-    tracing::debug!("importing VideoToolbox CVPixelBuffer → IOSurface → MTLTexture");
+    tracing::debug!("importing VideoToolbox CVPixelBuffer → CVMetalTextureCache → MTLTexture");
 
-    // ── Step 1: CVPixelBufferGetIOSurface ─────────────────────────────────
-    // TODO(Phase 3):
-    //   let io_surface = CVPixelBufferGetIOSurface(*cv_pixel_buffer);
-    //   assert!(!io_surface.is_null(), "CVPixelBuffer has no IOSurface backing");
+    // ── Cache (once per renderer, owned by the `MetalDevice` wrapper) ──────
+    // TODO(Phase 3, Mac box):
+    //   CVMetalTextureCacheCreate(kCFAllocatorDefault, NULL, mtl_device,
+    //                             NULL, &cache) (`hwdec_vt_pl.m:118-123`);
+    //   release the device after (`:125`). When the render context is
+    //   Vulkan-on-Metal, re-use the Vulkan-exported device via
+    //   `vkExportMetalObjectsEXT` (`:85-112`) instead of creating a second
+    //   one — one device, one queue. The `CVMetalTextureCache*` C symbols
+    //   have no binding in-tree (`objc2-core-video` is not vendored): bind
+    //   the four symbols raw with `#[link(name = "CoreVideo")]`, the way
+    //   `cv_ffi` below already binds the `CVPixelBuffer*` half.
 
-    // ── Step 2: MTLDevice newTextureWithDescriptor:iosurface:plane: ────────
-    // TODO(Phase 3):
-    //   let descriptor = MTLTextureDescriptor::new();
-    //   descriptor.setPixelFormat_(MTLPixelFormatBGRA8Unorm);
-    //   descriptor.setWidth_(frame.width as usize);
-    //   descriptor.setHeight_(frame.height as usize);
-    //   let texture = device.newTextureWithDescriptor_iosurface_plane_(descriptor, io_surface, 0);
-    //   Return MetalFrame { mtl_texture: texture as *mut _, ... }
+    // ── Per frame: retain + plane-coverage assert ───────────────────────────
+    // TODO(Phase 3, Mac box):
+    //   retain the `CVPixelBuffer` from `planes[3]` (`:220`); assert plane
+    //   coverage (`:225`). Format gate is UNORM-only (`:78-83`): NV12 →
+    //   `R8Unorm` + `RG8Unorm`, P010 → `R16Unorm` + `RG16Unorm` (`:162-165`).
+
+    // ── Per plane: size + instantiate (NO lock) ─────────────────────────────
+    // TODO(Phase 3, Mac box):
+    //   per-plane `CVPixelBufferGetWidthOfPlane`/`GetHeightOfPlane`
+    //   (`:238-239`), then `CVMetalTextureCacheCreateTextureFromImage(
+    //   cache, pbuf, NULL, format, width, height, plane_index, …)`
+    //   (`:241-250`). There is NO `CVPixelBufferLockBaseAddress` on this
+    //   path (grep-verified empty across `video/out/hwdec/`) — the
+    //   lock/base-address contract is the Tier-1 CPU-readback arm only.
+
+    // ── Wrap + unmap ────────────────────────────────────────────────────────
+    // TODO(Phase 3, Mac box):
+    //   `CVMetalTextureGetTexture(plane)` (`:266`) wrapped with the
+    //   added-reference rule (retain on wrap, release exactly that one on
+    //   drop — docs/24 §1.4). Unmap releases each plane ref +
+    //   `CVMetalTextureCacheFlush(cache, 0)` (`:135-148`).
 
     let _ = (cv_pixel_buffer, device);
 
@@ -912,7 +942,7 @@ mod readback_tests {
     /// via VideoToolbox; run with
     /// `cargo test -p engine-interop --features macos-videotoolbox-metal
     /// -- --ignored` on that box. Decode H.264 → force Tier 1 (env override
-    /// that disables the IOSurface import) → readback → Metal upload →
+    /// that disables the texture-cache import) → readback → Metal upload →
     /// pixel-compare vs the `MTLTexture` import frame (8-bit rounding
     /// tolerance, not bit-exact); assert no stall (frame time < 2x Tier-0
     /// median). Also prove on-box: lock/unlock symmetry under `leaks`/`crud`
@@ -920,4 +950,21 @@ mod readback_tests {
     #[test]
     #[ignore = "needs Mac + VideoToolbox session + decoded surface (real HW, docs/14 §10.9)"]
     fn hw_pixel_compare_vs_zero_copy() {}
+
+    /// Tier-0 texture-cache import proof (docs/30 §6 row 1): HW-gated,
+    /// ignored here. Mac-box runbook (`cargo test -p engine-interop
+    /// --features macos-videotoolbox-metal -- --ignored` on that box):
+    /// (a) wrap/create arms — `MetalDevice::create(None)` (system default,
+    /// `hwdec_vt_pl.m:115`) or `wrap` of the Vulkan-exported device
+    /// (`:85-112`), then `CVMetalTextureCacheCreate` once (`:118-123`);
+    /// (b) H.264 still-image `CVPixelBuffer` → per-plane
+    /// `CreateTextureFromImage` (`:241-250`) → `GetTexture` (`:266`) →
+    /// `MTLTexture`, PNG artifact (docs/19 §2 pattern); (c) unmap releases
+    /// + `CacheFlush` (`:135-148`), `leaks`-clean over 10k frames;
+    /// (d) numerics — the four import `MTLPixelFormat` names resolve to
+    /// the `objc2-metal` 0.3.2 values, then lift `metal_requirements` out
+    /// of `Deferred`.
+    #[test]
+    #[ignore = "needs Mac + VideoToolbox session + MTLDevice (Tier-0 cache import pixels, docs/30 §6 row 1)"]
+    fn hw_texture_cache_import() {}
 }
