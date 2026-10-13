@@ -25,6 +25,10 @@ smallest-first, then updates status docs and pushes.
 - New external crates need user approval first. System libs absent here
   (libpipewire, libass, Apple SDK) mean correct-by-construction plus
   box proof, never fake-green.
+- Verify the brief against the tree before coding. Grep the tree for
+  each claimed work item. The tier1-wiring brief claimed three tails
+  and two had already landed (`73938ff`/`dc812d2`, see `docs/02`
+  item 40).
 
 ## Agent 1 — VULKAN-DATA ("Vulcan")
 

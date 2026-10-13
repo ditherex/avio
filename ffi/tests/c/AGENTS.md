@@ -9,7 +9,7 @@ ffi/tests/c/run.sh   # builds cdylib + fixtures, compiles + runs all 10 binaries
 ffi/tests/c/run.ps1  # Windows mirror (same recipes + matrix); run.sh itself is Linux-only and stays untouched
 ```
 
-`run.sh` compiles with `cc -std=c11 -Wall -Wextra -Iffi/include`, linking the freshly built `engine-ffi` cdylib plus native `-l` deps derived from cargo's own build outputs (never hardcoded). Assert counts are per-binary (472 Unix / 470 Windows — the delta is the `eof.c` pipe branch). Never compare only the total.
+`run.sh` compiles with `cc -std=c11 -Wall -Wextra -Iffi/include`, linking the freshly built `engine-ffi` cdylib plus native `-l` deps derived from cargo's own build outputs (never hardcoded). Assert counts are per-binary (474 Unix / 472 Windows — the delta is the `eof.c` pipe branch). Never compare only the total.
 
 ## Boundaries
 
