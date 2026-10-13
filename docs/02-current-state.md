@@ -406,3 +406,17 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     was stale on two of three tails. Merged-tree matrix: stub/baseline/
     nvdec-combo/all-targets 0 errors, header ✓, headless 522/522, C
     10/10 (474 Unix, matching corrected counts). Only `main` remains.
+41. HW-decode research wave merged (coordinator, docs-only, smallest-first):
+    `docs/30-hw-decode-linux.md` (FFmpeg framework core + VAAPI/VDPAU/
+    CUDA/PRIME/vk-video rulings; link-architecture verdict: everything
+    surveyed links into libmpv) → `docs/30-hw-decode-apple.md`
+    (VideoToolbox map + explicit IOSurface verdict: mpv ships the
+    texture-cache variant `hwdec_vt_pl.m`, IOSurface-direct is legacy-GL
+    only — our row must be rewritten on the Mac box; stale text flagged
+    in `docs/09:46`, `gpu-metal/AGENTS.md`, `lib.rs:12`) →
+    `docs/30-hw-decode-windows.md` (D3D11VA live map + binding-gap
+    confirmation, DXVA2/D3D12 deliberate absences, CUDA-Windows hole
+    with a `docs/04` gate entry below). Wave-close drift fixes: NVDEC
+    header cite → `hwdec_cuda_vk.c`, `decode/AGENTS.md` `get_format`
+    line (4 arms), `interop/AGENTS.md` row-status line, index rows for
+    29 + 30x3. No code touched; baselines untouched (docs-only).

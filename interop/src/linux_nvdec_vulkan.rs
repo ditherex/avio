@@ -12,7 +12,7 @@
 //!
 //! # References (to be filled in from mpv source)
 //!
-//! * mpv: `video/out/vulkan/utils.c` — cuda interop helpers
+//! * mpv: `video/out/hwdec/hwdec_cuda_vk.c` — CUDA↔Vulkan external-memory helpers
 //! * CUDA-Vulkan interop spec: `VK_KHR_external_memory` + cudaExternalMemoryHandleType
 //!
 //! # Tier-1 readback arm (docs/14 §4d)

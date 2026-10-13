@@ -30,6 +30,10 @@ repo root (`AGENTS.md`), then read the docs in the order that file gives.
 | [26-license-posture.md](26-license-posture.md) | License audit: per-dep table, linkage proof, embedder matrix | reference |
 | [27-embedder-notice.md](27-embedder-notice.md) | Embedder notice: texts to ship plus source offer | guidance |
 | [28-waves-next.md](28-waves-next.md) | Wave plan: three agents plus merge order | active |
+| [29-tier3-softbuffer-spike.md](29-tier3-softbuffer-spike.md) | Tier-3 `softbuffer` spike: API survey plus approval request (proposal, docs-only) | proposal |
+| [30-hw-decode-linux.md](30-hw-decode-linux.md) | Linux HW decode: FFmpeg framework core plus VAAPI/VDPAU/CUDA/PRIME/vk-video map | reference |
+| [30-hw-decode-windows.md](30-hw-decode-windows.md) | Windows HW decode: D3D11VA/DXVA2/D3D12/CUDA map | reference |
+| [30-hw-decode-apple.md](30-hw-decode-apple.md) | Apple HW decode: VideoToolbox/MediaCodec/MMAL plus IOSurface verdict | reference |
 | [archive/](archive/) | Superseded snapshots plus session history, including the frozen `spec-2026-10-11` review pack | history |
 
 ## Agent bootstrap

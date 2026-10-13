@@ -1,6 +1,6 @@
 # `interop/` — engine-interop (the core original work)
 
-Per-(decode-surface × GPU-backend) zero-copy import shims. Only `linux_vaapi_vulkan` is real code. The rest are skeletons. Matrix: `docs/01-master-plan.md` §5. Row + fallback spec: `docs/14-tier1-fallback-design.md`.
+Per-(decode-surface × GPU-backend) zero-copy import shims. VAAPI→Vulkan and D3D11VA→D3D11 are real code with Tier-1 readback arms. NVDEC and VideoToolbox provide readback arms today with Tier-0 still stub or gated. Matrix: `docs/01-master-plan.md` §5. Row + fallback spec: `docs/14-tier1-fallback-design.md`.
 
 ## Commands (from repo root)
 

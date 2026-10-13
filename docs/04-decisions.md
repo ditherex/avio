@@ -2,6 +2,20 @@
 
 Recorded decisions with rationale. New entries go on top. Dates are approximate (session dates).
 
+## 2026-10-13 — Gate: CUDA-on-Windows hole recorded (fail-closed, no code yet)
+
+Finding (`docs/30-hw-decode-windows.md` §6): the `Nvdec` kind claims
+"Linux + Windows" but the handle variant, extraction arm, interop row,
+and render arm are all Linux-gated — Windows CUDA negotiates, then fails
+closed at extraction. mpv wires CUDA platform-agnostically
+(`vd_lavc.c:386`, `hwdec_cuda.c` with GL/VK-only interop) and has NO
+CUDA→D3D11 mapper either, so there is no upstream shape to port.
+
+Rule: no Windows-CUDA code without NVIDIA-box evidence plus a new entry
+here first. Options when it is needed: a CUDA→D3D11 mapper row (new
+interop module, box-proven), or narrowing the kind to Linux-only.
+Fail-closed-today stays until one of those lands with evidence.
+
 ## 2026-10-12 — License follow-ups closed, enforce-mode tail remains open
 
 The four open checks from the 2026-10-11 license entry are done.
