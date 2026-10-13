@@ -1751,6 +1751,15 @@ impl RenderThread {
                 continue;
             }
 
+            // Deterministic recycle drain (pool-exhaustion watch): released
+            // frames must not wait behind pace sleeps or an always-ready
+            // frame channel — select! only promises fairness among READY
+            // branches, and a sleep services none. Drain the whole backlog
+            // into teardown first, so release promptly frees pool surfaces.
+            while let Ok(frame) = self.recycle_rx.try_recv() {
+                self.recycle(frame);
+            }
+
             crossbeam_channel::select! {
                 recv(&self.frame_rx) -> msg => {
                     match msg {
@@ -1826,6 +1835,7 @@ impl RenderThread {
                                 recycled = self.recycled.load(Ordering::Acquire),
                                 frame_channel_len = self.frame_rx.len(),
                                 output_len = self.output.len(),
+                                recycle_backlog = self.recycle_rx.len(),
                                 "pipeline depths"
                             );
                         }
