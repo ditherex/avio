@@ -1,4 +1,4 @@
-# run.ps1 — Windows equivalent of ffi/tests/c/run.sh.
+# run.ps1 - Windows equivalent of ffi/tests/c/run.sh.
 #
 # Run:  .\ffi\tests\c\run.ps1            (from anywhere)
 #       .\ffi\tests\c\run.ps1 -Verbose  (per-harness assertion lines)

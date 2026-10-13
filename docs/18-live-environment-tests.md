@@ -83,6 +83,18 @@ Failure here is a box limit found cheaply.
 It is never a month of debugging our code.
 Record both transcripts as the first PR evidence.
 
+Exact commands (from the worktree root, `%TEMP%` fixtures from below):
+
+```powershell
+mpv --hwdec=d3d11va "$env:TEMP\pixel2.mp4"
+ffmpeg -hide_banner -hwaccel d3d11va -i "$env:TEMP\pixel2.mp4" -f null -
+```
+
+Evidence lines: both transcripts show frames decoded through d3d11va
+with no fallback to software decode. Quote the mpv hwdec/VO lines and
+the ffmpeg stream-mapping plus decoded-frame counts verbatim as the
+PR's first evidence.
+
 ### Fixture regen (exact commands, `%TEMP%`, never commit media)
 
 ```powershell
@@ -100,7 +112,15 @@ P1 uses the MPEG-4 file (software decode proves pacing and PTS and
 present with no D3D11VA).
 P2 uses the H.264 file (the box HW-decodes H.264, MPEG-2, VC-1 only).
 Prefer a 1080p H.264 regen for the crop getters (1080p codes at 1088
-rows plus crop).
+rows plus crop):
+
+```powershell
+ffmpeg -hide_banner -loglevel error -y `
+  -f lavfi -i "testsrc2=size=1920x1080:rate=30:duration=10" `
+  -c:v libx264 -pix_fmt yuv420p -g 60 `
+  "$env:TEMP\pixel2_1080.mp4"
+```
+
 The Windows FFmpeg build must carry an H.264 encoder for regen.
 Record the gap when it does not.
 
@@ -400,7 +420,10 @@ Use one column per machine actually run.
 
 - [ ] §1 Windows checks green (D3D11 GPU, playback device, OS build on record)
 - [ ] R1–R6 with R9–R10 green (MSVC and stable cargo. `get_wakeup_pipe` to `-1` expected, Q6)
-- [ ] R11 green (the nix `LD_LIBRARY_PATH` discovery in `run.sh` §4 never applies. CMake and native-deps path TBD by the Windows agent)
+  - Full-feature R1–R2 need libplacebo, which has no Windows build yet per `docs/22` §5. On this box they are Linux-only.
+  - `verify.ps1` covers stub, pure-Rust, decode-ffmpeg, cpal, and header.
+- [ ] R11 green (the nix `LD_LIBRARY_PATH` discovery in `run.sh` §4 never applies)
+  - `run.ps1` links the cdylib import lib with clang. Native deps resolve via `Enable-AvioEnv` plus `FFMPEG_DIR`. No CMake involved.
 - [ ] P0–P2 green with transcript, PNG, layers log (V4)
 - [ ] Oracle mpv and ffmpeg transcripts on record (first PR evidence)
 - [ ] T2 D3D11VA row green (V2)
