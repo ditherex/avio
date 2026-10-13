@@ -4001,6 +4001,27 @@ pub unsafe extern "C" fn engine_d3d11_attach_window(
                 ));
                 return -1;
             };
+            // DXGI permits exactly ONE swapchain per (HWND, device) pair at a
+            // time. Creating a second while the first is still alive returns
+            // E_ACCESSDENIED (0x80070005) -- verified on the Intel HD 2500 box,
+            // where winit's `Resized` event re-attaches and the old swapchain
+            // was still held here:
+            //
+            //     re-attach on resize failed ... CreateSwapChainForHwnd failed
+            //     (FLIP_DISCARD: Access is denied. (0x80070005);
+            //      FLIP_SEQUENTIAL retry: Access is denied. (0x80070005))
+            //
+            // The release has to happen BEFORE the create. Assigning the new
+            // value over the old one afterwards is too late: the failing call
+            // never gets that far. Lock order is device -> swapchain ->
+            // converter, matching `present_d3d11_frame_internal`.
+            {
+                let previous = ctx.d3d11_swapchain.lock().take();
+                drop(previous);
+                // The converter is built against the old backbuffer geometry,
+                // so it must go with it.
+                *ctx.d3d11_converter.lock() = None;
+            }
             match DxgiSwapchain::create_or_resize(device, hwnd, width, height) {
                 Ok(swapchain) => {
                     *ctx.d3d11_swapchain.lock() = Some(swapchain);
