@@ -2,6 +2,22 @@
 
 Recorded decisions with rationale. New entries go on top. Dates are approximate (session dates).
 
+## 2026-10-13 — Box-validation player harness (example, not product)
+
+`ffi/examples/d3d11_player/` (Pixel-1/2 runbook runner: winit window +
+file path in, playback + present out, driven entirely through the public
+C ABI) is test tooling that unblocks the "moving video on screen"
+evidence `docs/18` §4 requires — Track C never named its present binary,
+so the runbook was blocked. This is NOT a shipped player and changes
+nothing about the NEVER fence: no CLI product, no playlist UI, no config,
+no scripting, no IPC, no bindings. Allowed under the standing
+per-API-embedding-examples rule (2026-10-11 direction entry), same as the
+Pixel-0 `d3d11_window` harness. Windows + `d3d11`-gated (stub `main`
+elsewhere); needs the Windows box with the FFmpeg 8.1 shared build, so it
+is msvc-compile-checked here and run only there. No new dependencies
+(winit stays dev-only, `rlib` added to `ffi` crate-types for example
+linkage only — cdylib/staticlib outputs unchanged).
+
 ## 2026-10-13 — Approved: Android Phase 7, D1–D5 all (design `docs/31`)
 
 User approved the full decision list: D1 platform adoption as Phase 7

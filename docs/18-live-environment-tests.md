@@ -141,8 +141,12 @@ PASS: exit 0 (closing the window exits early, also acceptable).
 
 ### P1 — Tier-2 software decode, upload, present
 
-Runner: the Track C present binary (`docs/22-d3d11-full-path-plan.md`
-Track C delivers it. `d3d11_window.rs` is P0 only).
+Runner: `ffi/examples/d3d11_player/` (Pixel-1/2 runbook runner, drives
+the public C ABI; `d3d11_window.rs` is P0 only):
+
+```powershell
+cargo run -p engine-ffi --example d3d11_player --features d3d11,engine-interop/windows-d3d11va-d3d -- "$env:TEMP\pixel1.mp4"
+```
 Input: `%TEMP%\pixel1.mp4`.
 Expected: moving `testsrc2` on screen.
  dimensional check: `engine_acquire_frame` width and height agree with

@@ -8,7 +8,7 @@ license.workspace     = true
 
 [lib]
 # Produce both a C-compatible shared library and a static archive.
-crate-type = ["cdylib", "staticlib"]
+crate-type = ["cdylib", "staticlib", "rlib"]
 
 [features]
 default = []
