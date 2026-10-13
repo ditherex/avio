@@ -2643,7 +2643,7 @@ mod tests {
     fn pool_inputs_match_channel_bounds() {
         use engine_decode::decoder::{
             d3d11_pool_size, D3D11_MAX_EMBEDDER_HELD, D3D11_OUTPUT_QUEUE_DEPTH,
-            D3D11_RENDER_QUEUE_DEPTH,
+            D3D11_RENDER_HELD, D3D11_RENDER_QUEUE_DEPTH, D3D11_TRANSIENT_HEADROOM,
         };
         assert_eq!(
             FRAME_CHANNEL_DEPTH, D3D11_OUTPUT_QUEUE_DEPTH as usize,
@@ -2653,7 +2653,8 @@ mod tests {
             OUTPUT_QUEUE_DEPTH, D3D11_RENDER_QUEUE_DEPTH as usize,
             "pool output term tracks the output queue"
         );
-        // Non-floor case: pool = codec + channel + render + output + held.
+        // Non-floor case: pool = codec + channel + render + output + held
+        // + transient.
         assert_eq!(
             d3d11_pool_size(
                 10,
@@ -2665,6 +2666,7 @@ mod tests {
                 + engine_decode::decoder::D3D11_RENDER_HELD
                 + OUTPUT_QUEUE_DEPTH as u32
                 + D3D11_MAX_EMBEDDER_HELD
+                + D3D11_TRANSIENT_HEADROOM
         );
     }
 

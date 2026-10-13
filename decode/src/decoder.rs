@@ -85,6 +85,15 @@ pub const D3D11_MAX_EMBEDDER_HELD: u32 = 2;
 /// frame already mapped); ours must be budgeted explicitly.
 pub const D3D11_RENDER_HELD: u32 = 1;
 
+/// Transient headroom for in-flight handoffs the queue bounds cannot see:
+/// a decode thread blocked in channel send while holding its frame, plus
+/// released frames that land in the recycle channel inside a pace sleep
+/// (drained deterministically at the next iteration, but nonzero between
+/// drain and use). mpv budgets the same class flat as
+/// `HWDEC_EXTRA_INFLIGHT_FRAMES` (3); ours names its two transients
+/// (`docs/36-mpv-retention-census.md` unpriced-risk item, now priced).
+pub const D3D11_TRANSIENT_HEADROOM: u32 = 2;
+
 /// Frames the render→caller output queue may hold: must equal
 /// `engine-ffi`'s `OUTPUT_QUEUE_DEPTH` (`ffi/src/playback.rs` builds the
 /// output queue with it). A named constant — not an inlined literal — on
@@ -104,7 +113,8 @@ pub const AV_PIX_FMT_YUV420P_I32: i32 = 0;
 /// for native (non-copying) backends. avio's analog counts every stage that
 /// pins a surface past decode: the decode→render channel, the frame the
 /// render thread holds across `pace_frame`, the render→caller output queue,
-/// and embedder-held frames, plus the 1 already included — hence `+ 1`.
+/// embedder-held frames, and handoff transients, plus the 1 already
+/// included — hence `+ 1`.
 /// Deliberately larger than mpv's 5: our decode-ahead channel (8) plus paced
 /// output (3) retain more than mpv's VO (2 refs + 3 inflight) by design, so
 /// budgeting mpv's number would starve the pool while frames are legitimately
@@ -122,6 +132,7 @@ pub fn hw_extra_frames(
             + D3D11_RENDER_HELD
             + output_queue_depth
             + max_embedder_held
+            + D3D11_TRANSIENT_HEADROOM
             + 1,
     )
 }
@@ -2438,14 +2449,14 @@ mod d3d11_pool_tests {
 
     #[test]
     fn pool_formula_counts_every_pinning_stage() {
-        // Non-floor case: extra = channel + render + output + held + 1
-        // = 4 + 1 + 2 + 2 + 1 = 10 (≥ 6).
-        // Final = codec + extra - 1 = 10 + 10 - 1 = 19.
-        assert_eq!(d3d11_pool_size(10, 4, 2, 2), 19);
-        // Floor case: 1 + 1 + 0 + 0 + 1 = 3 < 6 → mpv's default 6.
+        // Non-floor case: extra = channel + render + output + held
+        // + transient + 1 = 4 + 1 + 2 + 2 + 2 + 1 = 12 (≥ 6).
+        // Final = codec + extra - 1 = 10 + 12 - 1 = 21.
+        assert_eq!(d3d11_pool_size(10, 4, 2, 2), 21);
+        // Floor case: 1 + 1 + 0 + 0 + 2 + 1 = 5 < 6 → mpv's default 6.
         assert_eq!(d3d11_pool_size(10, 1, 0, 0), 15);
         // Engine defaults, tied to named constants:
-        // 8 + 1 + 3 + 2 + 1 = 15 → pool = 10 + 15 - 1 = 24.
+        // 8 + 1 + 3 + 2 + 2 + 1 = 17 → pool = 10 + 17 - 1 = 26.
         assert_eq!(
             d3d11_pool_size(
                 10,
@@ -2453,7 +2464,7 @@ mod d3d11_pool_tests {
                 D3D11_RENDER_QUEUE_DEPTH,
                 D3D11_MAX_EMBEDDER_HELD
             ),
-            24
+            26
         );
         // Dynamic pool (codec reports 0) passes through untouched — mpv
         // `vd_lavc.c:997` guards the `+=` identically.
@@ -2466,6 +2477,7 @@ mod d3d11_pool_tests {
         assert!(D3D11_RENDER_QUEUE_DEPTH > 0);
         assert!(D3D11_MAX_EMBEDDER_HELD > 0);
         assert_eq!(D3D11_RENDER_HELD, 1);
+        assert_eq!(D3D11_TRANSIENT_HEADROOM, 2);
         assert_eq!(d3d11_extra_frames(0, 0, 0), D3D11_MIN_EXTRA_FRAMES);
     }
 
