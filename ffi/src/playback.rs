@@ -2295,9 +2295,14 @@ mod tests {
             ColorMetadata::default(),
         );
         let mut renderer = Renderer::new();
+        // `err().expect(...)`, not `expect_err(...)`: the latter needs
+        // `OutputFrame: Debug` (it prints the unexpected `Ok` value) and
+        // `OutputFrame` holds a `Box<dyn FnOnce()>` that can never be
+        // `Debug`. Same contract — panics with this message on success.
         let err = renderer
             .render_frame(frame)
-            .expect_err("D3D11VA must not render without the Windows+d3d11 stack");
+            .err()
+            .expect("D3D11VA must not render without the Windows+d3d11 stack");
         assert!(
             !err.to_string().is_empty(),
             "import failure must carry a diagnostic, got empty"
