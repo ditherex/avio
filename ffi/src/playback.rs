@@ -1815,10 +1815,12 @@ impl RenderThread {
                         self.pushed += 1;
                         // Pool-pressure telemetry (D3D11VA fixed-pool
                         // exhaustion watch): pushed-minus-recycled bounds the
-                        // live surface census. Debug-level so hot paths stay
-                        // quiet; the Windows box reports these lines around
-                        // any future pool failure.
-                        if self.pushed % 120 == 0 {
+                        // live surface census. Interval 12 (not 120): pool
+                        // deaths land ~frame 80, and a coarser interval would
+                        // never fire before one. Debug-level so hot paths
+                        // stay quiet; the Windows box reports these lines
+                        // around any future pool failure.
+                        if self.pushed % 12 == 0 {
                             tracing::debug!(
                                 pushed = self.pushed,
                                 recycled = self.recycled.load(Ordering::Acquire),
