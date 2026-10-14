@@ -1,8 +1,9 @@
 //! Windows WASAPI backend: shared-mode primary, exclusive-mode opt-in.
 //!
 //! Compiled only with the `wasapi` cargo feature (default OFF), mirroring the
-//! `cpal-output` pattern: an optional dep (the pinned workspace `windows`
-//! crate, no new external crate) behind `dep:windows`.
+//! `cpal-output` pattern: an optional dep (the `wasapi` crate v0.26.x,
+//! HEnquist/wasapi-rs, plus the pinned workspace `windows` crate for one
+//! `HRESULT` constant) behind `dep:wasapi` + `dep:windows`.
 //!
 //! # Oracle (`../mpv/audio/out/ao_wasapi.c`, `ao_wasapi_utils.c`)
 //!
@@ -27,6 +28,125 @@
 //!   sample-format search → the common-rate table → channel-layout search.
 //! * **Reset/pause** (`thread_reset`, `thread_pause`): `Stop` + `Reset` +
 //!   `sample_count = 0`; pause is a direct hardware `Stop`/`Start`.
+//!
+//! # `wasapi`-crate port map (v0.26.0 — behavior stays mpv-shaped, only the
+//! # COM plumbing moved onto safe bindings; Phase 0 map, kept in-tree)
+//!
+//! One line per used item → the raw `windows`-crate code it replaced:
+//!
+//! * `initialize_mta() -> HRESULT` → `CoInitializeEx(None, COINIT_MULTITHREADED)`
+//!   in `co_init` (see below); the raw `HRESULT.0`
+//!   still feeds [`classify_coinit_hresult`], so guest/owned/failure semantics
+//!   are byte-identical (`initialize_sta` deliberately unused: we always enter
+//!   MTA and tolerate a foreign STA as a guest).
+//! * `deinitialize()` → `CoUninitialize()` in `co_uninit` (balanced on every
+//!   path, guest never uninitializes — the leak fix carries over unchanged).
+//! * `DeviceEnumerator::new()` → `CoCreateInstance(&MMDeviceEnumerator, …)`
+//!   in bring-up and enumeration.
+//! * `get_default_device(&Direction::Render)` → `GetDefaultAudioEndpoint(eRender,
+//!   eConsole)` (console role is the crate default; `Role` never named).
+//! * `get_device_collection(&Direction::Render)` → `EnumAudioEndpoints(eRender,
+//!   DEVICE_STATE_ACTIVE)` — the ACTIVE filter is inside the crate, so
+//!   `list_devs` parity holds by construction (`DeviceState`/`get_state`
+//!   deliberately unused).
+//! * `DeviceCollection::{get_nbr_devices, get_device_at_index}` →
+//!   `GetCount`/`Item` in the endpoint loop.
+//! * `Device::get_id()` → `GetId` + `take_pwstr`/`CoTaskMemFree` (the whole
+//!   `PWSTR` discipline is gone; `get_friendlyname` deliberately unused so
+//!   names stay endpoint ids, byte-parity with the old list).
+//! * `Device::get_iaudioclient()` → `device.Activate(CLSCTX_ALL, …)`.
+//! * `AudioClient::get_mixformat()` → `GetMixFormat` + null check +
+//!   `CoTaskMemFree` + tag check (unknown subformats still fail honestly via
+//!   `get_subformat`, same `Init` outcome).
+//! * `is_supported(&fmt, &ShareMode::Shared)` → the shared
+//!   `IsFormatSupported(SHARED, try, &closest)` probe: `Ok(None)` = `S_OK`
+//!   (keep requested channels), `Ok(Some(closest))` = `S_FALSE` (adopt its
+//!   channels), `Err` = wholesale mix fallback.
+//! * `is_supported(&fmt, &ShareMode::Exclusive)` → `try_format_exclusive`
+//!   (`IsFormatSupported(EXCLUSIVE, fmt, NULL) == S_OK`); the tier walk
+//!   (exact → formats → rates → channels) is unchanged, and
+//!   `is_supported_exclusive_with_quirks` is deliberately unused so the
+//!   mpv-faithful accept set does not widen.
+//! * `WaveFormat::new(…)` → `build_exclusive_format` and the shared
+//!   stream-format rebuild (field-identical `WAVEFORMATEXTENSIBLE`, same
+//!   `channel_mask()` values, now via the crate's re-exported `SPEAKER_*`).
+//!   `make_channelmasks` deliberately unused (same reason: no accept-set
+//!   widening).
+//! * `WaveFormat::{get_samplespersec, get_nchannels, get_bitspersample,
+//!   get_validbitspersample, get_subformat, get_blockalign}` → the packed
+//!   `WAVEFORMATEX` field reads (the unaligned-copy discipline is inside the
+//!   crate now).
+//! * `AudioClient::get_device_period()` → `GetDevicePeriod` (exclusive
+//!   `dur`/`per`; shared stays `0`/`0`).
+//! * `initialize_client(&fmt, &Direction::Render, &StreamMode::EventsShared
+//!   { autoconvert: false, buffer_duration_hns: 0 })` → `Initialize(SHARED,
+//!   EVENTCALLBACK, 0, 0, fmt)`; `StreamMode::EventsExclusive { period_hns }`
+//!   → `Initialize(EXCLUSIVE, EVENTCALLBACK, per, per, fmt)`
+//!   (`Direction::Render`/`ShareMode` replace `eRender`/`AUDCLNT_SHAREMODE_*`
+//!   at the call; [`WasapiShareMode`] stays the engine-level driver).
+//! * `calculate_period_100ns(frames, rate)` → the align-hack retry arithmetic
+//!   (formula-identical); the retry now runs on a fresh `get_iaudioclient`
+//!   per the crate's `playnoise_exclusive` example, because the crate contract
+//!   forbids `Initialize` twice on one client (outward outcome identical:
+//!   aligned init succeeds).
+//! * `AudioClient::get_buffer_size()` → `GetBufferSize` (device buffer +
+//!   align-hack read).
+//! * `set_get_eventhandle() -> Handle` → `CreateEventW` + `SetEventHandle`
+//!   (`Handle`'s `Drop` owns `CloseHandle` now — no manual close, no leak).
+//! * `Handle::wait_for_event(250)` → `WaitForSingleObject(event, 250)`:
+//!   `Ok` = signaled, `EventTimeout` = the normal timeout slice (other errors
+//!   degrade to the same slice with a debug log, as `WAIT_FAILED` did).
+//! * `AudioClient::get_current_padding()` → `GetCurrentPadding` (error still
+//!   maps to `u32::MAX`, so the planner skips the wake).
+//! * `get_audiorenderclient()` → `GetService::<IAudioRenderClient>` (verified
+//!   at bring-up, re-acquired by the worker — same two-step).
+//! * `AudioRenderClient::write_to_device(n, bytes, None)` →
+//!   `GetBuffer`/fill/`ReleaseBuffer` (staging drains the same interleaved
+//!   f32, viewed as bytes; a `DataLengthMismatch` — reachable only on exotic
+//!   integer-mix devices the old code overran — now fails honestly with a
+//!   warning instead of overflowing `GetBuffer`).
+//! * `get_audioclock()` → `GetService::<IAudioClock>` (same two-step);
+//!   `AudioClock::{get_frequency, get_position}` → `GetFrequency`/`GetPosition`
+//!   (the u128 clock-units→samples scale is untouched).
+//! * `{start,stop,reset}_stream()` → `Start`/`Stop`/`Reset`
+//!   (`thread_reset` Stop+Reset and `thread_pause` Stop/Start shapes kept,
+//!   same best-effort warn pattern).
+//! * `SampleType::{Float, Int}` → the `SubFormat`/tag mapping in mix reading
+//!   and probe building.
+//! * `WasapiError::Windows` → the HRESULT-logged endpoint diagnostics
+//!   (`Display` carries code + message; each enumeration failure point logs
+//!   it at debug, as before).
+//! * Notification types (`DeviceEventCallbacks`, `NotificationClient`) and
+//!   session/meter/capture APIs deliberately unused: hotplug stays
+//!   re-enumeration on demand (the `ao_wasapi_changenotify.c` gap is
+//!   unchanged), capture is out of scope.
+//! * The `IAudioClient`/`IMMDevice` re-exports are an escape hatch only:
+//!   `Initialize` is never called directly, per the crate contract (direct
+//!   init would leave `bytes_per_frame` unset and corrupt `write_to_device`).
+//!
+//! # Worker observability (box-driven addendum — logs only, no behavior change)
+//!
+//! * `WorkerTelemetry` (iterations / signaled / quiet_slices / feeds /
+//!   frames_filled / underrun_frames) + `log_heartbeat` every 40 wait slices
+//!   (~10 s) → new: the box distinguishes "never started" (no Start ack,
+//!   feeds 0), "event quiet" (Start ack, signaled 0, quiet_slices growing),
+//!   and "feeding silence" (frames growing with underruns) from logs alone.
+//! * Start/pause/reset/shutdown apply acks in `apply_cmd`, a first-feed
+//!   proof line, and warns on every previously-silent worker death
+//!   (`feed_worker` COM-init failure, feed-error loop exit with totals) →
+//!   new: no worker exit is silent anymore.
+//! * `send_cmd` (backend side: `join.is_finished()` + send-result warns) →
+//!   the old `let _` sends in `start`/`set_pause`/`reset`/`teardown_worker`.
+//!   The trait forces `start`/`reset` to `()` and `set_pause` to stay `Ok`
+//!   (pause-emulation must not break), so warn is the loud channel.
+//!   `teardown_worker` additionally warns on worker panic at join.
+//!
+//! Version compat (verified, not guessed): `wasapi` 0.26.0 requires
+//! `windows ^0.62.2` = the workspace pin (0.62.2, unified by cargo);
+//! MSRV 1.85 ≤ our 1.88. Linux: the crate does NOT compile here (its
+//! `windows-future` transitive dep fails with E0412/E0425 on
+//! `x86_64-unknown-linux-gnu`), so the dep is `cfg(windows)`-gated and the
+//! pure negotiation/feed math keeps building and testing everywhere.
 //!
 //! # Engine mapping
 //!
@@ -707,134 +827,106 @@ pub(crate) fn classify_coinit_hresult(hr: i32) -> Result<CoinitOwnership, ()> {
 
 #[cfg(windows)]
 mod win32 {
-    //! Live WASAPI handles. Every function here needs real hardware; the pure
-    //! decision inputs (mix format, probe outcomes, padding) stay in the
-    //! platform-independent layer above so Linux CI still covers the logic.
+    //! Live WASAPI handles over the `wasapi` crate (v0.26.0). Every function
+    //! here needs real hardware; the pure decision inputs (mix format, probe
+    //! outcomes, padding) stay in the platform-independent layer above so
+    //! Linux CI still covers the logic. The per-item replacement map lives in
+    //! the module header above.
 
-    use windows::core::PWSTR;
-    use windows::Win32::Foundation::{HANDLE, S_FALSE, S_OK, WAIT_OBJECT_0};
-    use windows::Win32::Media::Audio::{
-        eConsole, eRender, IAudioClient, IAudioClock, IAudioRenderClient, IMMDevice,
-        IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED,
-        AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-        DEVICE_STATE_ACTIVE, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0,
+    use wasapi::{
+        calculate_period_100ns, deinitialize, initialize_mta, AudioClient, AudioClock,
+        AudioRenderClient, DeviceEnumerator, Direction, Handle, SampleType, ShareMode, StreamMode,
+        WasapiError, WaveFormat,
     };
-    use windows::Win32::Media::KernelStreaming::{
-        KSDATAFORMAT_SUBTYPE_PCM, SPEAKER_BACK_LEFT, SPEAKER_BACK_RIGHT, SPEAKER_FRONT_CENTER,
-        SPEAKER_FRONT_LEFT, SPEAKER_FRONT_RIGHT, SPEAKER_LOW_FREQUENCY, SPEAKER_SIDE_LEFT,
-        SPEAKER_SIDE_RIGHT, WAVE_FORMAT_EXTENSIBLE,
+    use wasapi::{
+        SPEAKER_BACK_LEFT, SPEAKER_BACK_RIGHT, SPEAKER_FRONT_CENTER, SPEAKER_FRONT_LEFT,
+        SPEAKER_FRONT_RIGHT, SPEAKER_LOW_FREQUENCY, SPEAKER_SIDE_LEFT, SPEAKER_SIDE_RIGHT,
     };
-    use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-        COINIT_MULTITHREADED,
-    };
-    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    use windows::Win32::Media::Audio::AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED;
 
     use super::{ExclusiveCandidate, WasapiMixFormat, WasapiShareMode};
     use crate::{AudioDeviceInfo, AudioError, AudioFormat};
 
-    /// Open the default render endpoint's `IAudioClient` (mpv
-    /// `ao_wasapi_utils.c` device-open sequence: enumerator → default
-    /// endpoint → `Activate`).
-    pub(super) fn open_default_client() -> Result<(IAudioClient, IMMDevice), AudioError> {
-        unsafe {
-            let enumerator: IMMDeviceEnumerator =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| {
-                    AudioError::Init(format!("WASAPI enumerator create failed: {e}"))
-                })?;
-            let device = enumerator
-                .GetDefaultAudioEndpoint(eRender, eConsole)
-                .map_err(|e| AudioError::Init(format!("WASAPI default endpoint failed: {e}")))?;
-            let client: IAudioClient = device.Activate(CLSCTX_ALL, None).map_err(|e| {
-                AudioError::Init(format!("WASAPI IAudioClient activate failed: {e}"))
-            })?;
-            Ok((client, device))
-        }
+    /// Tag a `wasapi`-crate failure with the COM call it came from, keeping
+    /// the HRESULT text (`WasapiError::Windows` displays code + message).
+    fn init_err(ctx: &str, e: WasapiError) -> AudioError {
+        AudioError::Init(format!("WASAPI {ctx} failed: {e}"))
     }
 
-    /// Read the mix format (`GetMixFormat`, mpv `find_formats_shared` head).
-    /// The returned pointer is copied out and freed immediately; callers only
-    /// ever touch the aligned local copy (the struct is packed).
-    pub(super) fn read_mix_format(client: &IAudioClient) -> Result<WasapiMixFormat, AudioError> {
-        unsafe {
-            let ptr = client
-                .GetMixFormat()
-                .map_err(|e| AudioError::Init(format!("WASAPI GetMixFormat failed: {e}")))?;
-            if ptr.is_null() {
-                return Err(AudioError::Init(
-                    "WASAPI GetMixFormat returned null".to_owned(),
-                ));
-            }
-            let raw: WAVEFORMATEX = *ptr;
-            CoTaskMemFree(Some(ptr as *const core::ffi::c_void));
-            // Only the canonical mix containers are usable: float32 or PCM
-            // integer. Anything else (extensible non-PCM, ADPCM, …) fails
-            // honestly instead of mis-decoding on stage. (Copy the tag to a
-            // local first: `WAVEFORMATEX` is packed, so even borrowing a
-            // field for `format!` is an unaligned reference.)
-            let tag = raw.wFormatTag;
-            let is_float = tag == WAVE_FORMAT_EXTENSIBLE as u16 || tag == 3; // WAVE_FORMAT_IEEE_FLOAT
-            let is_pcm = tag == 1; // WAVE_FORMAT_PCM
-            if !is_float && !is_pcm {
-                return Err(AudioError::Init(format!(
-                    "WASAPI mix format tag {tag} is not PCM/float"
-                )));
-            }
-            Ok(WasapiMixFormat {
-                sample_rate: raw.nSamplesPerSec,
-                channels: raw.nChannels as u32,
-                bits_per_sample: raw.wBitsPerSample,
-                is_float,
-            })
-        }
+    /// Rebuild a stream [`WaveFormat`] from mix-container values with adopted
+    /// channels and recomputed block metrics (mpv
+    /// `change_waveformat_channels`).
+    fn stream_format(mix_wf: &WaveFormat, sample_type: SampleType, channels: u32) -> WaveFormat {
+        WaveFormat::new(
+            mix_wf.get_bitspersample() as usize,
+            mix_wf.get_validbitspersample() as usize,
+            &sample_type,
+            mix_wf.get_samplespersec() as usize,
+            channels as usize,
+            None,
+        )
     }
 
     /// Probe one channel count at the mix rate in shared mode (mpv's
-    /// `IsFormatSupported(SHARED, try_format)` call): `S_OK` → keep the
-    /// requested channels, `S_FALSE` → adopt the closest match's channels,
-    /// anything else → fall back to the mix channels wholesale.
-    pub(super) fn probe_shared_channels(
-        client: &IAudioClient,
+    /// `IsFormatSupported(SHARED, try_format)` call,
+    /// `ao_wasapi_utils.c:528`): `Ok(None)` (`S_OK`) → keep the requested
+    /// channels, `Ok(Some(closest))` (`S_FALSE`) → adopt the closest match's
+    /// channels, anything else → fall back to the mix channels wholesale.
+    fn probe_shared_channels(
+        client: &AudioClient,
+        mix_wf: &WaveFormat,
+        sample_type: SampleType,
         mix: WasapiMixFormat,
         requested_channels: u32,
     ) -> u32 {
-        unsafe {
-            let ch = requested_channels.min(u16::MAX as u32) as u16;
-            let try_fmt = WAVEFORMATEX {
-                wFormatTag: if mix.is_float { 3 } else { 1 },
-                nChannels: ch,
-                nSamplesPerSec: mix.sample_rate,
-                nAvgBytesPerSec: mix.sample_rate * ch as u32 * mix.bits_per_sample as u32 / 8,
-                nBlockAlign: ch * mix.bits_per_sample / 8,
-                wBitsPerSample: mix.bits_per_sample,
-                cbSize: 0,
-            };
-            let mut closest: *mut WAVEFORMATEX = core::ptr::null_mut();
-            let hr = client.IsFormatSupported(
-                AUDCLNT_SHAREMODE_SHARED,
-                &try_fmt,
-                Some(&mut closest as *mut *mut WAVEFORMATEX),
-            );
-            if hr == S_OK {
-                return requested_channels;
-            }
-            if hr == S_FALSE && !closest.is_null() {
-                let channels = (*closest).nChannels as u32;
-                CoTaskMemFree(Some(closest as *const core::ffi::c_void));
+        let try_fmt = stream_format(mix_wf, sample_type, requested_channels);
+        match client.is_supported(&try_fmt, &ShareMode::Shared) {
+            Ok(None) => requested_channels,
+            Ok(Some(closest)) => {
+                let channels = closest.get_nchannels() as u32;
                 if channels != 0 {
-                    return channels;
+                    channels
+                } else {
+                    mix.channels
                 }
-            } else if !closest.is_null() {
-                CoTaskMemFree(Some(closest as *const core::ffi::c_void));
             }
-            mix.channels
+            Err(_) => mix.channels,
         }
+    }
+
+    /// Full shared-mode negotiation over the live device: mix → probe →
+    /// [`super::negotiate_shared`], returning the stream format to initialize
+    /// plus the adopted engine format (mpv `find_formats_shared`,
+    /// `ao_wasapi_utils.c:500-560`).
+    fn find_shared_format(
+        client: &AudioClient,
+        requested: AudioFormat,
+    ) -> Result<(WaveFormat, AudioFormat), AudioError> {
+        let mix_wf = client
+            .get_mixformat()
+            .map_err(|e| init_err("GetMixFormat", e))?;
+        let sample_type = mix_wf.get_subformat().map_err(|e| {
+            AudioError::Init(format!("WASAPI mix format subformat unsupported: {e}"))
+        })?;
+        let mix = WasapiMixFormat {
+            sample_rate: mix_wf.get_samplespersec(),
+            channels: mix_wf.get_nchannels() as u32,
+            bits_per_sample: mix_wf.get_bitspersample(),
+            is_float: sample_type == SampleType::Float,
+        };
+        let channels = probe_shared_channels(client, &mix_wf, sample_type, mix, requested.channels);
+        let adopted = super::negotiate_shared(requested, mix, channels == requested.channels)?;
+        Ok((
+            stream_format(&mix_wf, sample_type, adopted.channels),
+            adopted,
+        ))
     }
 
     /// Standard channel mask for an exclusive candidate (`dwChannelMask`):
     /// mono/stereo/5.1/7.1 per `ksmedia.h`; anything else is silence-mapped
-    /// (mask 0 = "no speaker positions assumed").
+    /// (mask 0 = "no speaker positions assumed"). Values are byte-identical
+    /// to the old raw-`windows` version; only the constant source moved to
+    /// the crate's re-exports.
     fn channel_mask(channels: u32) -> u32 {
         match channels {
             1 => SPEAKER_FRONT_CENTER,
@@ -861,57 +953,35 @@ mod win32 {
         }
     }
 
-    /// Build an exclusive probe format (`set_waveformat`,
-    /// `ao_wasapi_utils.c`).
-    fn build_exclusive_format(
-        rate: u32,
-        channels: u32,
-        bits: u16,
-        is_float: bool,
-    ) -> WAVEFORMATEXTENSIBLE {
-        let ch = channels.min(u16::MAX as u32) as u16;
-        let block = ch * bits / 8;
-        WAVEFORMATEXTENSIBLE {
-            Format: WAVEFORMATEX {
-                wFormatTag: WAVE_FORMAT_EXTENSIBLE as u16,
-                nChannels: ch,
-                nSamplesPerSec: rate,
-                nAvgBytesPerSec: rate * block as u32,
-                nBlockAlign: block,
-                wBitsPerSample: bits,
-                cbSize: 22,
-            },
-            Samples: WAVEFORMATEXTENSIBLE_0 {
-                wValidBitsPerSample: bits,
-            },
-            dwChannelMask: channel_mask(channels),
-            SubFormat: if is_float {
-                KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
-            } else {
-                KSDATAFORMAT_SUBTYPE_PCM
-            },
-        }
-    }
-
-    /// Probe one exact format in exclusive mode (`try_format_exclusive`).
-    fn try_exclusive(client: &IAudioClient, fmt: &WAVEFORMATEXTENSIBLE) -> bool {
-        unsafe { client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &fmt.Format, None) == S_OK }
-    }
-
     /// Negotiate the exclusive device format, walking the same search order
     /// as [`super::negotiate_exclusive`] but probing the live device instead
     /// of a synthetic set: exact → sample formats → common rates → fallback
-    /// channels.
+    /// channels (mpv `find_formats_exclusive`, `ao_wasapi_utils.c:474-498`;
+    /// each cell is `try_format_exclusive`, `:376-385`).
     pub(super) fn find_exclusive_format(
-        client: &IAudioClient,
+        client: &AudioClient,
         requested: AudioFormat,
-    ) -> Result<(WAVEFORMATEXTENSIBLE, AudioFormat), AudioError> {
+    ) -> Result<(WaveFormat, AudioFormat), AudioError> {
         use super::{
             EXCLUSIVE_FALLBACK_CHANNELS, EXCLUSIVE_FORMAT_PREFERENCE, EXCLUSIVE_PROBE_RATES,
         };
         let try_cell = |rate: u32, channels: u32, bits: u16, is_float: bool| {
-            let fmt = build_exclusive_format(rate, channels, bits, is_float);
-            if try_exclusive(client, &fmt) {
+            let sample_type = if is_float {
+                SampleType::Float
+            } else {
+                SampleType::Int
+            };
+            // Field-identical to the old `build_exclusive_format`
+            // (`set_waveformat`, `ao_wasapi_utils.c:192-218`).
+            let fmt = WaveFormat::new(
+                bits as usize,
+                bits as usize,
+                &sample_type,
+                rate as usize,
+                channels as usize,
+                Some(channel_mask(channels)),
+            );
+            if client.is_supported(&fmt, &ShareMode::Exclusive).is_ok() {
                 Some((
                     fmt,
                     super::adopt_exclusive(ExclusiveCandidate {
@@ -977,80 +1047,77 @@ mod win32 {
         ))
     }
 
-    /// Shared-mode durations are `0/0` per Microsoft (`fix_format`); exclusive
-    /// takes the default device period (the `opt_exclusive_buffer == 0`
-    /// branch — no custom-duration plumbing in v1).
-    fn stream_durations(
-        client: &IAudioClient,
+    /// Event-driven stream modes: shared takes `buffer_duration_hns = 0`
+    /// (durations `0/0` per Microsoft, `fix_format`); exclusive takes the
+    /// default device period (the `opt_exclusive_buffer == 0` branch — no
+    /// custom-duration plumbing in v1). `autoconvert: false` keeps the old
+    /// flags (`EVENTCALLBACK` only, no `AUTOCONVERTPCM`).
+    fn initial_stream_mode(
+        client: &AudioClient,
         mode: WasapiShareMode,
-    ) -> Result<(i64, i64), AudioError> {
+    ) -> Result<StreamMode, AudioError> {
         if !mode.is_exclusive() {
-            return Ok((0, 0));
+            return Ok(StreamMode::EventsShared {
+                autoconvert: false,
+                buffer_duration_hns: 0,
+            });
         }
-        unsafe {
-            let mut def = 0i64;
-            let mut min = 0i64;
-            client
-                .GetDevicePeriod(Some(&mut def as *mut i64), Some(&mut min as *mut i64))
-                .map_err(|e| AudioError::Init(format!("WASAPI GetDevicePeriod failed: {e}")))?;
-            if def <= 0 {
-                return Err(AudioError::Init(
-                    "WASAPI default device period is 0".to_owned(),
-                ));
-            }
-            Ok((def, def))
+        let (def, _min) = client
+            .get_device_period()
+            .map_err(|e| init_err("GetDevicePeriod", e))?;
+        if def <= 0 {
+            return Err(AudioError::Init(
+                "WASAPI default device period is 0".to_owned(),
+            ));
         }
+        Ok(StreamMode::EventsExclusive { period_hns: def })
     }
 
-    /// `Initialize` + `GetBufferSize`, with the align-hack retry
+    /// `initialize_client` + `GetBufferSize`, with the align-hack retry
     /// (`fix_format`): on `AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED`, re-derive the
-    /// duration from the returned frame count and try once more.
-    pub(super) fn initialize_client(
-        client: &IAudioClient,
+    /// period from the returned frame count with
+    /// [`calculate_period_100ns`](wasapi::calculate_period_100ns) and
+    /// initialize once more on a fresh client (the crate forbids `Initialize`
+    /// twice on one client; the crate's `playnoise_exclusive` example takes
+    /// the same fresh-client path, with the same outward outcome).
+    fn initialize_client(
+        device_client: &mut AudioClient,
+        fresh_client: impl FnOnce() -> Result<AudioClient, AudioError>,
         mode: WasapiShareMode,
-        format: &WAVEFORMATEX,
+        format: &WaveFormat,
     ) -> Result<u32, AudioError> {
-        let share = if mode.is_exclusive() {
-            AUDCLNT_SHAREMODE_EXCLUSIVE
-        } else {
-            AUDCLNT_SHAREMODE_SHARED
-        };
-        // Keep the (share, flags) pair visible: `share` selects the branch
-        // above, `AUDCLNT_STREAMFLAGS_EVENTCALLBACK` the event model.
-        let (dur, per) = stream_durations(client, mode)?;
-        unsafe {
-            let init_once = |dur: i64, per: i64| {
-                client.Initialize(
-                    share,
-                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                    dur,
-                    per,
-                    format,
-                    None,
-                )
-            };
-            match init_once(dur, per) {
-                Ok(()) => {}
-                Err(e) if mode.is_exclusive() && e.code() == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED => {
-                    // Align hack: query the (unaligned) size the device wants
-                    // and re-derive the duration from it.
-                    let frames = client.GetBufferSize().map_err(|e| {
-                        AudioError::Init(format!("WASAPI GetBufferSize failed: {e}"))
-                    })?;
-                    let rate = format.nSamplesPerSec.max(1) as f64;
-                    let retry = (0.5 + 10_000.0 * 1000.0 / rate * frames as f64) as i64;
-                    init_once(retry, retry).map_err(|e| {
-                        AudioError::Init(format!("WASAPI Initialize (aligned) failed: {e}"))
-                    })?;
-                }
-                Err(e) => {
-                    return Err(AudioError::Init(format!("WASAPI Initialize failed: {e}")));
-                }
+        // Keep the (share, flags) pair visible: the `StreamMode` selects both
+        // the share branch and the `EVENTCALLBACK` event model.
+        let stream_mode = initial_stream_mode(device_client, mode)?;
+        match device_client.initialize_client(format, &Direction::Render, &stream_mode) {
+            Ok(()) => {}
+            Err(WasapiError::Windows(w))
+                if mode.is_exclusive() && w.code() == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED =>
+            {
+                // Align hack: query the (unaligned) size the device wants
+                // and re-derive the period from it.
+                let frames = device_client
+                    .get_buffer_size()
+                    .map_err(|e| init_err("GetBufferSize", e))?;
+                let retry =
+                    calculate_period_100ns(frames as i64, format.get_samplespersec() as i64);
+                let mut retry_client = fresh_client()?;
+                retry_client
+                    .initialize_client(
+                        format,
+                        &Direction::Render,
+                        &StreamMode::EventsExclusive { period_hns: retry },
+                    )
+                    .map_err(|e| init_err("Initialize (aligned)", e))?;
+                *device_client = retry_client;
             }
-            client
-                .GetBufferSize()
-                .map_err(|e| AudioError::Init(format!("WASAPI GetBufferSize failed: {e}")))
+            Err(e) => {
+                return Err(init_err("Initialize", e));
+            }
         }
+        device_client
+            .get_buffer_size()
+            .map_err(|e| init_err("GetBufferSize", e))
     }
 
     /// Full shared/exclusive bring-up returning the adopted format, the
@@ -1061,114 +1128,87 @@ mod win32 {
     pub(super) struct OpenedDevice {
         pub adopted: AudioFormat,
         pub buffer_frames: u32,
-        pub client: IAudioClient,
-        pub event: HANDLE,
+        pub client: AudioClient,
+        pub event: Handle,
     }
 
     pub(super) fn open_device(
         mode: WasapiShareMode,
         requested: AudioFormat,
     ) -> Result<OpenedDevice, AudioError> {
-        let (client, _device) = open_default_client()?;
-        // The endpoint handle lives as long as the client needs it (COM
-        // refcounting keeps the device alive under the client).
-        let _ = &_device;
+        // mpv `ao_wasapi_utils.c` device-open sequence: enumerator → default
+        // endpoint → `Activate`. The `Device` lives as long as the client
+        // needs it (COM refcounting keeps the endpoint alive underneath).
+        let enumerator = DeviceEnumerator::new().map_err(|e| init_err("enumerator create", e))?;
+        let device = enumerator
+            .get_default_device(&Direction::Render)
+            .map_err(|e| init_err("default endpoint", e))?;
+        let mut client = device
+            .get_iaudioclient()
+            .map_err(|e| init_err("IAudioClient activate", e))?;
         let (format, adopted) = if mode.is_exclusive() {
-            let (ext, adopted) = find_exclusive_format(&client, requested)?;
-            (ext.Format, adopted)
+            find_exclusive_format(&client, requested)?
         } else {
-            let mix = read_mix_format(&client)?;
-            let channels = probe_shared_channels(&client, mix, requested.channels);
-            let adopted = super::negotiate_shared(requested, mix, channels == requested.channels)?;
-            let ch = adopted.channels.min(u16::MAX as u32) as u16;
-            // Rebuild the stream format from the probed mix values (never
-            // from a packed-field reference): mix container, adopted
-            // channels, recomputed block metrics (mpv
-            // `change_waveformat_channels`).
-            let block = ch * mix.bits_per_sample / 8;
-            (
-                WAVEFORMATEX {
-                    wFormatTag: if mix.is_float { 3 } else { 1 },
-                    nChannels: ch,
-                    nSamplesPerSec: mix.sample_rate,
-                    nAvgBytesPerSec: mix.sample_rate * block as u32,
-                    nBlockAlign: block,
-                    wBitsPerSample: mix.bits_per_sample,
-                    cbSize: 0,
-                },
-                adopted,
-            )
+            find_shared_format(&client, requested)?
         };
-        let buffer_frames = initialize_client(&client, mode, &format)?;
+        let buffer_frames = initialize_client(
+            &mut client,
+            || {
+                device
+                    .get_iaudioclient()
+                    .map_err(|e| init_err("IAudioClient activate (aligned retry)", e))
+            },
+            mode,
+            &format,
+        )?;
         if buffer_frames == 0 {
             return Err(AudioError::Init(
                 "WASAPI GetBufferSize returned 0".to_owned(),
             ));
         }
-        unsafe {
-            // Verify both services now (fail fast at `init`, like mpv);
-            // the worker re-acquires them from the client at `start`.
-            let _render: IAudioRenderClient = client.GetService().map_err(|e| {
-                AudioError::Init(format!("WASAPI render-client service failed: {e}"))
-            })?;
-            let _clock: IAudioClock = client
-                .GetService()
-                .map_err(|e| AudioError::Init(format!("WASAPI clock service failed: {e}")))?;
-            let event = CreateEventW(None, false, false, None)
-                .map_err(|e| AudioError::Init(format!("WASAPI event create failed: {e}")))?;
-            if let Err(e) = client.SetEventHandle(event) {
-                let _ = windows::Win32::Foundation::CloseHandle(event);
-                return Err(AudioError::Init(format!(
-                    "WASAPI SetEventHandle failed: {e}"
-                )));
-            }
-            Ok(OpenedDevice {
-                adopted,
-                buffer_frames,
-                client,
-                event,
-            })
-        }
+        // Verify both services now (fail fast at `init`, like mpv);
+        // the worker re-acquires them from the client at `start`.
+        let _ = client
+            .get_audiorenderclient()
+            .map_err(|e| init_err("render-client service", e))?;
+        let _ = client
+            .get_audioclock()
+            .map_err(|e| init_err("clock service", e))?;
+        let event = client
+            .set_get_eventhandle()
+            .map_err(|e| init_err("event-handle setup", e))?;
+        Ok(OpenedDevice {
+            adopted,
+            buffer_frames,
+            client,
+            event,
+        })
     }
 
-    /// Copy a device-id `PWSTR` into Rust text, then free the COM string.
-    /// Safe wrapper: the pointer must be a valid `CoTaskMemAlloc` string
-    /// (null = empty), which holds for every `GetId`/`GetMixFormat` return.
-    pub(super) fn take_pwstr(p: PWSTR) -> String {
-        unsafe {
-            let s = if p.is_null() {
-                String::new()
-            } else {
-                p.to_string().unwrap_or_default()
-            };
-            CoTaskMemFree(Some(p.0 as *const core::ffi::c_void));
-            s
-        }
-    }
-
-    /// COM apartment setup for one thread (`CoInitializeEx(MULTITHREADED)`,
-    /// mpv `ao_wasapi.c:init`). `S_OK`/`S_FALSE` (already MTA) return
+    /// COM apartment setup for one thread (`initialize_mta`, mpv
+    /// `ao_wasapi.c:init`). `S_OK`/`S_FALSE` (already MTA) return
     /// [`Owned`](super::CoinitOwnership::Owned); `RPC_E_CHANGED_MODE` (the
     /// thread is already STA — winit's `OleInitialize` on the player
     /// event-loop thread, which runs before `engine_load_file`) returns
     /// [`Guest`](super::CoinitOwnership::Guest) instead of failing: the
     /// caller proceeds on the foreign apartment and must skip
-    /// [`co_uninit`]. Anything else fails honestly.
+    /// [`co_uninit`]. Anything else fails honestly. The crate leaves this
+    /// caller-responsibility exactly where the raw code had it (see
+    /// `AudioClient::from_iaudioclient` docs), so the guest contract is
+    /// unchanged — only the call moved.
     pub(super) fn co_init() -> Result<super::CoinitOwnership, AudioError> {
-        unsafe {
-            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-            match super::classify_coinit_hresult(hr.0) {
-                Ok(super::CoinitOwnership::Guest) => {
-                    tracing::debug!(
-                        "WASAPI probe: thread already STA (foreign COM owner); continuing as guest"
-                    );
-                    Ok(super::CoinitOwnership::Guest)
-                }
-                Ok(owned) => Ok(owned),
-                Err(()) => Err(AudioError::Init(format!(
-                    "WASAPI CoInitializeEx failed: {hr:?}"
-                ))),
+        let hr = initialize_mta();
+        match super::classify_coinit_hresult(hr.0) {
+            Ok(super::CoinitOwnership::Guest) => {
+                tracing::debug!(
+                    "WASAPI probe: thread already STA (foreign COM owner); continuing as guest"
+                );
+                Ok(super::CoinitOwnership::Guest)
             }
+            Ok(owned) => Ok(owned),
+            Err(()) => Err(AudioError::Init(format!(
+                "WASAPI CoInitializeEx failed: {hr:?}"
+            ))),
         }
     }
 
@@ -1176,19 +1216,17 @@ mod win32 {
     /// [`Owned`](super::CoinitOwnership::Owned) on the same thread — a
     /// `Guest` must never uninitialize someone else's apartment.
     pub(super) fn co_uninit() {
-        unsafe {
-            CoUninitialize();
-        }
+        deinitialize();
     }
 
     /// Feed-worker state: COM handles owned by the worker thread plus the
     /// shared pump both sides account through.
     pub(super) struct WorkerState {
-        pub client: IAudioClient,
-        pub render: IAudioRenderClient,
-        pub clock: IAudioClock,
+        pub client: AudioClient,
+        pub render: AudioRenderClient,
+        pub clock: AudioClock,
         pub clock_frequency: u64,
-        pub event: HANDLE,
+        pub event: Handle,
         pub mode: WasapiShareMode,
         pub buffer_frames: u32,
         pub sample_rate: u32,
@@ -1199,72 +1237,66 @@ mod win32 {
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
 
-    /// One feed wake: padding → plan → `GetBuffer`/fill/`ReleaseBuffer` →
-    /// commit. Returns `false` when a hard device error asks the worker to
-    /// stop (mpv requests an AO reload there; we surface it as silence plus
-    /// a trace log and keep the client usable).
-    fn feed_once(st: &WorkerState) -> bool {
-        let padding = unsafe { st.client.GetCurrentPadding().unwrap_or(u32::MAX) };
+    /// One feed wake: padding → plan → `write_to_device` → commit. Returns
+    /// the frames committed, or `None` when a hard device error asks the
+    /// worker to stop (mpv requests an AO reload there; we surface it as
+    /// silence plus a warn log and keep the client usable). Counts into
+    /// `tel` so the box can tell feeding from quiet from dead.
+    fn feed_once(st: &WorkerState, tel: &mut WorkerTelemetry) -> Option<u32> {
+        let padding = st.client.get_current_padding().unwrap_or(u32::MAX);
         let plan = super::plan_feed(st.mode, st.buffer_frames, padding);
         if plan.frames_to_fill == 0 {
             refresh_played(st);
-            return true;
+            return Some(0);
         }
-        let frames = unsafe {
-            match st.render.GetBuffer(plan.frames_to_fill) {
-                Ok(ptr) => {
-                    let (samples, short) = match st.pump.lock() {
-                        Ok(mut staging) => staging.drain_frames(plan.frames_to_fill),
-                        Err(_) => (
-                            vec![0.0f32; plan.frames_to_fill as usize * st.channels],
-                            plan.frames_to_fill as u64,
-                        ),
-                    };
-                    if short > 0 {
-                        tracing::debug!(target: "engine_audio", "WASAPI underrun: {short} silent frames");
-                    }
-                    core::ptr::copy_nonoverlapping(
-                        samples.as_ptr(),
-                        ptr as *mut f32,
-                        samples.len(),
-                    );
-                    match st.render.ReleaseBuffer(plan.frames_to_fill, 0) {
-                        Ok(()) => plan.frames_to_fill,
-                        Err(e) => {
-                            tracing::warn!(target: "engine_audio", "WASAPI ReleaseBuffer failed: {e}");
-                            return false;
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(target: "engine_audio", "WASAPI GetBuffer failed: {e}");
-                    return false;
-                }
-            }
+        tel.feeds += 1;
+        let (samples, short) = match st.pump.lock() {
+            Ok(mut staging) => staging.drain_frames(plan.frames_to_fill),
+            Err(_) => (
+                vec![0.0f32; plan.frames_to_fill as usize * st.channels],
+                plan.frames_to_fill as u64,
+            ),
         };
+        if short > 0 {
+            tel.underrun_frames += short;
+            tracing::debug!(target: "engine_audio", "WASAPI underrun: {short} silent frames");
+        }
+        // Staging always drains interleaved f32 (planar→packed interleave on
+        // `write`); view the samples as bytes for the device write. The
+        // slice is valid for exactly `samples.len() * 4` bytes (f32 alignment
+        // outranks u8, same lifetime as `samples`).
+        let bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(samples.as_ptr().cast(), samples.len() * 4) };
+        match st
+            .render
+            .write_to_device(plan.frames_to_fill as usize, bytes, None)
+        {
+            Ok(()) => {}
+            Err(e) => {
+                tracing::warn!(target: "engine_audio", "WASAPI write_to_device failed: {e}");
+                return None;
+            }
+        }
         st.pump
             .committed
-            .fetch_add(frames as u64, Ordering::Release);
+            .fetch_add(plan.frames_to_fill as u64, Ordering::Release);
+        tel.frames_filled += plan.frames_to_fill as u64;
         refresh_played(st);
-        true
+        Some(plan.frames_to_fill)
     }
 
-    /// Refresh the played-sample counter from `IAudioClock` (the position
+    /// Refresh the played-sample counter from `AudioClock` (the position
     /// half of `get_device_delay`): clock units → device samples with a u128
     /// multiply (mpv's overflow-careful `uint64_scale`).
     fn refresh_played(st: &WorkerState) {
         if st.clock_frequency == 0 || st.sample_rate == 0 {
             return;
         }
-        unsafe {
-            let mut pos = 0u64;
-            if st.clock.GetPosition(&mut pos as *mut u64, None).is_ok() {
-                let played =
-                    (pos as u128 * st.sample_rate as u128 / st.clock_frequency as u128) as u64;
-                st.pump
-                    .played
-                    .store(played.min(u64::MAX), Ordering::Release);
-            }
+        if let Ok((pos, _)) = st.clock.get_position() {
+            let played = (pos as u128 * st.sample_rate as u128 / st.clock_frequency as u128) as u64;
+            st.pump
+                .played
+                .store(played.min(u64::MAX), Ordering::Release);
         }
     }
 
@@ -1272,23 +1304,66 @@ mod win32 {
     /// counter fresh on quiet stretches.
     const FEED_WAIT_MS: u32 = 250;
 
+    /// Feed-worker telemetry: cumulative counters, worker-thread-local (no
+    /// atomics — nothing here crosses threads). Logged at debug on a
+    /// heartbeat so the box can distinguish "never started" (no Start ack,
+    /// feeds 0), "event quiet" (Start ack, signaled 0, quiet_slices growing),
+    /// and "feeding silence" (frames growing, underruns growing) from logs
+    /// alone. Pure counters: headless-safe, no device needed.
+    #[derive(Debug, Default)]
+    struct WorkerTelemetry {
+        /// Event-wait loop iterations.
+        iterations: u64,
+        /// Waits that returned signaled (device wants data).
+        signaled: u64,
+        /// Timeout slices with no signal.
+        quiet_slices: u64,
+        /// `feed_once` executions that reached the device write.
+        feeds: u64,
+        /// Frames committed to the device (cumulative).
+        frames_filled: u64,
+        /// Silent frames emitted on staging underrun (cumulative).
+        underrun_frames: u64,
+    }
+
+    /// Heartbeat cadence in wait slices (≈ this many × 250 ms): the worker
+    /// summarizes itself this often even when the event stays quiet, so a
+    /// live-but-quiet worker still proves liveness in the log.
+    const TELEMETRY_HEARTBEAT_SLICES: u64 = 40;
+
+    /// One heartbeat line: the full worker state in numbers. `started` /
+    /// `paused` are the command-driven flags the transitions below mutate.
+    fn log_heartbeat(tel: &WorkerTelemetry, started: bool, paused: bool) {
+        tracing::debug!(
+            target: "engine_audio",
+            iterations = tel.iterations,
+            started,
+            paused,
+            signaled = tel.signaled,
+            quiet_slices = tel.quiet_slices,
+            feeds = tel.feeds,
+            frames_filled = tel.frames_filled,
+            underrun_frames = tel.underrun_frames,
+            "WASAPI worker heartbeat",
+        );
+    }
+
     /// Exclusive catch-up predicate, evaluated after a feed: re-enter the
     /// feed immediately while less than one full buffer is queued (mpv's
     /// `refill` return from `thread_feed`).
     fn needs_catch_up(st: &WorkerState) -> bool {
         st.mode.is_exclusive()
-            && unsafe {
-                st.client
-                    .GetCurrentPadding()
-                    .map(|p| p < st.buffer_frames)
-                    .unwrap_or(false)
-            }
+            && st
+                .client
+                .get_current_padding()
+                .map(|p| p < st.buffer_frames)
+                .unwrap_or(false)
     }
     /// The feed worker: mpv's audio thread (`wasapi_thread`), ported to a
     /// `std::thread`. Waits on the registered event in slices so shutdown
     /// stays responsive; re-feeds immediately when the exclusive planner
     /// asks for catch-up. COM is MTA-initialized on this thread (balanced
-    /// `CoUninitialize` at the end).
+    /// `deinitialize` at the end).
     /// Apply one queued backend command. Returns `false` when the worker
     /// must exit (Shutdown).
     fn apply_cmd(
@@ -1299,38 +1374,40 @@ mod win32 {
     ) -> bool {
         match cmd {
             super::WorkerCmd::Start => {
-                unsafe {
-                    if let Err(e) = st.client.Start() {
-                        tracing::warn!(target: "engine_audio", "WASAPI Start failed: {e}");
-                    }
+                if let Err(e) = st.client.start_stream() {
+                    tracing::warn!(target: "engine_audio", "WASAPI Start failed: {e}");
                 }
                 *started = true;
                 *paused = false;
+                // Start-apply ack: the box telling "never started" from
+                // "started but quiet" hinges on this line.
+                tracing::debug!(target: "engine_audio", "WASAPI worker: Start applied, streaming live");
                 true
             }
             super::WorkerCmd::SetPause(p) => {
                 *paused = p;
-                unsafe {
-                    if p {
-                        let _ = st.client.Stop();
-                    } else if *started {
-                        // Unpausing a never-started client would start
-                        // callbacks early (same guard as the backend side).
-                        if let Err(e) = st.client.Start() {
-                            tracing::warn!(target: "engine_audio", "WASAPI resume failed: {e}");
-                        }
+                if p {
+                    let _ = st.client.stop_stream();
+                } else if *started {
+                    // Unpausing a never-started client would start
+                    // callbacks early (same guard as the backend side).
+                    if let Err(e) = st.client.start_stream() {
+                        tracing::warn!(target: "engine_audio", "WASAPI resume failed: {e}");
                     }
                 }
+                tracing::debug!(target: "engine_audio", "WASAPI worker: pause={p} applied");
                 true
             }
             super::WorkerCmd::Reset => {
-                unsafe {
-                    let _ = st.client.Stop();
-                    let _ = st.client.Reset();
-                }
+                let _ = st.client.stop_stream();
+                let _ = st.client.reset_stream();
+                tracing::debug!(target: "engine_audio", "WASAPI worker: Reset applied (Stop+Reset)");
                 true
             }
-            super::WorkerCmd::Shutdown => false,
+            super::WorkerCmd::Shutdown => {
+                tracing::debug!(target: "engine_audio", "WASAPI worker: Shutdown received, exiting");
+                false
+            }
         }
     }
 
@@ -1354,21 +1431,50 @@ mod win32 {
     /// backend thread); waits on the registered event in slices so commands
     /// and shutdown stay responsive; re-feeds immediately when the exclusive
     /// planner asks for catch-up. COM is MTA-initialized on this thread
-    /// (balanced `CoUninitialize` at the end).
+    /// (balanced `deinitialize` at the end).
     pub(super) fn feed_worker(st: WorkerState, rx: std::sync::mpsc::Receiver<super::WorkerCmd>) {
         let ownership = match co_init() {
             Ok(o) => o,
-            Err(_) => return,
+            Err(e) => {
+                // Was a silent early return: a worker that never enters its
+                // loop leaves `start()` sends failing with no other trace.
+                tracing::warn!(target: "engine_audio", "WASAPI worker: COM init failed, exiting before feed loop: {e}");
+                return;
+            }
         };
         let mut started = false;
         let mut paused = false;
+        let mut tel = WorkerTelemetry::default();
+        tracing::debug!(target: "engine_audio", "WASAPI worker: feed loop entered, awaiting Start");
         loop {
             if !poll_cmds(&st, &rx, &mut started, &mut paused) {
                 break;
             }
-            let waited = unsafe { WaitForSingleObject(st.event, FEED_WAIT_MS) == WAIT_OBJECT_0 };
+            tel.iterations += 1;
+            // `Ok` = the device signaled (old `WAIT_OBJECT_0`);
+            // `EventTimeout` = the normal 250 ms timeout slice; any other
+            // wait error degrades to the same slice with a debug log, exactly
+            // as non-`WAIT_OBJECT_0` returns did.
+            let waited = match st.event.wait_for_event(FEED_WAIT_MS) {
+                Ok(()) => {
+                    tel.signaled += 1;
+                    true
+                }
+                Err(WasapiError::EventTimeout) => {
+                    tel.quiet_slices += 1;
+                    false
+                }
+                Err(e) => {
+                    tel.quiet_slices += 1;
+                    tracing::debug!(target: "engine_audio", "WASAPI event wait failed: {e}");
+                    false
+                }
+            };
             if !poll_cmds(&st, &rx, &mut started, &mut paused) {
                 break;
+            }
+            if tel.iterations % TELEMETRY_HEARTBEAT_SLICES == 0 {
+                log_heartbeat(&tel, started, paused);
             }
             if !started || paused {
                 // Not delivering: keep the clock fresh, feed nothing.
@@ -1381,23 +1487,59 @@ mod win32 {
                 refresh_played(&st);
                 continue;
             }
-            if !feed_once(&st) {
-                break;
+            match feed_once(&st, &mut tel) {
+                None => {
+                    tracing::warn!(
+                        target: "engine_audio",
+                        feeds = tel.feeds,
+                        frames_filled = tel.frames_filled,
+                        "WASAPI worker: feed error, exiting feed loop (stream silent from here)",
+                    );
+                    break;
+                }
+                Some(_) if tel.feeds == 1 => {
+                    // First-feed proof: the device accepted frames at least
+                    // once (audible flow starts here, barring staging
+                    // silence — see underrun_frames in the heartbeat).
+                    tracing::debug!(
+                        target: "engine_audio",
+                        frames_filled = tel.frames_filled,
+                        "WASAPI worker: first feed committed",
+                    );
+                }
+                Some(_) => {}
             }
-            // Exclusive catch-up: loop without waiting (mpv's `refill`).
+            // Exclusive catch-up: loop without waiting (mpv's `refill`). A
+            // catch-up feed error exits the whole loop, not just the inner
+            // one — re-waiting after a hard device error only spams.
+            let mut feed_fatal = false;
             while needs_catch_up(&st) {
                 if !poll_cmds(&st, &rx, &mut started, &mut paused) {
                     break;
                 }
-                if !feed_once(&st) {
+                if feed_once(&st, &mut tel).is_none() {
+                    tracing::warn!(
+                        target: "engine_audio",
+                        feeds = tel.feeds,
+                        frames_filled = tel.frames_filled,
+                        "WASAPI worker: catch-up feed error, exiting feed loop",
+                    );
+                    feed_fatal = true;
                     break;
                 }
             }
+            if feed_fatal {
+                break;
+            }
         }
-        unsafe {
-            let _ = st.client.Stop();
-            let _ = windows::Win32::Foundation::CloseHandle(st.event);
-        }
+        let _ = st.client.stop_stream();
+        // Final numbers: whatever ended the loop, the totals show whether
+        // this worker ever fed (frames_filled 0 + started true = the box's
+        // flat-meter signature — event quiet or Start never applied).
+        log_heartbeat(&tel, started, paused);
+        tracing::debug!(target: "engine_audio", "WASAPI worker: feed loop exited, stream stopped");
+        // `event: Handle` closes itself on drop (`CloseHandle`); COM balance
+        // below is the only manual teardown left.
         if ownership == super::CoinitOwnership::Owned {
             co_uninit();
         }
@@ -1437,36 +1579,32 @@ mod win32 {
         ));
         // Re-acquire the per-run services from the client for the worker's
         // own lifetime (fresh after any `Reset`, exactly when mpv re-feeds).
-        let worker = unsafe {
-            let render: IAudioRenderClient = match opened.client.GetService() {
+        let worker = {
+            let render = match opened.client.get_audiorenderclient() {
                 Ok(r) => r,
                 Err(e) => {
                     if ownership == super::CoinitOwnership::Owned {
                         co_uninit();
                     }
                     let _ = ready_tx.send(super::WorkerReady {
-                        result: Err(AudioError::Init(format!(
-                            "WASAPI render-client service failed: {e}"
-                        ))),
+                        result: Err(init_err("render-client service", e)),
                     });
                     return;
                 }
             };
-            let clock: IAudioClock = match opened.client.GetService() {
+            let clock = match opened.client.get_audioclock() {
                 Ok(c) => c,
                 Err(e) => {
                     if ownership == super::CoinitOwnership::Owned {
                         co_uninit();
                     }
                     let _ = ready_tx.send(super::WorkerReady {
-                        result: Err(AudioError::Init(format!(
-                            "WASAPI clock service failed: {e}"
-                        ))),
+                        result: Err(init_err("clock service", e)),
                     });
                     return;
                 }
             };
-            let clock_frequency = clock.GetFrequency().unwrap_or(0);
+            let clock_frequency = clock.get_frequency().unwrap_or(0);
             WorkerState {
                 client: opened.client,
                 render,
@@ -1484,11 +1622,9 @@ mod win32 {
             result: Ok((opened.adopted, pump)),
         });
         if sent.is_err() {
-            // Backend vanished during bring-up: unwind everything locally.
-            unsafe {
-                let _ = worker.client.Stop();
-                let _ = windows::Win32::Foundation::CloseHandle(worker.event);
-            }
+            // Backend vanished during bring-up: unwind everything locally
+            // (`Handle` and the COM clients drop themselves).
+            let _ = worker.client.stop_stream();
             if ownership == super::CoinitOwnership::Owned {
                 co_uninit();
             }
@@ -1535,60 +1671,56 @@ mod win32 {
     }
 
     fn enumerate_endpoints() -> Vec<AudioDeviceInfo> {
-        unsafe {
-            let enumerator: IMMDeviceEnumerator =
-                match CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) {
-                    Ok(e) => e,
-                    Err(e) => {
-                        tracing::debug!(
-                            error = %e,
-                            "WASAPI endpoint probe: CoCreateInstance(MMDeviceEnumerator) failed"
-                        );
-                        return Vec::new();
-                    }
-                };
-            let default_id = enumerator
-                .GetDefaultAudioEndpoint(eRender, eConsole)
-                .and_then(|d| d.GetId())
-                .map(|id| take_pwstr(id))
-                .unwrap_or_default();
-            let collection = match enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::debug!(
-                        error = %e,
-                        "WASAPI endpoint probe: EnumAudioEndpoints(eRender, ACTIVE) failed"
-                    );
-                    return Vec::new();
-                }
+        let enumerator = match DeviceEnumerator::new() {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::debug!(
+                    error = %e,
+                    "WASAPI endpoint probe: DeviceEnumerator::new failed"
+                );
+                return Vec::new();
+            }
+        };
+        let default_id = enumerator
+            .get_default_device(&Direction::Render)
+            .and_then(|d| d.get_id())
+            .unwrap_or_default();
+        let collection = match enumerator.get_device_collection(&Direction::Render) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::debug!(
+                    error = %e,
+                    "WASAPI endpoint probe: get_device_collection(Render) failed"
+                );
+                return Vec::new();
+            }
+        };
+        let count = collection.get_nbr_devices().unwrap_or(0);
+        let mut out = Vec::new();
+        for i in 0..count {
+            let device = match collection.get_device_at_index(i) {
+                Ok(d) => d,
+                Err(_) => continue,
             };
-            let count = collection.GetCount().unwrap_or(0);
-            let mut out = Vec::new();
-            for i in 0..count {
-                let device = match collection.Item(i) {
-                    Ok(d) => d,
-                    Err(_) => continue,
-                };
-                let id = device.GetId().map(|p| take_pwstr(p)).unwrap_or_default();
-                if id.is_empty() {
-                    continue;
-                }
-                out.push(AudioDeviceInfo {
-                    is_default: id == default_id,
-                    name: id.clone(),
-                    id,
-                });
+            let id = device.get_id().unwrap_or_default();
+            if id.is_empty() {
+                continue;
             }
-            if !out.is_empty() && !out.iter().any(|d| d.is_default) {
-                out[0].is_default = true;
-            }
-            tracing::debug!(
-                endpoints = out.len(),
-                has_default = out.iter().any(|d| d.is_default),
-                "WASAPI endpoint probe done"
-            );
-            out
+            out.push(AudioDeviceInfo {
+                is_default: id == default_id,
+                name: id.clone(),
+                id,
+            });
         }
+        if !out.is_empty() && !out.iter().any(|d| d.is_default) {
+            out[0].is_default = true;
+        }
+        tracing::debug!(
+            endpoints = out.len(),
+            has_default = out.iter().any(|d| d.is_default),
+            "WASAPI endpoint probe done"
+        );
+        out
     }
 }
 
@@ -1613,9 +1745,10 @@ pub struct WasapiBackend {
     paused: bool,
     pump: Option<Arc<PumpState>>,
     /// Feed-worker handle (Windows only). The worker owns every COM object
-    /// and `HANDLE` — windows-rs 0.62 types are `!Send`, so handles can never
-    /// live here; only the command sender + join handle cross the thread
-    /// boundary, which is what keeps this backend `Send`.
+    /// and the event `Handle` — the `wasapi`-crate wrappers hold the raw
+    /// `!Send` COM pointers, so none can ever live here; only the command
+    /// sender + join handle cross the thread boundary, which is what keeps
+    /// this backend `Send`.
     #[cfg(windows)]
     worker: Option<WorkerCtl>,
 }
@@ -1692,11 +1825,41 @@ impl WasapiBackend {
     #[cfg(windows)]
     fn teardown_worker(&mut self) {
         if let Some(ctl) = self.worker.take() {
-            // Best effort: a dead worker must not fail teardown.
-            let _ = ctl.tx.send(WorkerCmd::Shutdown);
+            // Best effort: a dead worker must not fail teardown, but a dead
+            // worker is always worth a warn (it means an earlier feed error
+            // already ended the stream — see the worker's exit lines).
+            if ctl.join.is_finished() {
+                tracing::debug!(target: "engine_audio", "WASAPI teardown: worker already exited");
+            }
+            if ctl.tx.send(WorkerCmd::Shutdown).is_err() {
+                tracing::warn!(target: "engine_audio", "WASAPI teardown: worker gone, Shutdown send failed");
+            }
             // Bounded in practice: the worker only blocks in 250 ms wait
             // slices (`FEED_WAIT_MS`), polling commands between wakes.
-            let _ = ctl.join.join();
+            match ctl.join.join() {
+                Ok(()) => {}
+                Err(_) => {
+                    tracing::warn!(target: "engine_audio", "WASAPI teardown: worker thread panicked");
+                }
+            }
+        }
+    }
+
+    /// Send one command to the feed worker, failing loudly when the worker
+    /// is gone. Previously every send site used `let _`, so a dead worker
+    /// meant silently-flat audio (live session, flat meter, no logs). The
+    /// trait's `start`/`reset` return `()` and cannot propagate the failure,
+    /// so a warn is the loud channel there; `set_pause` keeps returning
+    /// `Ok` (pause-emulation paths must not break) and warns the same way.
+    #[cfg(windows)]
+    fn send_cmd(&self, ctx: &str, cmd: WorkerCmd) {
+        if let Some(w) = self.worker.as_ref() {
+            if w.join.is_finished() {
+                tracing::warn!(target: "engine_audio", "WASAPI {ctx}: worker thread already exited, audio will stay silent");
+            }
+            if w.tx.send(cmd).is_err() {
+                tracing::warn!(target: "engine_audio", "WASAPI {ctx}: worker gone (command send failed), audio will stay silent");
+            }
         }
     }
 
@@ -1727,6 +1890,7 @@ impl WasapiBackend {
                 self.adopted = Some(adopted);
                 self.pump = Some(pump);
                 self.worker = Some(WorkerCtl { tx: cmd_tx, join });
+                tracing::debug!(target: "engine_audio", "WASAPI init: adopted {adopted}, worker live");
                 Ok(adopted)
             }
             Err(e) => {
@@ -1782,12 +1946,10 @@ impl AudioBackend for WasapiBackend {
 
     fn reset(&mut self) {
         // mpv `thread_reset`: the device does Stop + Reset while staging +
-        // counters clear synchronously here. The command is best effort — a
-        // dead device must not fail a seek.
+        // counters clear synchronously here. A dead device must not fail a
+        // seek, but it must not die quietly either (see `send_cmd`).
         #[cfg(windows)]
-        if let Some(w) = self.worker.as_ref() {
-            let _ = w.tx.send(WorkerCmd::Reset);
-        }
+        self.send_cmd("reset", WorkerCmd::Reset);
         if let Some(p) = self.pump.as_ref() {
             if let Ok(mut s) = p.lock() {
                 s.clear();
@@ -1804,11 +1966,10 @@ impl AudioBackend for WasapiBackend {
         // Direct hardware pause (mpv `thread_pause/unpause`); best effort —
         // the local flag is authoritative for `get_state`, the device
         // follows on the next worker poll. Never fails: push backends may
-        // emulate pause via `reset`, and a dead worker must not fail UI.
+        // emulate pause via `reset`, and a dead worker must not fail UI —
+        // but it warns loudly via `send_cmd` instead of `let _` silence.
         #[cfg(windows)]
-        if let Some(w) = self.worker.as_ref() {
-            let _ = w.tx.send(WorkerCmd::SetPause(paused));
-        }
+        self.send_cmd("set_pause", WorkerCmd::SetPause(paused));
         Ok(())
     }
 
@@ -1816,11 +1977,11 @@ impl AudioBackend for WasapiBackend {
         self.playing = true;
         // The worker applies `IAudioClient::Start` on its next poll and
         // begins feeding staged audio (mpv `thread_resume` without the
-        // reset, which the caller pairs with seeks explicitly).
+        // reset, which the caller pairs with seeks explicitly). The trait
+        // returns `()`, so a dead worker cannot fail here — `send_cmd`
+        // warns instead of dropping the command into the void.
         #[cfg(windows)]
-        if let Some(w) = self.worker.as_ref() {
-            let _ = w.tx.send(WorkerCmd::Start);
-        }
+        self.send_cmd("start", WorkerCmd::Start);
     }
 
     fn write(&mut self, frame: &AudioFrame) -> Result<(), AudioError> {
