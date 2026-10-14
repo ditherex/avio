@@ -7,10 +7,10 @@ use engine_core::{PlaybackState, PropertyValue};
 use once_cell::sync::Lazy;
 
 use crate::context::EngineCtx;
+use crate::load::should_auto_advance;
 use crate::support::CREATE_ERROR;
 use crate::EngineBackend;
 use crate::engine_backend_t;
-use crate::should_auto_advance;
 use crate::{EngineEvent, EngineEventData};
 use crate::{FileLoadedData, PropertyChangedData, VideoReconfigData};
 use crate::{AsyncReplyData, GetPropertyReplyData, HookData, LogMessageData};
