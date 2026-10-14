@@ -29,6 +29,9 @@ windows       = { workspace = true, optional = true, features = [
     "Win32_Graphics_Direct3D12",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
+    # Foundation holds RECT for the converter dest-rect setters
+    # (VideoProcessorSetStreamDestRect); no new crate, one flag.
+    "Win32_Foundation",
 ] }
 gpu-allocator = { workspace = true, optional = true }
 

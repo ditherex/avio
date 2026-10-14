@@ -194,8 +194,14 @@ impl DxgiSwapchain {
     }
 
     /// Blit one imported D3D11 frame to the backbuffer and present (Pixel-2
-    /// tail): `GetBuffer(0)` → `converter.blt(...)` → drop backbuffer →
-    /// `present(sync_interval)`.
+    /// tail): `GetBuffer(0)` → `converter.blt(..., dest_rect)` → drop
+    /// backbuffer → `present(sync_interval)`.
+    ///
+    /// `dest_rect` is the DAR-correct content rect in backbuffer pixels
+    /// (`converter::DestRect`, from `engine_decode::fit_content_rect`);
+    /// passed straight through to `blt`, which applies it per Blt via the
+    /// stream dest rect (bars stay background-colored per the converter's
+    /// bars policy). When it equals the backbuffer the Blt is full-frame.
     ///
     /// The backbuffer wrapper lives only inside this call, so mpv's
     /// no-live-backbuffer-at-resize invariant (`context.c:157-160`) holds by
@@ -210,6 +216,7 @@ impl DxgiSwapchain {
         converter: &super::converter::VideoConverter,
         frame: &super::frame::D3dFrame,
         sync_interval: u32,
+        dest_rect: super::converter::DestRect,
     ) -> Result<(), GpuD3dError> {
         use windows::core::Interface as _;
         use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
@@ -226,7 +233,7 @@ impl DxgiSwapchain {
         let backbuffer_ptr = backbuffer.as_raw();
         // SAFETY: `backbuffer_ptr` is a live texture on the shared device
         // (`blt` contract); null is a clean error inside `blt`.
-        unsafe { converter.blt(device, frame, backbuffer_ptr) }.map_err(|e| {
+        unsafe { converter.blt(device, frame, backbuffer_ptr, dest_rect) }.map_err(|e| {
             GpuD3dError::Swapchain {
                 hresult: crate::E_FAIL,
                 msg: format!("present_frame: converter blt failed: {e}"),
@@ -245,8 +252,9 @@ impl DxgiSwapchain {
         converter: &super::converter::VideoConverter,
         frame: &super::frame::D3dFrame,
         sync_interval: u32,
+        dest_rect: super::converter::DestRect,
     ) -> Result<(), GpuD3dError> {
-        let _ = (self, device, converter, frame, sync_interval);
+        let _ = (self, device, converter, frame, sync_interval, dest_rect);
         Err(GpuD3dError::NotBuilt)
     }
 

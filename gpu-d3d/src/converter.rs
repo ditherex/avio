@@ -73,6 +73,83 @@ fn hr_to_u32(hr: i32) -> u32 {
     hr as u32
 }
 
+// ── Destination rectangle (DAR fit) ──────────────────────────────────────────
+//
+// The DAR-correct content rect the FFI present path computes per frame via
+// `engine_decode::fit_content_rect` (mpv `aspect.c` fit, never crop, never
+// stretch). Pixel unit is backbuffer pixels; `(x0, y0, x1, y1)` with the
+// `x1`/`y1` edges exclusive, same convention as `fit_content_rect`.
+//
+// Policy: the video processor scales the full input frame into this rect
+// (`VideoProcessorSetStreamDestRect`, stream 0, set per `blt`). Everything
+// outside the rect is filled with the output background color (opaque black,
+// set once at creation) — bars present as clear-colored, never as stale
+// backbuffer contents, and no CPU clear pass or extra RTV work is needed.
+// The rect path is format-agnostic (`docs/38` P010 note): it touches only
+// stream/output state, never the NV12/P010 input-view selection.
+//
+// Oracle boundary: mpv sets a *source* rect (`vf_d3d11vpp.c:386`, full-frame
+// `params.w/h` — libavcodec cannot crop left/top with hwaccel) and NO dest
+// rect exists anywhere under `mpv/video/`. The dest-rect setters below are
+// therefore an avio extension past the oracle: every extrapolated line is
+// marked BOX-GATED and must be measured on the Windows box before any
+// on-screen claim (`docs/20` rule). When the rect equals the backbuffer the
+// extension is a no-op by construction (dest-rect stream state disabled,
+// background fully covered), so full-frame behavior is byte-identical —
+// pinned by the headless goldens in `tests` below.
+//
+
+/// Destination (content) rectangle in backbuffer pixels: `(x0, y0, x1, y1)`,
+/// `x1`/`y1` exclusive. Produced by `engine_decode::fit_content_rect`.
+pub type DestRect = (u32, u32, u32, u32);
+
+/// True when `rect` covers the whole `out_w`×`out_h` backbuffer: the `blt`
+/// then takes the legacy full-frame path (dest-rect stream state explicitly
+/// disabled — the processor default — so output is byte-identical to the
+/// pre-dest-rect behavior). Zero backbuffer extents floor to 1, matching
+/// `fit_content_rect`'s clamp.
+pub fn dest_rect_is_full_frame(rect: DestRect, out_w: u32, out_h: u32) -> bool {
+    rect == (0, 0, out_w.max(1), out_h.max(1))
+}
+
+/// Validate + normalize `rect` against the `out_w`×`out_h` backbuffer for the
+/// video processor: orders swapped corners, then requires a non-empty rect
+/// fully inside the backbuffer. `Err` is fail-closed input for `blt` (clean
+/// error, never a stretched or out-of-bounds Blt — the module's geometry
+/// policy). `fit_content_rect` output always validates; anything else is a
+/// caller bug.
+pub fn normalize_dest_rect(
+    rect: DestRect,
+    out_w: u32,
+    out_h: u32,
+) -> Result<DestRect, &'static str> {
+    let (ow, oh) = (out_w.max(1), out_h.max(1));
+    let (x0, y0, x1, y1) = rect;
+    let (l, r) = (x0.min(x1), x0.max(x1));
+    let (t, b) = (y0.min(y1), y0.max(y1));
+    if l >= r || t >= b {
+        return Err("dest rect is empty (left >= right or top >= bottom)");
+    }
+    if r > ow || b > oh {
+        return Err("dest rect extends outside the backbuffer");
+    }
+    Ok((l, t, r, b))
+}
+
+/// Convert a validated [`DestRect`] to the `RECT` the video-processor dest
+/// setters take. Values are `i32` by API shape; validation above bounds them
+/// by the backbuffer (legal dims never approach `i32::MAX`), so the casts
+/// cannot overflow for any rect `blt` accepts.
+#[cfg(all(target_os = "windows", feature = "d3d11"))]
+fn dest_rect_to_win_rect(rect: DestRect) -> windows::Win32::Foundation::RECT {
+    windows::Win32::Foundation::RECT {
+        left: rect.0 as i32,
+        top: rect.1 as i32,
+        right: rect.2 as i32,
+        bottom: rect.3 as i32,
+    }
+}
+
 /// Functional Win8+ probe for `engine_create(D3D11)`.
 ///
 /// QIs `ID3D11VideoDevice` off the shared device and `ID3D11VideoContext` off
@@ -182,7 +259,10 @@ impl VideoConverter {
     /// enumerator for the geometry (mpv `:279-287`) → processor at rate
     /// index 0 → `AutoProcessingMode(FALSE)` (mpv `:390-393` — stops
     /// drivers from second-guessing the conversion) → explicit progressive
-    /// frame format + NORMAL output rate.
+    /// frame format + NORMAL output rate → opaque-black output background
+    /// (BOX-GATED extrapolation: no mpv oracle — mpv sets no dest rect, so
+    /// it never needs a bar color; fills the pillarbox/letterbox area the
+    /// per-`blt` dest rect leaves uncovered).
     pub fn create(
         device: &D3dDevice,
         in_w: u32,
@@ -192,7 +272,8 @@ impl VideoConverter {
     ) -> Result<Self, GpuD3dError> {
         use windows::core::Interface;
         use windows::Win32::Graphics::Direct3D11::{
-            ID3D11VideoContext, ID3D11VideoDevice, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            ID3D11VideoContext, ID3D11VideoDevice, D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0,
+            D3D11_VIDEO_COLOR_RGBA, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_RATE_NORMAL,
             D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
         };
@@ -286,6 +367,26 @@ impl VideoConverter {
                 false,
                 None,
             );
+            // BOX-GATED extrapolation (no mpv oracle — see the dest-rect
+            // policy note above): opaque-black output background so the bars
+            // outside the per-`blt` dest rect present as clear-colored, never
+            // stale backbuffer contents. `ycbcr = false` selects the RGBA
+            // member; the backbuffer is BGRA8, so black is (0,0,0,1). Full-
+            // frame Blts cover the whole output, so this changes nothing
+            // when the dest rect equals the backbuffer. Void setter, no
+            // failure mode; union construction only writes (never reads) the
+            // inactive member, which is safe.
+            let bg = D3D11_VIDEO_COLOR {
+                Anonymous: D3D11_VIDEO_COLOR_0 {
+                    RGBA: D3D11_VIDEO_COLOR_RGBA {
+                        R: 0.0,
+                        G: 0.0,
+                        B: 0.0,
+                        A: 1.0,
+                    },
+                },
+            };
+            video_ctx.VideoProcessorSetOutputBackgroundColor(&processor, false, &bg);
         }
 
         Ok(Self {
@@ -322,10 +423,22 @@ impl VideoConverter {
     /// no past/future refs (mpv `:621-622`). Both views drop at scope end
     /// (mpv's `cleanup` parity).
     ///
+    /// `dest_rect` is the DAR-correct content rect in backbuffer pixels
+    /// (`engine_decode::fit_content_rect`, threaded in by the FFI present
+    /// path). It is applied per Blt via `VideoProcessorSetStreamDestRect`
+    /// on stream 0 — BOX-GATED extrapolation, no mpv oracle (mpv sets only
+    /// a source rect, `vf_d3d11vpp.c:386`; no dest rect exists under
+    /// `mpv/video/`). The source rect stays default (full input frame): the
+    /// input slice is always exactly the converter's input geometry
+    /// (checked below), so there is nothing to crop. When `dest_rect`
+    /// equals the backbuffer the dest-rect state is explicitly disabled —
+    /// the processor default — so the Blt sees identical stream state as
+    /// the pre-dest-rect path (byte-identical full-frame behavior, pinned
+    /// by the headless goldens below). An invalid rect (empty or outside
+    /// the backbuffer) is a clean error, never a stretched frame.
+    ///
     /// Fail-closed: geometry mismatch (input or backbuffer) is a clean error
-    /// telling the caller to recreate — never a stretched frame. No
-    /// source/dest rects are set, so conversion is full-frame; the 1088-row
-    /// crop rects ride with the crop-getter follow-up, not this call.
+    /// telling the caller to recreate — never a stretched frame.
     ///
     /// # Safety
     ///
@@ -337,6 +450,7 @@ impl VideoConverter {
         device: &D3dDevice,
         frame: &D3dFrame,
         backbuffer: *mut std::ffi::c_void,
+        dest_rect: DestRect,
     ) -> Result<(), GpuD3dError> {
         use windows::core::Interface;
         use windows::Win32::Graphics::Direct3D11::{
@@ -486,6 +600,31 @@ impl VideoConverter {
             msg: "CreateVideoProcessorOutputView succeeded but returned no view".into(),
         })?;
 
+        // Dest rect (DAR fit): validated + normalised here so the setter
+        // below can never see an empty or out-of-bounds rect. `None` is the
+        // full-frame path — dest-rect state explicitly disabled, the
+        // processor default, hence byte-identical to the pre-dest-rect Blt.
+        // BOX-GATED: mpv has no dest-rect call to port (source rect only,
+        // `vf_d3d11vpp.c:386`); measure on the box before any on-screen
+        // claim. Format-agnostic by construction: stream/output state only,
+        // independent of the NV12/P010 input-view selection above.
+        let dest = if dest_rect_is_full_frame(dest_rect, self.out_width, self.out_height) {
+            None
+        } else {
+            Some(
+                normalize_dest_rect(dest_rect, self.out_width, self.out_height).map_err(|why| {
+                    GpuD3dError::DeviceCreate {
+                        hresult: crate::E_INVALIDARG,
+                        msg: format!(
+                            "converter: dest rect {dest_rect:?} invalid for \
+                             {}x{} backbuffer ({why}) — refusing stretched blt",
+                            self.out_width, self.out_height,
+                        ),
+                    }
+                })?,
+            )
+        };
+
         // mpv `:621-622`: single enabled stream, `OutputIndex = 0`,
         // frame counter, no past/future refs (progressive H.264).
         let seq = self.frame_seq.fetch_add(1, Ordering::Relaxed);
@@ -496,6 +635,31 @@ impl VideoConverter {
         stream.PastFrames = 0;
         stream.FutureFrames = 0;
         stream.pInputSurface = std::mem::ManuallyDrop::new(Some(in_view));
+        // Dest-rect stream state is set per Blt (not at creation): the rect
+        // can change per frame without a converter rebuild, so every Blt
+        // must be self-describing. Void setters, no failure mode; under the
+        // device lock with the Blt below. `None` (full-frame) re-asserts
+        // disabled — a no-op against the processor default, which is what
+        // keeps the full-frame path byte-identical.
+        // SAFETY: `processor` is live; the `RECT` (if any) is a local fully
+        // initialised before the call and only borrowed for it.
+        match dest {
+            Some(r) => {
+                let win_rect = dest_rect_to_win_rect(r);
+                unsafe {
+                    self.video_ctx.VideoProcessorSetStreamDestRect(
+                        &self.processor,
+                        0,
+                        true,
+                        Some(&win_rect),
+                    )
+                };
+            }
+            None => unsafe {
+                self.video_ctx
+                    .VideoProcessorSetStreamDestRect(&self.processor, 0, false, None)
+            },
+        }
         // SAFETY: `processor`/`out_view` live; `stream` borrows the input
         // view above; the device lock serialises this against decode-thread
         // context use. `VideoProcessorBlt` takes a slice, count implicit
@@ -544,6 +708,7 @@ impl VideoConverter {
         _device: &D3dDevice,
         _frame: &D3dFrame,
         _backbuffer: *mut std::ffi::c_void,
+        _dest_rect: DestRect,
     ) -> Result<(), GpuD3dError> {
         Err(GpuD3dError::NotBuilt)
     }
@@ -570,5 +735,102 @@ mod tests {
     fn content_desc_floors_zero_extents() {
         assert_eq!(super::clamp_extent(0), 1);
         assert_eq!(super::clamp_extent(1920), 1920);
+    }
+
+    // ── Dest-rect geometry (headless, runs on every config) ──────────────
+    //
+    // These pin the pure decision logic the real `blt` applies before
+    // touching the video processor: which rects take the legacy full-frame
+    // path (dest-rect state disabled → byte-identical output) and which
+    // enable the dest rect, plus the fail-closed validation. Vectors mirror
+    // `engine_decode::fit_content_rect` outputs (the sole producer) without
+    // depending on that crate — this crate's contract is rect-in/geometry-
+    // out, whatever computed the rect.
+
+    use super::{dest_rect_is_full_frame, normalize_dest_rect};
+
+    /// Pillarbox: square 1080x1080 content in a 1280x720 backbuffer (the
+    /// box symptom file) fits to `(280, 0, 1000, 720)` — 720x720 centred,
+    /// 280px bars left/right. Must enable the dest path and survive
+    /// normalisation unchanged.
+    #[test]
+    fn dest_rect_pillarbox_vector() {
+        let rect = (280, 0, 1000, 720);
+        assert!(!dest_rect_is_full_frame(rect, 1280, 720));
+        assert_eq!(normalize_dest_rect(rect, 1280, 720), Ok(rect));
+    }
+
+    /// Letterbox: 1920x1080 content in a 640x480 backbuffer fits to
+    /// `(0, 60, 640, 420)` — full width, bars top/bottom. Must enable the
+    /// dest path and survive normalisation unchanged.
+    #[test]
+    fn dest_rect_letterbox_vector() {
+        let rect = (0, 60, 640, 420);
+        assert!(!dest_rect_is_full_frame(rect, 640, 480));
+        assert_eq!(normalize_dest_rect(rect, 640, 480), Ok(rect));
+    }
+
+    /// Identity goldens: a rect equal to the backbuffer disables the dest
+    /// path (legacy full-frame Blt, byte-identical). Any off-by-one here
+    /// would stretch 1:1 content or skip the rect for DAR content, so the
+    /// exact tuples are pinned.
+    #[test]
+    fn dest_rect_identity_disables_dest_path() {
+        assert!(dest_rect_is_full_frame((0, 0, 1280, 720), 1280, 720));
+        assert!(dest_rect_is_full_frame((0, 0, 1920, 1080), 1920, 1080));
+        assert!(dest_rect_is_full_frame((0, 0, 1080, 1080), 1080, 1080));
+        // Zero backbuffer extents floor to 1x1 (fit_content_rect clamp
+        // parity): the 1x1 rect is full-frame there.
+        assert!(dest_rect_is_full_frame((0, 0, 1, 1), 0, 0));
+        // A single bar pixel anywhere enables the dest path.
+        assert!(!dest_rect_is_full_frame((1, 0, 1280, 720), 1280, 720));
+        assert!(!dest_rect_is_full_frame((0, 0, 1279, 720), 1280, 720));
+        assert!(!dest_rect_is_full_frame((0, 1, 1280, 720), 1280, 720));
+        assert!(!dest_rect_is_full_frame((0, 0, 1280, 719), 1280, 720));
+    }
+
+    /// 1:1-unchanged goldens: normalisation is the identity for every rect
+    /// `fit_content_rect` can produce (full-frame included), so the
+    /// `VideoProcessorSetStreamDestRect` call sees exactly the computed fit
+    /// — no silently shifted bars.
+    #[test]
+    fn dest_rect_normalize_is_identity_for_legal_rects() {
+        assert_eq!(
+            normalize_dest_rect((0, 0, 1280, 720), 1280, 720),
+            Ok((0, 0, 1280, 720))
+        );
+        assert_eq!(
+            normalize_dest_rect((280, 0, 1000, 720), 1280, 720),
+            Ok((280, 0, 1000, 720))
+        );
+        assert_eq!(
+            normalize_dest_rect((0, 60, 640, 420), 640, 480),
+            Ok((0, 60, 640, 420))
+        );
+        // Odd-remainder centring (floor halves, extra pixel bottom/right)
+        // passes through untouched.
+        assert_eq!(
+            normalize_dest_rect((240, 0, 1680, 1080), 1920, 1080),
+            Ok((240, 0, 1680, 1080))
+        );
+    }
+
+    /// Fail-closed goldens: empty or out-of-bounds rects never reach the
+    /// processor — `blt` turns these into clean errors, never a stretched
+    /// or out-of-bounds Blt.
+    #[test]
+    fn dest_rect_invalid_rects_rejected() {
+        // Empty: zero width / zero height.
+        assert!(normalize_dest_rect((100, 100, 100, 100), 1280, 720).is_err());
+        assert!(normalize_dest_rect((0, 0, 1280, 0), 1280, 720).is_err());
+        // Outside the backbuffer on any edge.
+        assert!(normalize_dest_rect((0, 0, 1281, 720), 1280, 720).is_err());
+        assert!(normalize_dest_rect((0, 0, 1280, 721), 1280, 720).is_err());
+        // Swapped corners normalise (order, don't reject): a transposed
+        // producer still presents the intended rect.
+        assert_eq!(
+            normalize_dest_rect((1000, 720, 280, 0), 1280, 720),
+            Ok((280, 0, 1000, 720))
+        );
     }
 }
