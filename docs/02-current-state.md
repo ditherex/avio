@@ -520,3 +520,9 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     tangle this wave — repaired mid-flight, no loss). `docs/README.md`
     index was found clobbered to 2 lines; rebuilt complete with all rows.
     Only `main` remains.
+51. WASAPI guest-mode proven on iron (Windows box): winit-owned STA thread
+    detected (`continuing as guest`), 1 endpoint + default visible,
+    `backend="wasapi"` wired, single negotiation
+    (`requested=2ch/FloatPlanar @ 44100Hz adopted=2ch/Float @ 48000Hz`, no
+    re-init storm) on a real AAC file. Audible proof + 40 ms assert still
+    need ears (W-2/W-3).
