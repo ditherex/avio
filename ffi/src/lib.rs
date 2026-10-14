@@ -42,11 +42,19 @@ use engine_core::{
 use engine_core::{unavailable_placeholder, AsyncOp, AsyncRequest, AsyncRequestTable};
 
 mod context;
+mod frame;
 mod playback;
+mod support;
 
 pub use context::EngineCtx;
+pub use frame::EngineFrame;
+pub(crate) use frame::RecycleHandle;
 #[cfg(feature = "libplacebo")]
 pub(crate) use context::RenderPipelineHandle;
+pub(crate) use support::{
+    CREATE_ERROR, ffi_guard, format_osd_speed, format_osd_time, malloc_cstring, parse_flag,
+    redact_url, stringify_double,
+};
 
 use playback::PlaybackSession;
 
@@ -94,174 +102,6 @@ pub enum EngineBackend {
 pub type engine_backend_t = EngineBackend;
 
 
-// ── ABI 0.6 string helpers ───────────────────────────────────────────────────
-
-/// Decimal stringify for double-typed properties (mpv `M_PROPERTY_GET_STRING`
-/// analog). Integral values render without a fraction (`75`, not `75.000`);
-/// the rest use Rust's shortest round-trip (`5.5`). Exact mpv `%.3f`
-/// time-pos parity is deferred to the hardware-gated steps (plan 12 §2.8).
-fn stringify_double(v: f64) -> String {
-    if v.is_finite() && v.fract() == 0.0 && v.abs() < 9e15 {
-        format!("{}", v as i64)
-    } else {
-        format!("{v}")
-    }
-}
-
-/// Display time as `H:MM:SS` (mpv `mp_format_time(time, false)` —
-/// `common/common.c:92-94` via `pretty_print_time`, `options/m_option.c:2905`).
-/// Hours are unpadded past 2 digits (`%02lld` prints the full value, so a
-/// 100 h file renders `100:00:00`); minutes/seconds are zero-padded; negatives
-/// carry a leading `-` (mpv `sign` handling); non-finite input renders
-/// `"unknown"` (mpv `MP_NOPTS_VALUE` → `"unknown"`).
-fn format_osd_time(seconds: f64) -> String {
-    if !seconds.is_finite() {
-        return "unknown".to_owned();
-    }
-    let sign = if seconds < 0.0 { "-" } else { "" };
-    // mpv truncates toward zero (`long long itime = time`); fractions are
-    // dropped for the no-fractions form (5.9 s → `00:00:05`, not `:06`).
-    let itime = seconds.abs() as i64;
-    let h = itime / 3600;
-    let m = (itime % 3600) / 60;
-    let s = itime % 60;
-    format!("{sign}{h:02}:{m:02}:{s:02}")
-}
-
-/// Display a speed multiplier with mpv `pretty_print_double` semantics
-/// (`%.4f`, trailing zeros + dot trimmed — `common/common.c`
-/// `mp_format_double(precision 4, trim)`).
-fn format_osd_speed(v: f64) -> String {
-    let s = format!("{v:.4}");
-    s.trim_end_matches('0').trim_end_matches('.').to_owned()
-}
-
-/// Parse a flag string (mpv `mp_parse_yes_no`, `options/m_option.c`):
-/// `yes/no/true/false/1/0`, ASCII case-insensitive, surrounding whitespace
-/// ignored. `None` on any other input.
-fn parse_flag(s: &str) -> Option<bool> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "yes" | "true" | "1" => Some(true),
-        "no" | "false" | "0" => Some(false),
-        _ => None,
-    }
-}
-
-/// Allocate a NUL-terminated copy of `s` with `libc::malloc` (mpv
-/// `mpv_get_property_string` contract: the caller frees it with
-/// `engine_free`). Returns null on OOM. Never Rust-allocates across the ABI
-/// (`CString::into_raw` would pair the wrong allocator with `free`).
-/// Redact a path/URL for log text (S12b security rule, applied to the
-/// S12a producers early): plain file paths pass through untouched; anything
-/// with a `scheme://` shape reduces to `scheme://host` — no userinfo, no
-/// path/query/fragment (credentials live in exactly those parts). The port,
-/// when present, survives as part of the host.
-fn redact_url(path: &str) -> String {
-    let Some(sep) = path.find("://") else {
-        return path.to_owned();
-    };
-    let (scheme, rest) = path.split_at(sep);
-    let after = &rest[3..];
-    let host_end = after.find(['/', '?', '#']).unwrap_or(after.len());
-    let authority = &after[..host_end];
-    let host = authority.rsplit('@').next().unwrap_or(authority);
-    format!("{scheme}://{host}")
-}
-
-fn malloc_cstring(s: &str) -> *mut c_char {
-    let bytes = s.as_bytes();
-    // SAFETY: `bytes.len() + 1` bytes are malloc'd and fully initialised
-    // (payload + NUL) before the pointer escapes.
-    unsafe {
-        let ptr = libc::malloc(bytes.len() + 1) as *mut u8;
-        if ptr.is_null() {
-            return std::ptr::null_mut();
-        }
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
-        *ptr.add(bytes.len()) = 0;
-        ptr as *mut c_char
-    }
-}
-
-// ── Opaque frame handle ──────────────────────────────────────────────────────
-
-/// Opaque handle to a presentable GPU texture returned by `engine_acquire_frame`.
-///
-/// The frame owns a reference on the render pipeline's output texture. When it
-/// is dropped — via `engine_release_frame`, or at session shutdown — the frame
-/// is returned over the recycle channel so the render thread can free the GPU
-/// resources on the thread that owns them.
-pub struct EngineFrame {
-    /// Raw native texture handle (VkImage / ID3D12Resource* / MTLTexture*).
-    native_handle: *mut c_void,
-    /// Width / height of the frame.
-    width: u32,
-    height: u32,
-    /// PTS in seconds.
-    pts_seconds: f64,
-    /// D3D11VA array slice (`AVFrame.data[1]`), 0 unless the frame carries a
-    /// D3D11 payload. Read by `engine_d3d11_present_frame` (input-view
-    /// slice) and exposed via `engine_frame_subresource`.
-    subresource: u32,
-    /// `DXGI_FORMAT` read from `GetDesc` at import, 0 unless D3D11.
-    dxgi_format: u32,
-    /// Source colour metadata (`AVCOL_*` values from the bitstream, cloned
-    /// from the decoded frame). Read via the `engine_frame_color_*` getters.
-    /// `AVCOL_*_UNSPECIFIED` (2) when the bitstream named no value.
-    color_primaries: c_int,
-    color_trc: c_int,
-    colorspace: c_int,
-    color_range: c_int,
-    /// Visible crop insets (`AVFrame.crop_*`), cloned from the decoded frame
-    /// through the render queue. Read via the `engine_frame_crop_*` getters.
-    /// All zero means the full frame is visible.
-    crop_left: u32,
-    crop_top: u32,
-    crop_right: u32,
-    crop_bottom: u32,
-    /// Clockwise display rotation in degrees (`0..360`, from displaymatrix
-    /// side data). Read via `engine_frame_rotation_degrees`.
-    rotation_degrees: c_int,
-    /// Vertical display flip (negative displaymatrix determinant, 0/1).
-    /// Read via `engine_frame_flip_vertical`.
-    flip_vertical: c_int,
-    /// Sample aspect ratio as a reduced pair (`AVFrame.sample_aspect_ratio`
-    /// via the render queue; `0/0` = unspecified, present at container dims).
-    ///
-    /// Opaque-to-C today: no `engine_frame_sar_*` getters exist (new externs
-    /// are an ABI-coordinator decision, so a getter follow-up adds only the
-    /// externs, never a struct reshape — `check-header` stays green either
-    /// way). The D3D11 present tail reads SAR off the queued `OutputFrame`,
-    /// not these fields.
-    ///
-    /// `allow(dead_code)`: written at acquire, read by no extern yet — same
-    /// convention as the `d3d12_device` slot. Remove when the getters land.
-    #[allow(dead_code)]
-    sar_num: c_int,
-    /// Vertical SAR component (see [`EngineFrame::sar_num`]).
-    #[allow(dead_code)]
-    sar_den: c_int,
-    /// Recycle plumbing: sends the backing frame back to the render thread.
-    recycle: RecycleHandle,
-}
-
-/// Transport used by [`EngineFrame::drop`] to return a frame to the render
-/// thread (mirrors `engine_release_frame`).
-struct RecycleHandle {
-    tx: Sender<playback::OutputFrame>,
-    frame: Option<playback::OutputFrame>,
-}
-
-impl Drop for EngineFrame {
-    fn drop(&mut self) {
-        if let Some(frame) = self.recycle.frame.take() {
-            // Best-effort: if the session is already shut down the channel is
-            // disconnected and the frame is freed here (caller violated the
-            // release-before-destroy contract).
-            let _ = self.recycle.tx.send(frame);
-        }
-    }
-}
 
 // ── C event struct ───────────────────────────────────────────────────────────
 
@@ -646,46 +486,6 @@ struct PendingHook {
 }
 
 // ── engine_create / engine_destroy ───────────────────────────────────────────
-
-/// Creation-time failure text backing `engine_last_error(NULL)`.
-///
-/// `engine_create` promises a diagnostic on NULL return but there is no ctx
-/// to hang it on, so failures store their message here. Read by the NULL arm
-/// of `engine_last_error`; overwritten by the next failed create.
-static CREATE_ERROR: Lazy<Mutex<Option<CString>>> = Lazy::new(|| Mutex::new(None));
-
-// ── FFI panic contract ───────────────────────────────────────────────────────
-// Since Rust 1.81 a panic that escapes an `extern "C"` frame aborts the host,
-// so every extern fn below runs its body inside [`ffi_guard`]. A caught panic
-// maps to the fn's documented error fallback plus a diagnostic readable via
-// `engine_last_error` (or `engine_last_error(NULL)` when no ctx exists, e.g.
-// `engine_create`). Never set `panic = "abort"`: abort would void this
-// contract (review finding TODO NEXT-1).
-
-/// Diagnostic recorded when a panic reaches the FFI boundary.
-const FFI_PANIC_MSG: &str = "internal engine fault aborted the call";
-
-/// Run an extern-fn body with panics caught at the boundary. `ctx` reports
-/// the fault (`engine_last_error`); null `ctx` reports through
-/// `engine_last_error(NULL)` instead. Returns `fallback` after a panic.
-fn ffi_guard<R>(ctx: *const EngineCtx, fallback: R, body: impl FnOnce() -> R) -> R {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
-        Ok(v) => v,
-        Err(_) => {
-            let msg = CString::new(FFI_PANIC_MSG).unwrap_or_default();
-            if ctx.is_null() {
-                *CREATE_ERROR.lock() = Some(msg);
-            } else {
-                // SAFETY: `ctx` is non-null; the caller upholds the live-ctx
-                // contract, and only the message slot is touched.
-                if let Some(c) = unsafe { ctx.as_ref() } {
-                    *c.last_error.lock() = Some(msg);
-                }
-            }
-            fallback
-        }
-    }
-}
 
 /// Create a new engine context using `backend`.
 ///
