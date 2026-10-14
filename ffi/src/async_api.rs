@@ -6,7 +6,8 @@ use engine_core::unavailable_placeholder;
 
 use crate::context::EngineCtx;
 use crate::support::ffi_guard;
-use crate::{command_node_argv, node_c_to_owned, node_read_error, read_c_argv};
+use crate::{command_node_argv, node_c_to_owned, node_read_error};
+use crate::commands::read_c_argv;
 use crate::EngineNodeC;
 
 // ── Async family (libmpv parity S10) ─────────────────────────────────────────
