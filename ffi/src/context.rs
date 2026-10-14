@@ -18,7 +18,8 @@ use engine_core::{
 use engine_core::AsyncRequestTable;
 
 use crate::playback::PlaybackSession;
-use crate::{EngineBackend, HookRegistration, PendingHook};
+use crate::EngineBackend;
+use crate::hooks::{HookRegistration, PendingHook};
 use crate::{
     ENGINE_STATE_ENDED, ENGINE_STATE_ERROR, ENGINE_STATE_IDLE, ENGINE_STATE_LOADING,
     ENGINE_STATE_PAUSED, ENGINE_STATE_PLAYING, ENGINE_STATE_SEEKING,
