@@ -526,3 +526,12 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     (`requested=2ch/FloatPlanar @ 44100Hz adopted=2ch/Float @ 48000Hz`, no
     re-init storm) on a real AAC file. Audible proof + 40 ms assert still
     need ears (W-2/W-3).
+52. WASAPI port + flat-meter triage merged (coordinator): `wasapi` crate
+    0.26.0 re-base (map in module header; trait, tiers, guest mode,
+    diagnostics, apartment balance all preserved; regression tests
+    unadapted) + worker-state telemetry (Start ack, feed/heartbeat
+    counters, send liveness, silent-path logs) for the flat-meter case
+    (live session, silent sink, no worker logs). Merged-tree matrix:
+    stub/baseline/msvc-audio+ffi 0 errors, header ✓, headless 574/574,
+    audio 110/110. Only `main` remains. Next: audible A1 read through
+    the telemetry lines (Start ack → first feed → heartbeat).
