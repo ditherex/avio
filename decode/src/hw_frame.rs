@@ -245,6 +245,151 @@ pub struct FrameOrientation {
     pub flip_vertical: bool,
 }
 
+// ── Sample aspect ratio + display-size math ───────────────────────────────────
+//
+// A 1080x1080 VP9/WebM plays through Tier-2 but looks horizontally stretched:
+// the engine presents at container w×h while the file's display aspect
+// differs. mpv never does this: every decoded `AVFrame`'s
+// `sample_aspect_ratio` flows verbatim into `mp_image_params.p_w/p_h`
+// (`video/mp_image.c:1102-1103`) and every display-size decision derives from
+// `mp_image_params_get_dsize` (`mp_image.c:779-795`), with window fitting in
+// `video/out/aspect.c` (`aspect_calc_panscan` + `mp_get_src_dst_rects`).
+// This engine read SAR nowhere (grep: zero `sample_aspect` hits), so any
+// SAR≠1:1 file stretched. The structs + pure helpers below close the decode
+// side; the D3D11 present tail consumes them (see `present_d3d11_frame_internal`
+// in `ffi/src/lib.rs`). Policy, mpv-matching: keep-aspect with no panscan
+// zoom (`aspect.c:29-63` with `panscan == 0`): scale to fit, centre, bar the
+// remainder (letterbox/pillarbox). The remainder pixel on odd splits goes to
+// the bottom/right — documented, not mpv-pinned (mpv centres with float
+// align, which lands within one pixel of this integer form).
+
+/// Sample (pixel) aspect ratio as a ratio pair.
+///
+/// `(0, 0)` (the default) means unspecified — the container reports no SAR
+/// (FFmpeg leaves `AVFrame.sample_aspect_ratio` / `AVStream.sample_aspect_ratio`
+/// zeroed), and every consumer must fall back to container dims. Any pair
+/// with a non-positive component is likewise unspecified: mpv calls negative
+/// params invalid (`mp_image_params_valid`, `mp_image.c:854`) and its dsize
+/// math no-ops on zeros (`:791-794` require the divisor `>= 1`), so treating
+/// them as "present at container size" matches mpv's observable behaviour.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SampleAspectRatio {
+    /// Horizontal SAR component (`AVRational.num`, mpv `p_w`).
+    pub num: i32,
+    /// Vertical SAR component (`AVRational.den`, mpv `p_h`).
+    pub den: i32,
+}
+
+impl SampleAspectRatio {
+    /// Canonical constructor: non-positive components collapse to the
+    /// unspecified `(0, 0)`; positive pairs reduce by their GCD ("reduced
+    /// ratio pair" — `1920:1080` SAR input stores as `16:9`, same DAR).
+    pub fn from_raw(num: i32, den: i32) -> Self {
+        if num <= 0 || den <= 0 {
+            return Self { num: 0, den: 0 };
+        }
+        let g = gcd(num as i64, den as i64) as i32;
+        Self {
+            num: num / g,
+            den: den / g,
+        }
+    }
+
+    /// `true` when no usable SAR is present (zero, negative, or default).
+    pub fn is_unspecified(&self) -> bool {
+        self.num <= 0 || self.den <= 0
+    }
+
+    /// Display size derived from the coded size and this SAR.
+    ///
+    /// Integer mirror of mpv `mp_image_params_get_dsize` (`mp_image.c:779-795`,
+    /// minus the crop-rect branch — callers pass the already-visible size,
+    /// e.g. after [`CropRect::rect`]): wider-than-tall pixels stretch the
+    /// width, taller-than-wide stretch the height, everything else (1:1,
+    /// unspecified, invalid) returns the coded size unchanged. Products run
+    /// in `i64` (no overflow for legal frame dims) and clamp to
+    /// `[1, i32::MAX]` (mpv `MPCLAMP(..., 1, INT_MAX)`).
+    pub fn display_size(&self, width: u32, height: u32) -> (u32, u32) {
+        let mut dw = width as i64;
+        let mut dh = height as i64;
+        if self.num > self.den && self.den >= 1 {
+            dw = (dw * self.num as i64 / self.den as i64).clamp(1, i32::MAX as i64);
+        }
+        if self.den > self.num && self.num >= 1 {
+            dh = (dh * self.den as i64 / self.num as i64).clamp(1, i32::MAX as i64);
+        }
+        (dw as u32, dh as u32)
+    }
+}
+
+/// Greatest common divisor (Euclid, `i64` to hold `i32::MIN.unsigned_abs()`).
+/// `gcd(0, 0)` returns 1 so [`SampleAspectRatio::from_raw`] never divides by
+/// zero (that input canonicalises to unspecified before dividing anyway).
+fn gcd(mut a: i64, mut b: i64) -> i64 {
+    a = a.abs();
+    b = b.abs();
+    while b != 0 {
+        let t = b;
+        b = a % b;
+        a = t;
+    }
+    if a == 0 { 1 } else { a }
+}
+
+/// Fit a `dw`×`dh` display image into a `bw`×`bh` backbuffer, keep-aspect.
+///
+/// Returns the centred content rect as `(x0, y0, x1, y1)` — the letterbox /
+/// pillarbox policy mpv computes in `aspect_calc_panscan` (`aspect.c:29-63`,
+/// `panscan == 0` arm: fit, never crop, never stretch) plus the centring of
+/// `src_dst_split_scaling` (`:76-114`, default `align == 0` centres).
+/// The limiting axis is picked by cross-multiplication (`dw*bh` vs `dh*bw`,
+/// `u64` — no float, no overflow for legal dims): content at least as wide
+/// (relatively) as the box takes the full width and bars top/bottom
+/// (letterbox); narrower content takes the full height and bars left/right
+/// (pillarbox). The fitted edge divides down (floor); the offset halves down
+/// (floor), so an odd remainder pixel lands bottom/right.
+///
+/// Fail-safes (never divide by zero, never return an empty rect): zero
+/// content dims → the full backbuffer (nothing to fit — present as-is);
+/// zero backbuffer dims clamp to 1 (mpv `aspect.c:140-141`
+/// `window = MPMAX(1, window)`); the fitted edges floor at 1 and clamp to
+/// the backbuffer.
+pub fn fit_content_rect(dw: u32, dh: u32, bw: u32, bh: u32) -> (u32, u32, u32, u32) {
+    let (bw, bh) = (bw.max(1), bh.max(1));
+    if dw == 0 || dh == 0 {
+        return (0, 0, bw, bh);
+    }
+    let (cw, ch) = if (dw as u64) * (bh as u64) >= (dh as u64) * (bw as u64) {
+        // Content at least as wide (relatively) as the box: full width, bar
+        // top/bottom (letterbox).
+        let h = ((dh as u64) * (bw as u64) / (dw as u64)).clamp(1, bh as u64) as u32;
+        (bw, h)
+    } else {
+        // Content relatively narrower: full height, bar left/right (pillarbox).
+        let w = ((dw as u64) * (bh as u64) / (dh as u64)).clamp(1, bw as u64) as u32;
+        (w, bh)
+    };
+    let x0 = (bw - cw) / 2;
+    let y0 = (bh - ch) / 2;
+    (x0, y0, x0 + cw, y0 + ch)
+}
+
+/// Extract [`SampleAspectRatio`] from a decoded `AVFrame`.
+///
+/// Verbatim-plus-canonicalise form of mpv `mp_image.c:1102-1103`
+/// (`p_w/p_h = sample_aspect_ratio.num/den`): the pair is read from the
+/// frame (the per-frame value — a mid-stream SAR change applies to that
+/// frame onward, same as mpv), then canonicalised by
+/// [`SampleAspectRatio::from_raw`] (mpv would flag negatives invalid;
+/// collapsing them to unspecified keeps the fail-safe in one place).
+#[cfg(feature = "ffmpeg")]
+pub(crate) fn sar_from_av_frame(frame: &ffmpeg_sys_next::AVFrame) -> SampleAspectRatio {
+    SampleAspectRatio::from_raw(
+        frame.sample_aspect_ratio.num,
+        frame.sample_aspect_ratio.den,
+    )
+}
+
 // ── HwFrame ──────────────────────────────────────────────────────────────────
 
 /// A single decoded video frame living on GPU memory (or CPU for software).
@@ -273,6 +418,16 @@ pub struct HwFrame {
     /// Display orientation sourced from displaymatrix side data (`(0, false)`
     /// means present as decoded). Tier-independent, like colour metadata.
     pub orientation: FrameOrientation,
+    /// Sample aspect ratio for this frame (canonicalised + reduced).
+    /// `(0, 0)` means unspecified: present at container dims.
+    /// Tier-independent, like colour metadata — the Tier-2
+    /// upload arms read it off the `HwFrame` (not the `CpuFrame`, which
+    /// carries pixels only) when sizing the output.
+    ///
+    /// Precedence mirrors mpv `f_decoder_wrapper.c:640-677` and is resolved
+    /// in `extract_frame`: the decoder's per-frame SAR wins when reported;
+    /// otherwise the container (stream) SAR applies.
+    pub sar: SampleAspectRatio,
     /// Keeps the backing `AVFrame *` alive. When dropped, the surface returns
     /// to the decoder's pool.
     pub(crate) _drop_guard: Option<Arc<dyn std::any::Any + Send + Sync>>,
@@ -304,6 +459,7 @@ impl HwFrame {
             _drop_guard: None,
             crop: CropRect::default(),
             orientation: FrameOrientation::default(),
+            sar: SampleAspectRatio::default(),
         }
     }
 
@@ -982,6 +1138,120 @@ mod crop_rect_tests {
     }
 }
 
+// ── SAR + DAR math tests (headless, stub suite) ──────────────────────────────
+
+#[cfg(test)]
+mod sar_tests {
+    use super::*;
+
+    #[test]
+    fn from_raw_reduces_positive_pairs() {
+        // "Reduced ratio pair": 1920:1080 input stores as 16:9 (same DAR).
+        assert_eq!(
+            SampleAspectRatio::from_raw(1920, 1080),
+            SampleAspectRatio { num: 16, den: 9 }
+        );
+        assert_eq!(
+            SampleAspectRatio::from_raw(64, 48),
+            SampleAspectRatio { num: 4, den: 3 }
+        );
+        assert_eq!(
+            SampleAspectRatio::from_raw(1, 1),
+            SampleAspectRatio { num: 1, den: 1 }
+        );
+    }
+
+    #[test]
+    fn from_raw_canonicalises_invalid_to_unspecified() {
+        // Zero / negative components are unspecified (mpv-invalid → fail-safe
+        // container dims), never stored verbatim.
+        for (num, den) in [(0, 0), (0, 1), (1, 0), (-1, 1), (1, -1), (-4, -3)] {
+            let sar = SampleAspectRatio::from_raw(num, den);
+            assert_eq!(sar, SampleAspectRatio { num: 0, den: 0 }, "{num}:{den}");
+            assert!(sar.is_unspecified());
+        }
+        assert!(SampleAspectRatio::default().is_unspecified());
+        assert!(!SampleAspectRatio::from_raw(1, 1).is_unspecified());
+    }
+
+    #[test]
+    fn display_size_matches_mpv_get_dsize() {
+        // mpv `mp_image.c:791-794`: only the strictly-larger axis scales, and
+        // only when the divisor is >= 1.
+        let sq = SampleAspectRatio::from_raw(1, 1);
+        assert_eq!(sq.display_size(1080, 1080), (1080, 1080));
+        assert_eq!(sq.display_size(1920, 1080), (1920, 1080));
+        // Wider pixels stretch the width (16:9 SAR on square storage → 16:9 DAR).
+        let wide = SampleAspectRatio::from_raw(16, 9);
+        assert_eq!(wide.display_size(1080, 1080), (1920, 1080));
+        // Taller pixels stretch the height.
+        let tall = SampleAspectRatio::from_raw(9, 16);
+        assert_eq!(tall.display_size(1080, 1080), (1080, 1920));
+        // Unspecified / invalid → container dims fail-safe.
+        let unspec = SampleAspectRatio::default();
+        assert_eq!(unspec.display_size(1080, 1080), (1080, 1080));
+        assert_eq!(unspec.display_size(640, 480), (640, 480));
+    }
+
+    #[test]
+    fn fit_rect_square_content_in_square_box_is_full_frame() {
+        // 1:1 behaviour golden vector: no bars, no shift — the present path
+        // must behave byte-identically to before for 1:1 content.
+        assert_eq!(fit_content_rect(1080, 1080, 1080, 1080), (0, 0, 1080, 1080));
+        assert_eq!(fit_content_rect(1920, 1080, 1920, 1080), (0, 0, 1920, 1080));
+    }
+
+    #[test]
+    fn fit_rect_16x9_display_in_square_box_pillarbars() {
+        // The box case: 1080x1080 storage at 16:9 SAR displays as 1920x1080;
+        // in a 1080x1080 backbuffer the width fits and the height bars.
+        // h = 1080*1080/1920 = 607 (floor); y0 = (1080-607)/2 = 236 (floor);
+        // the odd remainder pixel lands on the bottom (843 → 1080 = 237).
+        assert_eq!(
+            fit_content_rect(1920, 1080, 1080, 1080),
+            (0, 236, 1080, 843)
+        );
+    }
+
+    #[test]
+    fn fit_rect_4x3_content_in_16x9_box_pillarbars() {
+        // 640x480 in 1920x1080: w = 640*1080/480 = 1440; x0 = (1920-1440)/2.
+        assert_eq!(fit_content_rect(640, 480, 1920, 1080), (240, 0, 1680, 1080));
+    }
+
+    #[test]
+    fn fit_rect_16x9_content_in_4x3_box_letterbars() {
+        // 1920x1080 in 640x480: h = 1080*640/1920 = 360; y0 = (480-360)/2.
+        assert_eq!(fit_content_rect(1920, 1080, 640, 480), (0, 60, 640, 420));
+    }
+
+    #[test]
+    fn fit_rect_degenerate_inputs_fail_safe() {
+        // Zero content dims → full backbuffer (never divide by zero).
+        assert_eq!(fit_content_rect(0, 1080, 1920, 1080), (0, 0, 1920, 1080));
+        assert_eq!(fit_content_rect(1920, 0, 1920, 1080), (0, 0, 1920, 1080));
+        // Zero backbuffer clamps to 1x1 (mpv MPMAX(1, window) parity).
+        assert_eq!(fit_content_rect(1920, 1080, 0, 0), (0, 0, 1, 1));
+    }
+
+    #[test]
+    fn sar_chain_end_to_end_vectors() {
+        // Full chain a present site runs: SAR → display size → fit rect.
+        // 1:1 chain is the identity (unchanged golden vector).
+        let one = SampleAspectRatio::from_raw(1, 1);
+        let (dw, dh) = one.display_size(1280, 720);
+        assert_eq!((dw, dh), (1280, 720));
+        assert_eq!(fit_content_rect(dw, dh, 1280, 720), (0, 0, 1280, 720));
+        // Anamorphic chain: 720x480 storage, 32:27 SAR (NTSC 16:9 DAR).
+        let ntsc = SampleAspectRatio::from_raw(32, 27);
+        let (dw, dh) = ntsc.display_size(720, 480);
+        assert_eq!((dw, dh), (853, 480)); // 720*32/27 = 853 (floor)
+        // Into a 720x480 backbuffer: h = 480*720/853 = 405 (floor),
+        // y0 = (480-405)/2 = 37 (floor), bottom bar takes the remainder.
+        assert_eq!(fit_content_rect(dw, dh, 720, 480), (0, 37, 720, 442));
+    }
+}
+
 /// FFmpeg-gated: crop + orientation extraction from synthetic `AVFrame`s.
 #[cfg(all(test, feature = "ffmpeg"))]
 mod geometry_extract_tests {
@@ -1095,6 +1365,29 @@ mod geometry_extract_tests {
             let o = orientation_from_av_frame(&*f);
             assert_eq!(o.rotation_degrees, 0);
             assert!(!o.flip_vertical);
+            av_frame_free(&mut (f as *mut _));
+        }
+    }
+
+    #[test]
+    fn sar_reads_avframe_pair_reduced() {
+        use ffmpeg_sys_next::*;
+        // SAFETY: `f` is freed at the end of this test.
+        unsafe {
+            let f = bare_av_frame(160, 120);
+            // WebM/VP9 anamorphic shape (ffprobe: 160x120 storage at
+            // 213:160 SAR): stored reduced, verbatim like mpv
+            // `mp_image.c:1102-1103`.
+            (*f).sample_aspect_ratio = AVRational { num: 213, den: 160 };
+            assert_eq!(
+                sar_from_av_frame(&*f),
+                SampleAspectRatio { num: 213, den: 160 }
+            );
+            // Unset (zeroed) reads unspecified → container dims fail-safe.
+            (*f).sample_aspect_ratio = AVRational { num: 0, den: 0 };
+            let sar = sar_from_av_frame(&*f);
+            assert!(sar.is_unspecified());
+            assert_eq!(sar.display_size(160, 120), (160, 120));
             av_frame_free(&mut (f as *mut _));
         }
     }

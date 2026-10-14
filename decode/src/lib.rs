@@ -45,7 +45,10 @@ pub mod subtitle;
 
 pub use audio::{AudioDecoder, AudioFrame};
 pub use decoder::VideoDecoder;
-pub use hw_frame::{ColorMetadata, CpuFrame, CropRect, FrameOrientation, HwFrame, HwSurfaceHandle};
+pub use hw_frame::{
+    fit_content_rect, ColorMetadata, CpuFrame, CropRect, FrameOrientation, HwFrame, HwSurfaceHandle,
+    SampleAspectRatio,
+};
 
 use engine_core::EngineError;
 use thiserror::Error;

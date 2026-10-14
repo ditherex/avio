@@ -25,7 +25,7 @@ use crate::hw_frame::color_metadata_from_av_frame;
 #[cfg(feature = "ffmpeg")]
 use crate::hw_frame::CpuFrame;
 #[cfg(feature = "ffmpeg")]
-use crate::hw_frame::{crop_from_av_frame, orientation_from_av_frame};
+use crate::hw_frame::{crop_from_av_frame, orientation_from_av_frame, sar_from_av_frame};
 use crate::{
     demux::Demuxer,
     hw_accel::HwDeviceCtx,
@@ -1485,6 +1485,24 @@ impl VideoDecoder {
         let color = color_metadata_from_av_frame(frame);
         let crop = crop_from_av_frame(frame);
         let orientation = orientation_from_av_frame(frame);
+        // SAR precedence mirrors mpv `f_decoder_wrapper.c:640-677`: the
+        // decoded frame's SAR wins when the decoder reports one ("Using
+        // bitstream aspect ratio"); when the decoder leaves it unset (0:0 —
+        // "unknown bitstream aspect ratio", exactly what SW VP9 vends here)
+        // the container SAR applies ("Using container aspect ratio"). A final
+        // all-unset state stays `(0, 0)`, whose display-size math is the
+        // container dims — observably identical to mpv's "Assume square
+        // pixels" 1:1 fill-in.
+        let mut sar = sar_from_av_frame(frame);
+        if sar.is_unspecified() {
+            sar = self
+                .demuxer
+                .streams()
+                .iter()
+                .find(|s| s.index as i32 == self.video_stream_idx)
+                .map(|s| s.sar)
+                .unwrap_or_default();
+        }
         let width = frame.width as u32;
         let height = frame.height as u32;
         let frame_number = self.frame_number;
@@ -1513,6 +1531,7 @@ impl VideoDecoder {
         );
         hw.crop = crop;
         hw.orientation = orientation;
+        hw.sar = sar;
         Ok(hw.with_drop_guard(Arc::new(AvFrameGuard { frame: clone })))
     }
 
