@@ -56,7 +56,7 @@ use engine_core::{
 };
 use engine_decode::{
     AudioDecoder, AudioFrame, ColorMetadata, CropRect, DecodeError, FrameOrientation, HwFrame,
-    VideoDecoder,
+    SampleAspectRatio, VideoDecoder,
 };
 use engine_gpu_d3d::{D3d12Device, D3dDevice, D3dFrame};
 #[cfg(target_os = "macos")]
@@ -147,6 +147,14 @@ pub(crate) struct OutputFrame {
     /// decoded [`HwFrame`]. Surfaced via `engine_frame_rotation_degrees`
     /// and `engine_frame_flip_vertical`.
     pub(crate) orientation: FrameOrientation,
+    /// Sample aspect ratio, cloned from the decoded [`HwFrame`]. `(0, 0)`
+    /// means unspecified (present at container dims). Read by the D3D11
+    /// present tail (`present_d3d11_frame_internal` in `ffi/src/lib.rs`) to
+    /// size the DAR-correct content rect, and by `engine_acquire_frame` into
+    /// the opaque [`EngineFrame`](crate::EngineFrame) SAR pair; the Tier-2
+    /// upload arms read it off the `HwFrame`, never the `CpuFrame` (pixels
+    /// only).
+    pub(crate) sar: SampleAspectRatio,
     /// Imported D3D11 frame (texture + slice + pool-slot guard), present only
     /// on the D3D11VA path. Held here so the texture outlives the queue and
     /// is still alive when `engine_d3d11_present_frame` runs; drops (COM
@@ -659,6 +667,7 @@ impl Renderer {
                     color: frame.color_metadata.clone(),
                     crop: frame.crop,
                     orientation: frame.orientation,
+                    sar: frame.sar,
                     d3d_frame: None,
                     recycle_drop: Some(Box::new(move || drop(out))),
                 });
@@ -684,6 +693,7 @@ impl Renderer {
             color: frame.color_metadata.clone(),
             crop: frame.crop,
             orientation: frame.orientation,
+            sar: frame.sar,
             d3d_frame: None,
             recycle_drop: Some(Box::new(move || drop(out))),
         })
@@ -770,6 +780,7 @@ impl Renderer {
                     color: frame.color_metadata.clone(),
                     crop: frame.crop,
                     orientation: frame.orientation,
+                    sar: frame.sar,
                     d3d_frame: None,
                     recycle_drop: Some(Box::new(move || drop(out))),
                 });
@@ -795,6 +806,7 @@ impl Renderer {
             color: frame.color_metadata.clone(),
             crop: frame.crop,
             orientation: frame.orientation,
+            sar: frame.sar,
             d3d_frame: None,
             recycle_drop: Some(Box::new(move || drop(out))),
         })
@@ -878,6 +890,7 @@ impl Renderer {
             color: frame.color_metadata.clone(),
             crop: frame.crop,
             orientation: frame.orientation,
+            sar: frame.sar,
             d3d_frame: Some(d3d_frame),
             // No closure needed: the `d3d_frame` field drops (COM release,
             // thread-safe) with the `OutputFrame` wherever that happens.
@@ -933,6 +946,7 @@ impl Renderer {
             color: frame.color_metadata.clone(),
             crop: frame.crop,
             orientation: frame.orientation,
+            sar: frame.sar,
             d3d_frame: Some(d3d_frame),
             // No closure needed: the `d3d_frame` field drops (COM release,
             // thread-safe) with the `OutputFrame` wherever that happens.
@@ -1060,6 +1074,7 @@ impl Renderer {
             color: frame.color_metadata.clone(),
             crop: frame.crop,
             orientation: frame.orientation,
+            sar: frame.sar,
             d3d_frame: None,
             // No `MetalFrame` field on `OutputFrame`: the retained texture
             // is released when this closure runs wherever the `OutputFrame`
@@ -1344,6 +1359,7 @@ impl Renderer {
                             color: frame.color_metadata.clone(),
                             crop: frame.crop,
                             orientation: frame.orientation,
+                            sar: frame.sar,
                             d3d_frame: Some(d3d_frame),
                             // No closure needed: the `d3d_frame` field drops
                             // (COM release, thread-safe) with the
@@ -1395,6 +1411,7 @@ impl Renderer {
                         color: frame.color_metadata.clone(),
                         crop: frame.crop,
                         orientation: frame.orientation,
+                        sar: frame.sar,
                         d3d_frame: None,
                         recycle_drop: Some(Box::new(move || drop(out))),
                     });
@@ -1460,6 +1477,7 @@ impl Renderer {
             color: frame.color_metadata.clone(),
             crop: frame.crop,
             orientation: frame.orientation,
+            sar: frame.sar,
             d3d_frame: None,
             recycle_drop: Some(Box::new(move || {
                 drop(keep_alive);
@@ -2453,6 +2471,7 @@ mod tests {
                 color: ColorMetadata::default(),
                 crop: CropRect::default(),
                 orientation: FrameOrientation::default(),
+                sar: SampleAspectRatio::default(),
                 d3d_frame: None,
                 recycle_drop: Some(Box::new(move || {
                     drops.fetch_add(1, Ordering::Relaxed);

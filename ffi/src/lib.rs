@@ -1114,6 +1114,22 @@ pub struct EngineFrame {
     /// Vertical display flip (negative displaymatrix determinant, 0/1).
     /// Read via `engine_frame_flip_vertical`.
     flip_vertical: c_int,
+    /// Sample aspect ratio as a reduced pair (`AVFrame.sample_aspect_ratio`
+    /// via the render queue; `0/0` = unspecified, present at container dims).
+    ///
+    /// Opaque-to-C today: no `engine_frame_sar_*` getters exist (new externs
+    /// are an ABI-coordinator decision, so a getter follow-up adds only the
+    /// externs, never a struct reshape — `check-header` stays green either
+    /// way). The D3D11 present tail reads SAR off the queued `OutputFrame`,
+    /// not these fields.
+    ///
+    /// `allow(dead_code)`: written at acquire, read by no extern yet — same
+    /// convention as the `d3d12_device` slot. Remove when the getters land.
+    #[allow(dead_code)]
+    sar_num: c_int,
+    /// Vertical SAR component (see [`EngineFrame::sar_num`]).
+    #[allow(dead_code)]
+    sar_den: c_int,
     /// Recycle plumbing: sends the backing frame back to the render thread.
     recycle: RecycleHandle,
 }
@@ -1690,6 +1706,45 @@ impl EngineCtx {
             .map(|c| !c.geometry_matches(d3d.width, d3d.height, sw, sh))
             .unwrap_or(true);
         if stale {
+            // SAR/DAR sizing (aspect agent).
+            //
+            // The converter below is built at container dims and `blt` is
+            // full-frame by design ("No source/dest rects are set, so conversion
+            // is full-frame" — `gpu-d3d/src/converter.rs`): for SAR≠1:1 content
+            // this stretches the display aspect, which is the 1080x1080-WebM
+            // symptom. mpv never stretches: `mp_image_params_get_dsize`
+            // (`../mpv/video/mp_image.c:779-795`) derives the display size from
+            // SAR and `mp_get_src_dst_rects` (`../mpv/video/out/aspect.c:128-221`)
+            // fits it into the window keep-aspect (letterbox/pillarbox).
+            //
+            // The DAR-correct content rect for this frame is computed here
+            // (pure, headless-tested `fit_content_rect`) and reported at debug
+            // level when it differs from the full backbuffer, so the box run can
+            // compare intent vs PNG. Runs only on converter (re)build, never per
+            // frame. 1:1/unspecified SAR yields the full rect — no log, no
+            // behaviour change. Actually consuming the rect (dest-rect
+            // `VideoProcessorBlt` instead of full-frame) is the box follow-up:
+            // mpv's D3D11 path sets a *source* rect (`vf_d3d11vpp.c:386`) but no
+            // dest rect anywhere under `../mpv/video/`, so there is no upstream
+            // sequence to port — per `docs/20`, the dest-rect form is measured on
+            // the Windows box first, never inferred here.
+            let (dw, dh) = out.sar.display_size(d3d.width, d3d.height);
+            let fit = engine_decode::fit_content_rect(dw, dh, sw, sh);
+            if fit != (0, 0, sw.max(1), sh.max(1)) {
+                tracing::debug!(
+                    coded_w = d3d.width,
+                    coded_h = d3d.height,
+                    sar_num = out.sar.num,
+                    sar_den = out.sar.den,
+                    display_w = dw,
+                    display_h = dh,
+                    swap_w = sw,
+                    swap_h = sh,
+                    fit_rect = ?fit,
+                    "DAR-correct content rect differs from full backbuffer \
+                     (converter still blts full-frame; dest-rect follow-up pending)"
+                );
+            }
             match VideoConverter::create(device, d3d.width, d3d.height, sw, sh) {
                 Ok(c) => *conv_guard = Some(c),
                 Err(e) => {
@@ -3775,6 +3830,8 @@ pub unsafe extern "C" fn engine_acquire_frame(ctx: *mut EngineCtx) -> *mut Engin
             crop_bottom: out.crop.bottom,
             rotation_degrees: out.orientation.rotation_degrees,
             flip_vertical: i32::from(out.orientation.flip_vertical),
+            sar_num: out.sar.num,
+            sar_den: out.sar.den,
             recycle: RecycleHandle {
                 tx,
                 frame: Some(out),
@@ -10579,6 +10636,8 @@ mod tests {
             crop_bottom: 0,
             rotation_degrees: 0,
             flip_vertical: 0,
+            sar_num: 0,
+            sar_den: 0,
             recycle: RecycleHandle { tx, frame: None },
         };
         unsafe {
@@ -10618,6 +10677,8 @@ mod tests {
             crop_bottom: 8,
             rotation_degrees: 90,
             flip_vertical: 1,
+            sar_num: 0,
+            sar_den: 0,
             recycle: RecycleHandle { tx, frame: None },
         };
         unsafe {

@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::{DecodeError, HwAccelKind};
+use crate::hw_frame::SampleAspectRatio;
 use engine_core::protocols::ByteSource;
 
 // ── 0.6 metadata plumbing (docs/11-abi-blueprints.md §2.5) ────────────────
@@ -183,6 +184,32 @@ unsafe fn stream_language(st: *const ffmpeg_sys_next::AVStream) -> Option<String
     }
 }
 
+/// Read the stream sample aspect ratio, mirroring the SAR half of mpv
+/// `mp_image_from_av_frame` (`video/mp_image.c:1102-1103`).
+///
+/// Primary source is `AVStream.sample_aspect_ratio` (what the container
+/// declares for the track); when the container leaves it zeroed, fall back
+/// to `AVCodecParameters.sample_aspect_ratio` (what the codec bitstream
+/// declares). Either way the pair is canonicalised + reduced by
+/// [`SampleAspectRatio::from_raw`], so unset reads `(0, 0)` (display at
+/// container dims) and valid pairs store reduced.
+#[cfg(feature = "ffmpeg")]
+unsafe fn stream_sar(
+    st: *const ffmpeg_sys_next::AVStream,
+    par: *const ffmpeg_sys_next::AVCodecParameters,
+) -> SampleAspectRatio {
+    // SAFETY: the caller guarantees both pointers are valid and non-null
+    // (post-open, within `nb_streams` bounds; `par` read from `st` above).
+    unsafe {
+        let st_sar = (*st).sample_aspect_ratio;
+        if st_sar.num > 0 && st_sar.den > 0 {
+            return SampleAspectRatio::from_raw(st_sar.num, st_sar.den);
+        }
+        let par_sar = (*par).sample_aspect_ratio;
+        SampleAspectRatio::from_raw(par_sar.num, par_sar.den)
+    }
+}
+
 /// Collect `fmt_ctx->chapters`, mirroring mpv `demux_lavf.c:1610-1615`
 /// (title via `av_dict_get(c->metadata, "title", NULL, 0)`, start rescaled
 /// from the chapter time base). Ends are rescaled the same way; the chapter
@@ -251,6 +278,16 @@ pub struct StreamInfo {
     pub width: u32,
     /// Pixel height of the video frame (0 for non-video streams).
     pub height: u32,
+    /// Sample aspect ratio of the video stream as a reduced pair
+    /// (`AVStream.sample_aspect_ratio`, falling back to the codec parameters;
+    /// canonicalised by [`SampleAspectRatio::from_raw`).
+    ///
+    /// `(0, 0)` means unspecified: display at container [`StreamInfo::width`]×
+    /// [`StreamInfo::height`]. The per-frame value on [`HwFrame`][crate::HwFrame]
+    /// is authoritative at present time (it tracks mid-stream SAR changes);
+    /// this stream-level pair feeds container probing and the box's `ffprobe`
+    /// cross-check. Non-video streams report unspecified.
+    pub sar: SampleAspectRatio,
     /// Sample rate in Hz for audio streams (0 for non-audio streams).
     pub sample_rate: u32,
     /// Number of channels for audio streams (0 for non-audio streams).
@@ -593,6 +630,11 @@ unsafe fn finish_open(
                 codec_name: codec_name_of((*par).codec_id),
                 width: if is_video { (*par).width as u32 } else { 0 },
                 height: if is_video { (*par).height as u32 } else { 0 },
+                sar: if is_video {
+                    stream_sar(st, par)
+                } else {
+                    SampleAspectRatio::default()
+                },
                 sample_rate: if !is_video {
                     (*par).sample_rate.max(0) as u32
                 } else {
