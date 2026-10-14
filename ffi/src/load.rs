@@ -11,9 +11,8 @@ use engine_core::{
 use crate::context::EngineCtx;
 use crate::playback::{DecoderSource, PlaybackSession};
 use crate::support::ffi_guard;
-use crate::{
-    open_audio_pump, open_video_decoder, redact_url,
-};
+use crate::tiers::{open_audio_pump, open_video_decoder};
+use crate::redact_url;
 
 impl EngineCtx {
     /// Load `path` as the current entry's media (no FFI, no C strings).
