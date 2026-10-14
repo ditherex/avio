@@ -1268,7 +1268,88 @@ impl Renderer {
     /// queue/acquire/release plumbing testable headlessly. A `to_cpu_frame`
     /// failure (non-NV12/P010 software format, no live AVFrame) also falls
     /// back to passthrough — `tracing::debug`, never a second warning.
+    ///
+    /// On a D3D11 context (Windows + `d3d11`, device attached) the Tier-2
+    /// D3D11 arm at the top of the body runs first: `to_cpu_frame` →
+    /// `D3dFrame::upload_cpu_frame` → `D3dFrame` (Bug-3 fix, docs/38 item
+    /// 1). It mirrors the Tier-1 tail in
+    /// [`render_d3d11va`](Self::render_d3d11va): the uploaded texture rides
+    /// in the [`OutputFrame`] with `d3d_frame: Some`, so the converter `blt`
+    /// and the embedder sample it identically to a native import. No
+    /// device, no uploadable bytes, or a failed upload all fall closed
+    /// into the existing passthrough below.
     fn render_software(&mut self, frame: HwFrame) -> Result<OutputFrame, EngineError> {
+        // Tier-2 SW decode → D3D11 upload arm (Bug-3 fix, docs/38 item 1).
+        //
+        // Shape: `to_cpu_frame` materialises the owned NV12/P010 bytes out
+        // of the live `AVFrame`, `D3dFrame::upload_cpu_frame` re-uploads
+        // them with `UpdateSubresource` into a single-slice texture at
+        // container dims, and the frame flows through the SAME `OutputFrame`
+        // / `D3dFrame` / present tail as a native import (single
+        // construction below — no second present tail), exactly like the
+        // Tier-1 staging tail in `render_d3d11va` (docs/14 §6: Tier 1 and
+        // Tier 2 differ only in where the bytes came from; mpv
+        // `video/out/vo_gpu_next.c:979-1113` `map_frame` falls through to
+        // the plain software-upload path with the same frame construction
+        // when there is no hwdec mapper).
+        //
+        // Warning discipline (docs/14 §10.5): the engagement stays silent
+        // (`tracing::debug` only, never a bus warning); failures propagate
+        // nowhere new — they fall closed into the passthrough below, and
+        // the existing warned-once paths (`warned_software` here, the
+        // render-loop path for the downstream present refusal) cover
+        // observability. No new warning state.
+        //
+        // cfg rationale: `to_cpu_frame` lives behind
+        // `engine-decode/ffmpeg`, which in this crate is enabled only
+        // through `linux-vaapi-vulkan` / `linux-nvdec-vulkan` (same proxy
+        // as `materialize_tier3_cpu` below). The `d3d11` feature
+        // deliberately does NOT imply it (see `[features]` in
+        // `ffi/Cargo.toml`: coupling it would force a Windows FFmpeg
+        // sysroot onto the sysroot-free msvc cross-check). Every new line
+        // below compiles out off this triple, so Linux/stub/msvc-alone
+        // builds behave byte-identically to before.
+        #[cfg(all(
+            target_os = "windows",
+            feature = "d3d11",
+            any(feature = "linux-vaapi-vulkan", feature = "linux-nvdec-vulkan")
+        ))]
+        if let Some(device) = self.d3d11_device.as_ref() {
+            match frame.to_cpu_frame() {
+                Ok(cpu) => match D3dFrame::upload_cpu_frame(device, &cpu) {
+                    Ok(d3d_frame) => {
+                        return Ok(OutputFrame {
+                            native_handle: d3d_frame.resource_ptr,
+                            width: d3d_frame.width,
+                            height: d3d_frame.height,
+                            pts_seconds: frame.pts_seconds(),
+                            color: frame.color_metadata.clone(),
+                            crop: frame.crop,
+                            orientation: frame.orientation,
+                            d3d_frame: Some(d3d_frame),
+                            // No closure needed: the `d3d_frame` field drops
+                            // (COM release, thread-safe) with the
+                            // `OutputFrame` wherever that happens — same as
+                            // the Tier-1 tail in `render_d3d11va`.
+                            recycle_drop: None,
+                        });
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            error = %e,
+                            "software d3d11 upload failed; falling back to CPU passthrough"
+                        );
+                    }
+                },
+                Err(e) => {
+                    tracing::debug!(
+                        error = %e,
+                        "software to_cpu_frame failed; falling back to CPU passthrough"
+                    );
+                }
+            }
+        }
+
         #[cfg(all(feature = "linux-vaapi-vulkan", feature = "libplacebo"))]
         if let Some(pipeline) = self.pipeline.as_mut() {
             match frame.to_cpu_frame() {
@@ -2379,6 +2460,75 @@ mod tests {
             .render_software(synth_frame(4))
             .expect("passthrough must succeed");
         assert_eq!(out2.pts_seconds, 4.0 * 40_000.0 / 1_000_000.0);
+    }
+
+    /// Dispatch-level pin for the Tier-2 D3D11 arm (docs/38 item 1): with no
+    /// D3D11 device attached, a software frame routed through `render_frame`
+    /// must fail closed into the legacy CPU passthrough — never an error,
+    /// never a panic, never a `d3d_frame`. Runs on every config; on the
+    /// arm builds (Windows + `d3d11` + FFmpeg proxy) it exercises the new
+    /// `d3d11_device.is_some()` gate's `None` path, everywhere else it pins
+    /// the byte-identical passthrough. Warned-once discipline is reused,
+    /// not extended: exactly one `warned_software` transition for two
+    /// frames.
+    #[test]
+    fn render_frame_software_without_d3d11_device_keeps_passthrough() {
+        let mut renderer = Renderer::new();
+        renderer.attach_d3d11_device(None);
+        assert!(!renderer.warned_software);
+        for n in 0..2 {
+            let out = renderer
+                .render_frame(synth_frame(n))
+                .expect("no-device software frame must pass through");
+            assert!(!out.native_handle.is_null());
+            assert_eq!((out.width, out.height), (64, 48));
+            assert!(out.d3d_frame.is_none());
+            assert!(out.recycle_drop.is_some());
+        }
+        assert!(
+            renderer.warned_software,
+            "passthrough must reuse the single warned-once transition"
+        );
+    }
+
+    /// Fail-clean spellings the Tier-2 D3D11 arm relies on when unbuilt
+    /// (off the D3D stack there is no device to upload with and no live
+    /// bytes to upload — every failure below must carry a diagnostic,
+    /// never panic or succeed silently):
+    /// * the stub `D3dFrame::upload_cpu_frame` reports `NotBuilt`, which
+    ///   maps to `EngineError::GpuError { backend: "d3d" }` (same mapping
+    ///   the Tier-1 tail in `render_d3d11va` uses);
+    /// * an un-materialisable software frame reports `DecodeError`,
+    ///   which maps to `EngineError::DecodeError` (the
+    ///   `to_cpu_frame`-failure fallthrough spelling).
+    ///
+    /// Pure mapping assertions — no GPU, no FFmpeg, runs on every config
+    /// where the upload primitive is a stub. Where the primitive is real
+    /// (Windows + `d3d11`) this compiles out: the live upload path is
+    /// box-proven via the P1 `d3d11_player` run (docs/38 item 1), never
+    /// claimed from a stub build.
+    #[cfg(not(all(target_os = "windows", feature = "d3d11")))]
+    #[test]
+    fn tier2_d3d11_unbuilt_errors_carry_diagnostics() {
+        let unbuilt = EngineError::from(engine_gpu_d3d::GpuD3dError::NotBuilt);
+        let msg = unbuilt.to_string();
+        assert!(
+            matches!(unbuilt, EngineError::GpuError { .. }),
+            "NotBuilt must map to GpuError, got: {msg}"
+        );
+        assert!(
+            msg.contains("d3d"),
+            "GpuError must name the backend, got: {msg}"
+        );
+        let no_bytes = EngineError::from(engine_decode::DecodeError::SurfaceExtract(
+            "Tier-2 D3D11 upload needs software frame bytes".into(),
+        ));
+        let msg = no_bytes.to_string();
+        assert!(
+            matches!(no_bytes, EngineError::DecodeError { .. }),
+            "un-materialisable bytes must map to DecodeError, got: {msg}"
+        );
+        assert!(!msg.is_empty(), "diagnostic must not be empty");
     }
 
     /// Synthetic NVDEC frame (Linux-only handle). No live AVFrame guard, so
