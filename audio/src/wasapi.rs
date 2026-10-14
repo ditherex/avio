@@ -656,6 +656,53 @@ impl PumpState {
     }
 }
 
+// ── COM apartment ownership (platform-independent) ──────────────────────────
+
+/// `CoInitializeEx` outcomes as raw `i32` so the classification stays
+/// headless-testable where the `windows` crate does not compile (Linux CI).
+/// Values from `winerror.h` / `objbase.h`.
+#[cfg_attr(not(windows), allow(dead_code))]
+const COINIT_S_OK_I32: i32 = 0; // S_OK: this call initialized the apartment.
+#[cfg_attr(not(windows), allow(dead_code))]
+const COINIT_S_FALSE_I32: i32 = 1; // S_FALSE: already MTA — still refcounted.
+/// `RPC_E_CHANGED_MODE` (0x80010106): the thread already lives in an
+/// incompatible apartment (STA). The concrete trigger is winit's
+/// `OleInitialize` for drag-and-drop (`winit-0.30 window.rs
+/// `create_window_data`, default-on): the player harness creates its window
+/// — STA-initializing the event-loop thread — *before* calling
+/// `engine_load_file` on that same thread, so selection-time
+/// `CoInitializeEx(MTA)` deterministically fails there. mpv never hits
+/// this: it CoInits only threads it owns (its audio thread), never a
+/// foreign UI thread.
+#[cfg_attr(not(windows), allow(dead_code))]
+const RPC_E_CHANGED_MODE_I32: i32 = 0x80010106u32 as i32;
+
+/// Who owns the COM apartment after [`classify_coinit_hresult`].
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CoinitOwnership {
+    /// `S_OK`/`S_FALSE`: this call (re)entered MTA — the caller must
+    /// `CoUninitialize` exactly once on this thread.
+    Owned,
+    /// `RPC_E_CHANGED_MODE`: a foreign STA owner lives here (see above) —
+    /// proceed as a guest (synchronous endpoint queries marshal fine) and
+    /// NEVER `CoUninitialize` (that would tear down someone else's STA).
+    Guest,
+}
+
+/// Classify a raw `CoInitializeEx` `HRESULT`: success-carrying values map to
+/// their teardown obligation, everything else is a hard failure. Pure so
+/// Linux CI pins the contract (the `windows` `HRESULT` type never leaves
+/// `win32`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn classify_coinit_hresult(hr: i32) -> Result<CoinitOwnership, ()> {
+    match hr {
+        COINIT_S_OK_I32 | COINIT_S_FALSE_I32 => Ok(CoinitOwnership::Owned),
+        RPC_E_CHANGED_MODE_I32 => Ok(CoinitOwnership::Guest),
+        _ => Err(()),
+    }
+}
+
 // ── Windows COM bring-up (cfg-gated; box-gated validation) ──────────────────
 
 #[cfg(windows)]
@@ -1100,24 +1147,34 @@ mod win32 {
     }
 
     /// COM apartment setup for one thread (`CoInitializeEx(MULTITHREADED)`,
-    /// mpv `ao_wasapi.c:init`). `S_OK`/`S_FALSE` (already MTA) both pass;
-    /// anything else (e.g. a hostile STA) fails honestly.
-    pub(super) fn co_init() -> Result<(), AudioError> {
-        use windows::Win32::Foundation::{S_FALSE, S_OK};
+    /// mpv `ao_wasapi.c:init`). `S_OK`/`S_FALSE` (already MTA) return
+    /// [`Owned`](super::CoinitOwnership::Owned); `RPC_E_CHANGED_MODE` (the
+    /// thread is already STA — winit's `OleInitialize` on the player
+    /// event-loop thread, which runs before `engine_load_file`) returns
+    /// [`Guest`](super::CoinitOwnership::Guest) instead of failing: the
+    /// caller proceeds on the foreign apartment and must skip
+    /// [`co_uninit`]. Anything else fails honestly.
+    pub(super) fn co_init() -> Result<super::CoinitOwnership, AudioError> {
         unsafe {
             let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-            if hr == S_OK || hr == S_FALSE {
-                Ok(())
-            } else {
-                Err(AudioError::Init(format!(
+            match super::classify_coinit_hresult(hr.0) {
+                Ok(super::CoinitOwnership::Guest) => {
+                    tracing::debug!(
+                        "WASAPI probe: thread already STA (foreign COM owner); continuing as guest"
+                    );
+                    Ok(super::CoinitOwnership::Guest)
+                }
+                Ok(owned) => Ok(owned),
+                Err(()) => Err(AudioError::Init(format!(
                     "WASAPI CoInitializeEx failed: {hr:?}"
-                )))
+                ))),
             }
         }
     }
 
-    /// Balanced teardown for [`co_init`]. Only call after a successful
-    /// `co_init` on the same thread.
+    /// Balanced teardown for [`co_init`]. Only call with
+    /// [`Owned`](super::CoinitOwnership::Owned) on the same thread — a
+    /// `Guest` must never uninitialize someone else's apartment.
     pub(super) fn co_uninit() {
         unsafe {
             CoUninitialize();
@@ -1299,9 +1356,10 @@ mod win32 {
     /// planner asks for catch-up. COM is MTA-initialized on this thread
     /// (balanced `CoUninitialize` at the end).
     pub(super) fn feed_worker(st: WorkerState, rx: std::sync::mpsc::Receiver<super::WorkerCmd>) {
-        if co_init().is_err() {
-            return;
-        }
+        let ownership = match co_init() {
+            Ok(o) => o,
+            Err(_) => return,
+        };
         let mut started = false;
         let mut paused = false;
         loop {
@@ -1340,7 +1398,9 @@ mod win32 {
             let _ = st.client.Stop();
             let _ = windows::Win32::Foundation::CloseHandle(st.event);
         }
-        co_uninit();
+        if ownership == super::CoinitOwnership::Owned {
+            co_uninit();
+        }
     }
 
     /// Worker entry: full bring-up on the worker thread (COM lives and dies
@@ -1352,16 +1412,21 @@ mod win32 {
         cmd_rx: std::sync::mpsc::Receiver<super::WorkerCmd>,
         ready_tx: std::sync::mpsc::Sender<super::WorkerReady>,
     ) {
-        if co_init().is_err() {
-            let _ = ready_tx.send(super::WorkerReady {
-                result: Err(AudioError::Init("WASAPI CoInitializeEx failed".to_owned())),
-            });
-            return;
-        }
+        let ownership = match co_init() {
+            Ok(o) => o,
+            Err(_) => {
+                let _ = ready_tx.send(super::WorkerReady {
+                    result: Err(AudioError::Init("WASAPI CoInitializeEx failed".to_owned())),
+                });
+                return;
+            }
+        };
         let opened = match open_device(mode, requested) {
             Ok(o) => o,
             Err(e) => {
-                co_uninit();
+                if ownership == super::CoinitOwnership::Owned {
+                    co_uninit();
+                }
                 let _ = ready_tx.send(super::WorkerReady { result: Err(e) });
                 return;
             }
@@ -1376,7 +1441,9 @@ mod win32 {
             let render: IAudioRenderClient = match opened.client.GetService() {
                 Ok(r) => r,
                 Err(e) => {
-                    co_uninit();
+                    if ownership == super::CoinitOwnership::Owned {
+                        co_uninit();
+                    }
                     let _ = ready_tx.send(super::WorkerReady {
                         result: Err(AudioError::Init(format!(
                             "WASAPI render-client service failed: {e}"
@@ -1388,7 +1455,9 @@ mod win32 {
             let clock: IAudioClock = match opened.client.GetService() {
                 Ok(c) => c,
                 Err(e) => {
-                    co_uninit();
+                    if ownership == super::CoinitOwnership::Owned {
+                        co_uninit();
+                    }
                     let _ = ready_tx.send(super::WorkerReady {
                         result: Err(AudioError::Init(format!(
                             "WASAPI clock service failed: {e}"
@@ -1420,29 +1489,48 @@ mod win32 {
                 let _ = worker.client.Stop();
                 let _ = windows::Win32::Foundation::CloseHandle(worker.event);
             }
-            co_uninit();
+            if ownership == super::CoinitOwnership::Owned {
+                co_uninit();
+            }
             return;
         }
         feed_worker(worker, cmd_rx);
+        // Balance this thread's own init (#1); the feed loop balanced its
+        // nested init (#2) before returning. Previously this leaked one
+        // apartment reference per bring-up on the success path.
+        if ownership == super::CoinitOwnership::Owned {
+            co_uninit();
+        }
     }
 
     /// Enumerate active render endpoints (mpv `list_devs` /
     /// `wasapi_list_devs`): id + default flag. Names come back as endpoint
-    /// ids (friendly-name property-store lookup is deferred with volume);
-    /// any failure yields an empty list, never a hard error — the same
+    /// ids (friendly-name property-store lookup is deferred with volume).
+    /// Only `DEVICE_STATE_ACTIVE` endpoints enumerate — disabled,
+    /// unplugged, and not-present devices are invisible by design (mpv
+    /// `create_enumerator` parity, `ao_wasapi_utils.c:858`); a box whose
+    /// speakers sit on a disabled device correctly selects past WASAPI.
+    /// Any failure yields an empty list, never a hard error — the same
     /// graceful rule as `cpal_backend::probe_output_devices`.
     pub(super) fn list_render_endpoints() -> Vec<AudioDeviceInfo> {
         // COM is per-thread: the backend thread never initializes it (the
-        // worker owns its own apartment), so enumerate under a balanced
-        // init/uninit pair owned by this call. Every failure below is
-        // debug-logged with its HRESULT: an empty list must be diagnosable
-        // as "no endpoints" vs "COM failed" from the log alone.
-        if let Err(e) = co_init() {
-            tracing::debug!(error = %e, "WASAPI endpoint probe: COM init failed");
-            return Vec::new();
-        }
+        // worker owns its own apartment), so enumerate under this call's own
+        // init — or as an STA guest when a foreign owner (winit drag-drop
+        // `OleInitialize` on the player event-loop thread) got here first.
+        // Every failure below is debug-logged with its HRESULT: an empty
+        // list must be diagnosable as "no endpoints" vs "COM failed" from
+        // the log alone.
+        let ownership = match co_init() {
+            Ok(o) => o,
+            Err(e) => {
+                tracing::debug!(error = %e, "WASAPI endpoint probe: COM init failed");
+                return Vec::new();
+            }
+        };
         let out = enumerate_endpoints();
-        co_uninit();
+        if ownership == super::CoinitOwnership::Owned {
+            co_uninit();
+        }
         out
     }
 
@@ -1992,6 +2080,54 @@ mod tests {
         // Clock ahead of commits saturates at zero (mpv's underrun branch).
         assert_eq!(device_delay_seconds(100, 200, 48_000), 0.0);
         assert_eq!(device_delay_seconds(100, 0, 0), 0.0);
+    }
+
+    // ── COM apartment classification (the audio-null root cause) ──────
+    //
+    // `d3d11_player` creates its winit window (STA via `OleInitialize`,
+    // drag-drop default-on) on the event-loop thread *before* calling
+    // `engine_load_file` there, so selection-time `CoInitializeEx(MTA)`
+    // returns `RPC_E_CHANGED_MODE`. The backend must proceed as a guest —
+    // never fail the probe, never uninitialize. These pin the pure
+    // classifier headless (the `windows` `HRESULT` type never leaves
+    // `win32`); the COM calls themselves stay box-gated.
+
+    #[test]
+    fn coinit_success_codes_take_ownership() {
+        // S_OK: this call initialized MTA; S_FALSE: already MTA. Both are
+        // refcounted, so both owe exactly one `CoUninitialize`.
+        assert_eq!(classify_coinit_hresult(0), Ok(CoinitOwnership::Owned));
+        assert_eq!(classify_coinit_hresult(1), Ok(CoinitOwnership::Owned));
+    }
+
+    #[test]
+    fn coinit_changed_mode_is_a_guest_not_a_failure() {
+        // RPC_E_CHANGED_MODE (0x80010106): a foreign STA owner lives on this
+        // thread — enumerate anyway, skip `CoUninitialize`. Treating this as
+        // a failure is what forced every player load onto the null backend.
+        assert_eq!(
+            classify_coinit_hresult(0x80010106u32 as i32),
+            Ok(CoinitOwnership::Guest)
+        );
+        assert_ne!(
+            classify_coinit_hresult(0x80010106u32 as i32),
+            Ok(CoinitOwnership::Owned),
+            "a guest must never uninitialize the foreign apartment"
+        );
+    }
+
+    #[test]
+    fn coinit_other_failures_stay_failures() {
+        // E_FAIL / E_ACCESSDENIED / E_INVALIDARG / E_OUTOFMEMORY: honest
+        // errors — the probe still yields an empty list, never a guest pass.
+        for hr in [
+            0x80004005u32 as i32,
+            0x80070005u32 as i32,
+            0x80070057u32 as i32,
+            0x8007000Eu32 as i32,
+        ] {
+            assert_eq!(classify_coinit_hresult(hr), Err(()), "hr {hr:#x}");
+        }
     }
 
     // ── staging: conversion, mixing, resampling ──────────────────────
