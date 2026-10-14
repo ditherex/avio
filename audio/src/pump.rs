@@ -215,6 +215,7 @@ impl AudioPump {
             return;
         }
         self.playing_mirror = playing;
+        tracing::debug!(playing, backend = self.backend.name(), "audio pump playing transition");
         if playing {
             let _ = self.backend.set_pause(false);
             self.backend.start();

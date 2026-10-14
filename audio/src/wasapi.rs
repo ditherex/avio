@@ -1979,7 +1979,17 @@ impl AudioBackend for WasapiBackend {
         // begins feeding staged audio (mpv `thread_resume` without the
         // reset, which the caller pairs with seeks explicitly). The trait
         // returns `()`, so a dead worker cannot fail here — `send_cmd`
-        // warns instead of dropping the command into the void.
+        // warns instead of dropping the command into the void. The call
+        // line below names whether a worker exists to receive it, so the
+        // box can tell "start() never ran" from "Start sent but unapplied".
+        #[cfg(windows)]
+        tracing::debug!(
+            target: "engine_audio",
+            has_worker = self.worker.is_some(),
+            "WASAPI start() called"
+        );
+        #[cfg(not(windows))]
+        tracing::debug!(target: "engine_audio", "WASAPI start() called");
         #[cfg(windows)]
         self.send_cmd("start", WorkerCmd::Start);
     }
