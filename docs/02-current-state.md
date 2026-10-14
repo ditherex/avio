@@ -494,3 +494,17 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     baseline 0 errors, header ✓, headless 547/547, C 10/10. Only `main`
     remains. Next: NDK toolchain wave (D2), VDPAU Nouveau proof, Tier-3
     live-present + VT cache wiring on boxes.
+49. Audit wave merged (coordinator, smallest-first): `docs/32` (player-core:
+    all rulings confirmed, 22 drifted cites + 1 dead symbol, 0 mismatches)
+    → `docs/33` (video: 1 serious fabricated `utils.c` cite killed + 6
+    minors + 2 stale wordings, all applied after pin-verification) →
+    `docs/34` (audio-misc: P2/P3 doc fixes applied; P1 downmix rows queued
+    as code task) → `docs/36` + `docs/37` (retention censuses: mpv holds 6,
+    ours 14, delta priced into pool 33). Cite-fix wave applied F1–F6 +
+    staged leftovers (header regen doc-only). Process lessons: future
+    briefs must force tree-grep before coding (stale-brief repeat), every
+    new mpv cite needs a grep line at review (third fabricated-cite
+    class), subagents get explicit worktree+branch names (shared-checkout
+    tangle this wave — repaired mid-flight, no loss). `docs/README.md`
+    index was found clobbered to 2 lines; rebuilt complete with all rows.
+    Only `main` remains.
