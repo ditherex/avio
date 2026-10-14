@@ -372,6 +372,12 @@ pub fn open_default_backend() -> Box<dyn AudioBackend> {
         if !wasapi_backend().list_devs().is_empty() {
             return wasapi_backend();
         }
+        // Fail-closed diagnostic (W-1): the feature is built but no render
+        // endpoint enumerates (headless VM, no default device, or a
+        // non-Windows host where the `windows` calls compile out), so
+        // selection keeps falling through to the interim/headless arms
+        // below. Never silent, never a panic — audio must not break video.
+        tracing::debug!("WASAPI backend unavailable (no render endpoints); falling back");
     }
     // 4. Interim audible backend when a device enumerates.
     #[cfg(feature = "cpal-output")]

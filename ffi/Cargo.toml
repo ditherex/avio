@@ -76,6 +76,16 @@ linux-nvdec-vulkan = [
 # legacy CPU passthrough — never silent, never a new warning.
 cpu-present = ["engine-present/cpu-present"]
 
+# Phase 5 (Windows): shared-mode WASAPI audible output (primary per
+# docs/08-audio-design.md §3). Forwards to `engine-audio/wasapi` so
+# `open_default_backend()` can select shared-mode WASAPI in ffi builds
+# instead of always falling back to null (docs/38-win-audio-gaps.md W-1).
+# Default OFF so default builds never need system audio headers. On
+# non-Windows hosts the feature resolves to the pure-Rust module only
+# (negotiation/feed math + graceful-unavailable paths); audible proof is
+# a Windows-box job (docs/38 W-2).
+wasapi = ["engine-audio/wasapi"]
+
 [dependencies]
 engine-audio     = { path = "../audio" }
 engine-core      = { path = "../core" }
