@@ -12,7 +12,10 @@ use engine_gpu_d3d::D3dFrame;
 use engine_gpu_metal::MetalDevice;
 
 use super::OutputFrame;
-#[cfg(any(test, feature = "cpu-present"))]
+/// Gated exactly like the Tier-3 code below that names these: without
+/// `cpu-present` nothing in this module references them (tests reach the
+/// helpers through the crate-root re-export instead).
+#[cfg(feature = "cpu-present")]
 use super::present::{
     PresentTier, Tier3Format, probe_present_tier, tier3_present_args, tier3_upload_format,
 };
