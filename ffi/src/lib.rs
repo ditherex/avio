@@ -1701,35 +1701,37 @@ impl EngineCtx {
         };
         let (sw, sh) = (swapchain.width(), swapchain.height());
         let mut conv_guard = self.d3d11_converter.lock();
+        // SAR/DAR sizing (aspect agent) → dest-rect consumption.
+        //
+        // The converter is built at container dims, but the Blt below no
+        // longer blits full-frame by design: the DAR-correct content rect
+        // for this frame is computed here (pure, headless-tested
+        // `fit_content_rect`) and threaded into `present_frame` → the
+        // converter's per-Blt stream dest rect, so SAR≠1:1 content
+        // pillarboxes/letterboxes instead of stretching (the 1080x1080-WebM
+        // symptom). mpv derives the same display size from SAR
+        // (`mp_image_params_get_dsize`, `../mpv/video/mp_image.c:779-795`)
+        // and fits it into the window keep-aspect (`mp_get_src_dst_rects`,
+        // `../mpv/video/out/aspect.c:128-221`); mpv's D3D11 path sets a
+        // *source* rect (`vf_d3d11vpp.c:386`) but no dest rect anywhere
+        // under `../mpv/video/`, so the dest-rect application itself is an
+        // avio extension past the oracle — box-gated per `docs/20`
+        // (converter.rs marks the extrapolated lines).
+        //
+        // Computed on every present (cheap pure fn): the rect can change
+        // per frame without a converter rebuild, and the converter applies
+        // it per Blt. 1:1/unspecified SAR yields the full rect — the
+        // converter then disables the dest-rect state and Blts exactly as
+        // before, no behaviour change. The debug report below runs only on
+        // converter (re)build, never per frame, so the box run can compare
+        // intent vs PNG without log spam.
+        let (dw, dh) = out.sar.display_size(d3d.width, d3d.height);
+        let fit = engine_decode::fit_content_rect(dw, dh, sw, sh);
         let stale = conv_guard
             .as_ref()
             .map(|c| !c.geometry_matches(d3d.width, d3d.height, sw, sh))
             .unwrap_or(true);
         if stale {
-            // SAR/DAR sizing (aspect agent).
-            //
-            // The converter below is built at container dims and `blt` is
-            // full-frame by design ("No source/dest rects are set, so conversion
-            // is full-frame" — `gpu-d3d/src/converter.rs`): for SAR≠1:1 content
-            // this stretches the display aspect, which is the 1080x1080-WebM
-            // symptom. mpv never stretches: `mp_image_params_get_dsize`
-            // (`../mpv/video/mp_image.c:779-795`) derives the display size from
-            // SAR and `mp_get_src_dst_rects` (`../mpv/video/out/aspect.c:128-221`)
-            // fits it into the window keep-aspect (letterbox/pillarbox).
-            //
-            // The DAR-correct content rect for this frame is computed here
-            // (pure, headless-tested `fit_content_rect`) and reported at debug
-            // level when it differs from the full backbuffer, so the box run can
-            // compare intent vs PNG. Runs only on converter (re)build, never per
-            // frame. 1:1/unspecified SAR yields the full rect — no log, no
-            // behaviour change. Actually consuming the rect (dest-rect
-            // `VideoProcessorBlt` instead of full-frame) is the box follow-up:
-            // mpv's D3D11 path sets a *source* rect (`vf_d3d11vpp.c:386`) but no
-            // dest rect anywhere under `../mpv/video/`, so there is no upstream
-            // sequence to port — per `docs/20`, the dest-rect form is measured on
-            // the Windows box first, never inferred here.
-            let (dw, dh) = out.sar.display_size(d3d.width, d3d.height);
-            let fit = engine_decode::fit_content_rect(dw, dh, sw, sh);
             if fit != (0, 0, sw.max(1), sh.max(1)) {
                 tracing::debug!(
                     coded_w = d3d.width,
@@ -1742,7 +1744,7 @@ impl EngineCtx {
                     swap_h = sh,
                     fit_rect = ?fit,
                     "DAR-correct content rect differs from full backbuffer \
-                     (converter still blts full-frame; dest-rect follow-up pending)"
+                     (consumed as the VideoProcessor dest rect)"
                 );
             }
             match VideoConverter::create(device, d3d.width, d3d.height, sw, sh) {
@@ -1754,7 +1756,7 @@ impl EngineCtx {
             }
         }
         let converter = conv_guard.as_ref().expect("converter just built");
-        match swapchain.present_frame(device, converter, d3d, 1) {
+        match swapchain.present_frame(device, converter, d3d, 1, fit) {
             Ok(()) => 0,
             Err(e) => {
                 self.set_error(&e.into());
