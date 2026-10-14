@@ -30,8 +30,8 @@ ash               = { workspace = true, optional = true }
 
 [build-dependencies]
 # Used by build.rs to locate libplacebo and vulkan include paths.
-pkg-config = "0.3"
+pkg-config = "0.3.34"
 # Compiles the C shim (engine_placebo_shim.c) when the `libplacebo` feature is
 # enabled. Non-optional because build.rs references it unconditionally; the
 # shim is only actually compiled when CARGO_FEATURE_LIBPLACEBO is set.
-cc = "1"
+cc = "1.8.0"

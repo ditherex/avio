@@ -69,4 +69,4 @@ ash              = { workspace = true, optional = true }
 windows          = { workspace = true, optional = true }
 
 [build-dependencies]
-pkg-config = "0.3"
+pkg-config = "0.3.34"

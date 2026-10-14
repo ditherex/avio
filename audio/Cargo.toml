@@ -22,7 +22,7 @@ rubato = { workspace = true, optional = true }
 # feature needs the system library `libpipewire-0.3` (PipeWire >= 0.3) at
 # build time and a running PipeWire daemon at runtime; default builds never
 # touch it. MIT license, matching the workspace.
-pipewire = { version = "0.10", optional = true }
+pipewire = { version = "0.10.1", optional = true }
 # Native Windows backend (Phase 5, WASAPI leg): the `wasapi` crate
 # (HEnquist/wasapi-rs v0.26.x, MIT) over the pinned workspace `windows`
 # crate (same one the D3D backend uses; `wasapi` requires `windows ^0.62.2`,

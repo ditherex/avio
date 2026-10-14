@@ -26,7 +26,7 @@ ffmpeg-sys-next = { workspace = true, optional = true }
 libc             = { workspace = true, optional = true }
 
 [dev-dependencies]
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [[example]]
 name              = "phase0_dump"
