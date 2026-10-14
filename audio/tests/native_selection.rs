@@ -90,3 +90,55 @@ fn selection_prefers_the_platform_default_over_null() {
     #[cfg(feature = "cpal-output")]
     assert!(matches!(backend.name(), "null" | "cpal"));
 }
+
+#[test]
+fn wasapi_backend_names_itself_and_probes_headless_safe() {
+    // Naming never needs a device; probing never hangs. Off Windows the
+    // `windows` calls compile out, so enumeration is empty by construction
+    // (pinned); on Windows the count is reported, never asserted here.
+    #[cfg(feature = "wasapi")]
+    {
+        assert_eq!(engine_audio::wasapi_backend().name(), "wasapi");
+        let devs = engine_audio::wasapi_backend().list_devs();
+        #[cfg(not(target_os = "windows"))]
+        assert!(devs.is_empty());
+        #[cfg(target_os = "windows")]
+        eprintln!("wasapi render endpoints enumerated: {}", devs.len());
+    }
+}
+
+#[test]
+fn wasapi_selection_prefers_shared_mode_over_null_when_built() {
+    // W-1 selection contract (docs/38-win-audio-gaps.md item 1): with the
+    // `wasapi` feature built, `open_default_backend()` prefers shared-mode
+    // WASAPI whenever a render endpoint enumerates, and falls back (with a
+    // diagnostic, never silent, never a panic) otherwise. Headless this
+    // pins the fallback half; the audible half is box-gated (W-2).
+    #[cfg(feature = "wasapi")]
+    {
+        let backend = open_default_backend();
+        if engine_audio::wasapi_backend().list_devs().is_empty() {
+            eprintln!(
+                "SKIP: no WASAPI render endpoints on this machine (headless) — selection falls back past wasapi"
+            );
+            assert!(
+                matches!(backend.name(), "null" | "cpal" | "pipewire" | "auhal"),
+                "wasapi with no endpoints must fall back, got {}",
+                backend.name()
+            );
+        } else {
+            // An endpoint enumerates (Windows-only by construction): the
+            // higher-priority arms cannot fire there, so shared-mode WASAPI
+            // must win. Audible proof stays box-gated (docs/38 W-2).
+            #[cfg(target_os = "windows")]
+            assert_eq!(backend.name(), "wasapi");
+            #[cfg(not(target_os = "windows"))]
+            eprintln!("SKIP: WASAPI endpoints off Windows are unexpected — triage the machine, not the code");
+        }
+    }
+    #[cfg(not(feature = "wasapi"))]
+    {
+        // Unbuilt: the wasapi arm compiles out, so selection never names it.
+        assert_ne!(open_default_backend().name(), "wasapi");
+    }
+}
