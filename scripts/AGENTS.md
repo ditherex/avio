@@ -9,6 +9,7 @@ Fresh-box → green baseline. Full doc: `README.md` (this dir). Versions: `docs/
 ./scripts/verify.sh               # session-start check; green before writing code
 ./scripts/setup-cargo-config.sh   # regen .cargo/config.toml + /tmp/avio-env.sh per worktree
 ./scripts/setup-mpv.sh            # clone/pull ../mpv only
+./scripts/setup-skills.sh         # (re)provision opencode skills: .opencode/skills + global packs + opencode.json
 python3 scripts/ste-lint.py AGENTS.md CLAUDE.md <crate>/AGENTS.md  # writing-rules lint, exit 1 on hard violations
 source /tmp/avio-env.sh
 ```

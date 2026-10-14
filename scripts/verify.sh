@@ -16,6 +16,10 @@ rustc --version
 echo "== mpv reference =="
 [ -d ../mpv/.git ] && git -C ../mpv log --oneline -1 || echo "WARN: ../mpv missing — run ./scripts/setup-mpv.sh"
 
+echo "== opencode skills =="
+[ -f opencode.json ] || [ -f opencode.jsonc ] || echo "WARN: no opencode.json — run ./scripts/setup-skills.sh"
+[ -d .opencode/skills/rust-skills ] || echo "WARN: project skills missing — run ./scripts/setup-skills.sh"
+
 echo "== native libs =="
 if command -v pkg-config >/dev/null; then
     export PKG_CONFIG_PATH="$HOME/.nix-profile/lib/pkgconfig:$HOME/.nix-profile/share/pkgconfig"

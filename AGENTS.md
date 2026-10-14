@@ -31,8 +31,9 @@ git clone https://git.bangersys.xyz/bangersys/avio.git && cd avio
 `bootstrap.sh` installs the Rust toolchain, the native libs, and the mpv
 reference. It writes the machine-specific `.cargo/config.toml`. It runs the
 baseline check. The first run takes 5–15 minutes. Re-running is safe.
-Details: `scripts/README.md`.
-
+Details: `scripts/README.md`. It also provisions opencode skills
+(`scripts/setup-skills.sh` installs project `.opencode/skills/`, global packs,
+and a default `opencode.json`). Invoke skills with `@<skill-id>`.
 4. Source the env file in every new shell. Regenerate the file when it is
    missing.
 

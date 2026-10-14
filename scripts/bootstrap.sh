@@ -11,6 +11,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 ./scripts/setup-cargo-config.sh
 source /tmp/avio-env.sh
 ./scripts/setup-mpv.sh
+./scripts/setup-skills.sh
 ./scripts/verify.sh
 
 echo ""

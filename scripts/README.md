@@ -10,6 +10,7 @@ fresh container). Run from the **repo root**. No root/sudo required.
 | `setup-native.sh` | `nix-env` native libs: FFmpeg, libclang, libva, Vulkan, libplacebo, pkg-config, xcb, wayland |
 | `setup-cargo-config.sh` | Writes gitignored `.cargo/config.toml` with `[env] force=true` pins discovered from the installed profile (never hardcodes `/nix/store` hashes) |
 | `setup-mpv.sh` | Clones `https://github.com/mpv-player/mpv.git` to `../mpv` (sibling, `--depth 1`); pulls if present |
+| `setup-skills.sh` | Provisions opencode skills from git (no npm): project `.opencode/skills/` (rust packs) + global `~/.config/opencode/skills` (7 packs + STE100 + pstack/poteto + agents); writes default `opencode.json` if absent |
 | `verify.sh` | Toolchain + pkg-config + baseline `cargo check` + `xtask check-header` |
 
 ```sh

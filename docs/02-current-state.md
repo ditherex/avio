@@ -535,3 +535,19 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     stub/baseline/msvc-audio+ffi 0 errors, header ✓, headless 574/574,
     audio 110/110. Only `main` remains. Next: audible A1 read through
     the telemetry lines (Start ack → first feed → heartbeat).
+53. Skills auto-provisioning + full re-provision (coordinator): box was
+    fully wiped (no toolchain, profile, cargo config, or mpv) and rebuilt
+    via `bootstrap.sh` green; `../ffmpeg` cloned depth-1 as decode
+    reference. New `scripts/setup-skills.sh` (git-only, no npm) provisions
+    project `.opencode/skills/` (27 rust skills) + global
+    `~/.config/opencode/skills` (719 loadable: 7 packs + STE100 + pstack)
+    + default `opencode.json`; wired into `bootstrap.sh` + `verify.sh`
+    gate, gitignored, ste-lint 0 hard. pstack installs file-copy style
+    (no node build for its `index.js` plugin tools): 49 skills + the 2
+    `agents/` subagents; plain `reflect`/`tdd` IDs belong to poteto-mode
+    routing (incumbents kept as `reza-*`). Upstream repos ship ~450
+    dangling `SKILL.md` symlinks — script prunes unloadable dirs every
+    run. Full matrix on the merged tree: stub/baseline/all-targets 0
+    errors, header ✓, headless 0 failed, format_coverage 3/3, C 10/10
+    ALL GREEN. Uncommitted: `setup-skills.sh`, `opencode.json`,
+    AGENTS.md/scripts docs, `.gitignore`.
