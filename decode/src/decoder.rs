@@ -2529,11 +2529,11 @@ mod cpu_frame_materialise_tests {
     fn yuv420p_retry_rejects_odd_dimensions() {
         use ffmpeg_sys_next::AVPixelFormat;
         // SAFETY: `frame` is immediately moved into an `AvFrameGuard`.
-        let frame = unsafe { synthetic_yuv420p_frame(62, 48) };
+        let frame = unsafe { synthetic_yuv420p_frame(63, 48) };
         let err = materialise_retry_from_raw(
             frame,
             AVPixelFormat::AV_PIX_FMT_YUV420P as i32,
-            62,
+            63,
             48,
         )
         .expect_err("odd-width YUV420P must be rejected");
@@ -2771,7 +2771,10 @@ mod cpu_frame_materialise_tests {
     fn extract_from_lavfi_mpeg4_yuv420p_fixture() {
         use std::process::Command;
 
-        let dir = fixture_dir();
+        // Own subdirectory: the NV12 fixture test above shares the pid
+        // namespace, and both tests run in parallel — a shared dir races
+        // `remove_dir` against the sibling's encode/decode.
+        let dir = fixture_dir().join("mpeg4");
         if let Err(e) = std::fs::create_dir_all(&dir) {
             eprintln!("SKIP: cannot create fixture dir {}: {e}", dir.display());
             return;
