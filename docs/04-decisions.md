@@ -2,6 +2,19 @@
 
 Recorded decisions with rationale. New entries go on top. Dates are approximate (session dates).
 
+## 2026-10-14 — `d3d11-sw-upload` feature lights the Tier-2 arm on the box
+
+The Tier-2 D3D11 arm needs `to_cpu_frame` (`engine-decode/ffmpeg`), but
+no ffi-visible cfg distinguishes "box with sysroot" from the
+sysroot-free msvc cross-check — the linux-features proxy stays off on
+Windows builds, so the arm compiled out where it is needed. New
+box-only feature `d3d11-sw-upload = ["engine-decode/ffmpeg"]`,
+deliberately NOT implied by `d3d11` (same non-coupling rule as the
+interop rows): the cross-check omits it and stays green, the box
+enables `--features d3d11,d3d11-sw-upload` for Pixel-1. Widens feature
+surface by one additive flag; no new externs, no default change, Linux
+builds never enable it.
+
 ## 2026-10-13 — Box-validation player harness (example, not product)
 
 `ffi/examples/d3d11_player/` (Pixel-1/2 runbook runner: winit window +

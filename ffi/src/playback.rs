@@ -1301,8 +1301,9 @@ impl Renderer {
         // observability. No new warning state.
         //
         // cfg rationale: `to_cpu_frame` lives behind
-        // `engine-decode/ffmpeg`, which in this crate is enabled only
-        // through `linux-vaapi-vulkan` / `linux-nvdec-vulkan` (same proxy
+        // `engine-decode/ffmpeg`, which in this crate is enabled through
+        // `linux-vaapi-vulkan` / `linux-nvdec-vulkan` or, on the Windows
+        // box that owns a FFmpeg sysroot, `d3d11-sw-upload` (same proxy
         // as `materialize_tier3_cpu` below). The `d3d11` feature
         // deliberately does NOT imply it (see `[features]` in
         // `ffi/Cargo.toml`: coupling it would force a Windows FFmpeg
@@ -1312,7 +1313,11 @@ impl Renderer {
         #[cfg(all(
             target_os = "windows",
             feature = "d3d11",
-            any(feature = "linux-vaapi-vulkan", feature = "linux-nvdec-vulkan")
+            any(
+                feature = "linux-vaapi-vulkan",
+                feature = "linux-nvdec-vulkan",
+                feature = "d3d11-sw-upload"
+            )
         ))]
         if let Some(device) = self.d3d11_device.as_ref() {
             match frame.to_cpu_frame() {
@@ -2290,6 +2295,27 @@ impl PlaybackSession {
             None => {
                 let mut r = Renderer::new();
                 r.attach_d3d12_device(device);
+                self.renderer = Some(r);
+            }
+        }
+    }
+
+    /// Attach the CPU presenter slot (cloned at spawn) so it moves into
+    /// the render thread at spawn. Mirrors `attach_d3d12_device`. Ships
+    /// empty (`None`) until the Mode-B window wiring lands with a live
+    /// presenter — the forwarder alone changes no behavior. Gated like the
+    /// `Renderer` method and the `CpuPresenter` type: without
+    /// `cpu-present` neither exists.
+    #[cfg(feature = "cpu-present")]
+    pub(crate) fn attach_cpu_presenter(
+        &mut self,
+        presenter: Option<engine_present::CpuPresenter>,
+    ) {
+        match &mut self.renderer {
+            Some(r) => r.attach_cpu_presenter(presenter),
+            None => {
+                let mut r = Renderer::new();
+                r.attach_cpu_presenter(presenter);
                 self.renderer = Some(r);
             }
         }

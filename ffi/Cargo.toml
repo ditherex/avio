@@ -29,6 +29,16 @@ default = []
 # diagnostic instead of rendering — never silent.
 d3d11 = ["engine-gpu-d3d/d3d11"]
 
+# Phase 4 (Windows, box-only): software-decode bytes for the Tier-2 D3D11
+# upload arm (`render_software` windows+d3d11 branch). Enables
+# `engine-decode/ffmpeg` — which needs a Windows FFmpeg sysroot, so the
+# sysroot-free msvc cross-check MUST omit this feature (the arm compiles
+# out there; stub/msvc-alone builds stay byte-identical). The Windows box
+# enables it explicitly: `--features d3d11,d3d11-sw-upload` alongside the
+# interop row (Pixel-1 runbook). Separated from `d3d11` (rather than
+# implied) to preserve the cross-check that guards every Windows-only arm.
+d3d11-sw-upload = ["engine-decode/ffmpeg"]
+
 # Phase 4 (Windows): D3D12 wrapped-device ownership + committed-resource
 # upload + DXGI swapchain tail (2026-10-12 decision: v1 is D3D11 staging →
 # CpuFrame → committed-resource upload → present; no readback heap, no
