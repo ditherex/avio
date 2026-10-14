@@ -157,9 +157,19 @@ impl AudioPump {
         if self.format != Some(fmt) {
             match self.backend.init(fmt) {
                 Ok(adopted) => {
-                    self.format = Some(adopted);
+                    // Record the REQUESTED format, not the negotiated one:
+                    // backends may absorb a difference internally (e.g.
+                    // WASAPI negotiates packed f32 while the stream
+                    // delivers planar f32, interleaving on write), and
+                    // storing `adopted` would re-init on every frame since
+                    // `from_frame` keeps returning `fmt`. This comparison
+                    // detects source-format changes, which is the only
+                    // thing that legitimately requires re-init. The
+                    // negotiated shape stays visible in the log line.
+                    self.format = Some(fmt);
                     tracing::info!(
-                        format = %adopted,
+                        requested = %fmt,
+                        adopted = %adopted,
                         backend = self.backend.name(),
                         "audio backend configured"
                     );
@@ -416,6 +426,81 @@ mod tests {
         // A good frame still negotiates afterwards (the drop is not fatal).
         p.feed(s16_frame(0, 48_000, 2, 1024));
         assert_eq!(p.frames_written(), 1);
+    }
+
+    #[test]
+    fn negotiated_format_mismatch_does_not_reinit_every_frame() {
+        // WASAPI-shape regression: the stream delivers planar f32 while the
+        // backend negotiates packed f32 (interleaving on write). The pump
+        // must init once for the repeated request, not once per frame —
+        // per-frame re-init resets the device and nothing ever plays.
+        use std::sync::atomic::AtomicUsize;
+
+        fn planar_frame(pts_us: i64) -> AudioFrame {
+            let (sample_rate, channels, nb_samples) = (48_000, 2, 480);
+            AudioFrame {
+                pts_us,
+                sample_rate,
+                channels,
+                sample_fmt: SampleFormat::FloatPlanar.av_value(),
+                nb_samples,
+                data: vec![0u8; (nb_samples * channels * 4) as usize],
+                frame_number: 0,
+            }
+        }
+
+        struct ConvertingBackend {
+            inits: Arc<AtomicUsize>,
+        }
+        impl AudioBackend for ConvertingBackend {
+            fn name(&self) -> &'static str {
+                "converting"
+            }
+            fn init(&mut self, requested: AudioFormat) -> Result<AudioFormat, AudioError> {
+                self.inits.fetch_add(1, Ordering::Relaxed);
+                // Absorb planar→packed like WASAPI shared mode: report the
+                // packed device format while the stream stays planar.
+                Ok(AudioFormat {
+                    format: SampleFormat::Float,
+                    ..requested
+                })
+            }
+            fn uninit(&mut self) {}
+            fn reset(&mut self) {}
+            fn set_pause(&mut self, _paused: bool) -> Result<(), AudioError> {
+                Ok(())
+            }
+            fn start(&mut self) {}
+            fn write(&mut self, _frame: &AudioFrame) -> Result<(), AudioError> {
+                Ok(())
+            }
+            fn get_state(&self) -> AudioBackendState {
+                AudioBackendState::default()
+            }
+            fn list_devs(&self) -> Vec<AudioDeviceInfo> {
+                vec![]
+            }
+        }
+
+        let inits = Arc::new(AtomicUsize::new(0));
+        let mut p = AudioPump::new(
+            Box::new(ConvertingBackend {
+                inits: Arc::clone(&inits),
+            }),
+            Arc::new(MediaClock::new()),
+        );
+        p.feed(planar_frame(0));
+        p.feed(planar_frame(10_000));
+        p.feed(planar_frame(20_000));
+        assert_eq!(p.frames_written(), 3);
+        assert_eq!(
+            inits.load(Ordering::Relaxed),
+            1,
+            "one negotiation for a repeating request, not one per frame"
+        );
+        // The recorded format is the requested (planar) one — the
+        // comparison tracks source changes, not negotiation results.
+        assert_eq!(p.format().unwrap().format, SampleFormat::FloatPlanar);
     }
 
     #[test]
