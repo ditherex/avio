@@ -173,6 +173,16 @@ impl AudioPump {
                         backend = self.backend.name(),
                         "audio backend configured"
                     );
+                    // Start-after-init ordering (mpv ao_init→start): when the
+                    // session is already playing, the mirror transition fired
+                    // before any worker existed (`start()` found
+                    // `has_worker=false` and the command went nowhere), and
+                    // init only now brings the worker live. Start here so the
+                    // first frames actually stream; later transitions still
+                    // flow through `sync_playing` untouched.
+                    if self.playing_mirror {
+                        self.backend.start();
+                    }
                 }
                 Err(e) => {
                     if !self.warned_format {
@@ -217,8 +227,15 @@ impl AudioPump {
         self.playing_mirror = playing;
         tracing::debug!(playing, backend = self.backend.name(), "audio pump playing transition");
         if playing {
-            let _ = self.backend.set_pause(false);
-            self.backend.start();
+            // Start only once a backend is negotiated (`format` set by the
+            // first feed's init): pre-first-feed no worker exists yet and
+            // the command would go nowhere — init-completion in `feed`
+            // starts instead (mpv ao_init→start ordering). Pause→resume
+            // stays the single steady-state starter.
+            if self.format.is_some() {
+                let _ = self.backend.set_pause(false);
+                self.backend.start();
+            }
         } else if let Err(e) = self.backend.set_pause(true) {
             tracing::warn!("audio backend pause failed: {e}");
         }
@@ -502,6 +519,74 @@ mod tests {
         // The recorded format is the requested (planar) one — the
         // comparison tracks source changes, not negotiation results.
         assert_eq!(p.format().unwrap().format, SampleFormat::FloatPlanar);
+    }
+
+    #[test]
+    fn start_fires_on_init_completion_while_playing() {
+        // The box proved this ordering gap: `sync_playing(true)` fires
+        // before the first fed frame, so `start()` finds no worker yet and
+        // the command goes nowhere; init later brings the worker live but
+        // nobody re-sends. Init-completion while playing must start.
+        use std::sync::atomic::AtomicUsize;
+        struct CountingBackend {
+            starts: Arc<AtomicUsize>,
+        }
+        impl AudioBackend for CountingBackend {
+            fn name(&self) -> &'static str {
+                "counting"
+            }
+            fn init(&mut self, requested: AudioFormat) -> Result<AudioFormat, AudioError> {
+                Ok(requested)
+            }
+            fn uninit(&mut self) {}
+            fn reset(&mut self) {}
+            fn set_pause(&mut self, _paused: bool) -> Result<(), AudioError> {
+                Ok(())
+            }
+            fn start(&mut self) {
+                self.starts.fetch_add(1, Ordering::Relaxed);
+            }
+            fn write(&mut self, _frame: &AudioFrame) -> Result<(), AudioError> {
+                Ok(())
+            }
+            fn get_state(&self) -> AudioBackendState {
+                AudioBackendState::default()
+            }
+            fn list_devs(&self) -> Vec<AudioDeviceInfo> {
+                vec![]
+            }
+        }
+        fn counting_pump(starts: &Arc<AtomicUsize>) -> AudioPump {
+            AudioPump::new(
+                Box::new(CountingBackend {
+                    starts: Arc::clone(starts),
+                }),
+                Arc::new(MediaClock::new()),
+            )
+        }
+
+        // Playing before the first feed: the mirror transition finds no
+        // init yet, so init-completion must start exactly once.
+        let starts = Arc::new(AtomicUsize::new(0));
+        let mut p = counting_pump(&starts);
+        p.sync_playing(true);
+        p.feed(s16_frame(0, 48_000, 2, 480));
+        assert_eq!(p.frames_written(), 1);
+        assert_eq!(
+            starts.load(Ordering::Relaxed),
+            1,
+            "init-completion while playing starts the backend exactly once"
+        );
+
+        // Feed-then-play: the mirror transition carries the single start.
+        let starts = Arc::new(AtomicUsize::new(0));
+        let mut p = counting_pump(&starts);
+        p.feed(s16_frame(0, 48_000, 2, 480));
+        assert_eq!(starts.load(Ordering::Relaxed), 0);
+        p.sync_playing(true);
+        assert_eq!(starts.load(Ordering::Relaxed), 1);
+        p.feed(s16_frame(10_000, 48_000, 2, 480));
+        assert_eq!(starts.load(Ordering::Relaxed), 1);
     }
 
     #[test]
