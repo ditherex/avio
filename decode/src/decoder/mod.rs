@@ -42,7 +42,10 @@ mod guards;
 #[cfg(feature = "ffmpeg")]
 pub(crate) use guards::{AvFrameGuard, GetFormatCtx};
 mod negotiate;
+// Some names below are consumed only by the probe/negotiation test modules
+// under `cfg(test)`; the scoped allow keeps the non-test build quiet.
 #[cfg(feature = "ffmpeg")]
+#[allow(unused_imports)]
 pub(crate) use negotiate::{
     get_format_callback_for, get_format_cuda, get_format_mediacodec, get_format_vaapi,
     get_format_vdpau, hwaccel_format_flagged, offer_contains,

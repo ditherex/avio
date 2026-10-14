@@ -7,9 +7,7 @@ use super::GetFormatCtx;
 #[cfg(feature = "ffmpeg")]
 use std::sync::atomic::AtomicBool;
 #[cfg(feature = "ffmpeg")]
-use std::sync::Arc;
-#[cfg(feature = "ffmpeg")]
-use crate::{DecodeError, HwAccelKind};
+use crate::HwAccelKind;
 #[cfg(feature = "ffmpeg")]
 use super::{
     d3d11_needs_shader_resource, d3d11_pool_size, hw_frames_pool_size, D3D11_MAX_EMBEDDER_HELD,
@@ -627,6 +625,7 @@ mod negotiation_tests {
     use super::*;
     use crate::decoder::VideoDecoder;
     use crate::hw_frame::HwSurfaceHandle;
+    use std::sync::Arc;
     use crate::hw_frame::ColorMetadata;
     use ffmpeg_sys_next::AVPixelFormat;
 
