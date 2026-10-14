@@ -1434,8 +1434,11 @@ mod win32 {
     pub(super) fn list_render_endpoints() -> Vec<AudioDeviceInfo> {
         // COM is per-thread: the backend thread never initializes it (the
         // worker owns its own apartment), so enumerate under a balanced
-        // init/uninit pair owned by this call.
-        if co_init().is_err() {
+        // init/uninit pair owned by this call. Every failure below is
+        // debug-logged with its HRESULT: an empty list must be diagnosable
+        // as "no endpoints" vs "COM failed" from the log alone.
+        if let Err(e) = co_init() {
+            tracing::debug!(error = %e, "WASAPI endpoint probe: COM init failed");
             return Vec::new();
         }
         let out = enumerate_endpoints();
@@ -1448,7 +1451,13 @@ mod win32 {
             let enumerator: IMMDeviceEnumerator =
                 match CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) {
                     Ok(e) => e,
-                    Err(_) => return Vec::new(),
+                    Err(e) => {
+                        tracing::debug!(
+                            error = %e,
+                            "WASAPI endpoint probe: CoCreateInstance(MMDeviceEnumerator) failed"
+                        );
+                        return Vec::new();
+                    }
                 };
             let default_id = enumerator
                 .GetDefaultAudioEndpoint(eRender, eConsole)
@@ -1457,7 +1466,13 @@ mod win32 {
                 .unwrap_or_default();
             let collection = match enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
                 Ok(c) => c,
-                Err(_) => return Vec::new(),
+                Err(e) => {
+                    tracing::debug!(
+                        error = %e,
+                        "WASAPI endpoint probe: EnumAudioEndpoints(eRender, ACTIVE) failed"
+                    );
+                    return Vec::new();
+                }
             };
             let count = collection.GetCount().unwrap_or(0);
             let mut out = Vec::new();
@@ -1479,6 +1494,11 @@ mod win32 {
             if !out.is_empty() && !out.iter().any(|d| d.is_default) {
                 out[0].is_default = true;
             }
+            tracing::debug!(
+                endpoints = out.len(),
+                has_default = out.iter().any(|d| d.is_default),
+                "WASAPI endpoint probe done"
+            );
             out
         }
     }
