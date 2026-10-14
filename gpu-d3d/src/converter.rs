@@ -118,7 +118,11 @@ pub fn dest_rect_is_full_frame(rect: DestRect, out_w: u32, out_h: u32) -> bool {
 /// error, never a stretched or out-of-bounds Blt — the module's geometry
 /// policy). `fit_content_rect` output always validates; anything else is a
 /// caller bug.
-pub fn normalize_dest_rect(rect: DestRect, out_w: u32, out_h: u32) -> Result<DestRect, &'static str> {
+pub fn normalize_dest_rect(
+    rect: DestRect,
+    out_w: u32,
+    out_h: u32,
+) -> Result<DestRect, &'static str> {
     let (ow, oh) = (out_w.max(1), out_h.max(1));
     let (x0, y0, x1, y1) = rect;
     let (l, r) = (x0.min(x1), x0.max(x1));
