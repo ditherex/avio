@@ -124,6 +124,23 @@
 //!   `Initialize` is never called directly, per the crate contract (direct
 //!   init would leave `bytes_per_frame` unset and corrupt `write_to_device`).
 //!
+//! # Worker observability (box-driven addendum — logs only, no behavior change)
+//!
+//! * `WorkerTelemetry` (iterations / signaled / quiet_slices / feeds /
+//!   frames_filled / underrun_frames) + `log_heartbeat` every 40 wait slices
+//!   (~10 s) → new: the box distinguishes "never started" (no Start ack,
+//!   feeds 0), "event quiet" (Start ack, signaled 0, quiet_slices growing),
+//!   and "feeding silence" (frames growing with underruns) from logs alone.
+//! * Start/pause/reset/shutdown apply acks in `apply_cmd`, a first-feed
+//!   proof line, and warns on every previously-silent worker death
+//!   (`feed_worker` COM-init failure, feed-error loop exit with totals) →
+//!   new: no worker exit is silent anymore.
+//! * `send_cmd` (backend side: `join.is_finished()` + send-result warns) →
+//!   the old `let _` sends in `start`/`set_pause`/`reset`/`teardown_worker`.
+//!   The trait forces `start`/`reset` to `()` and `set_pause` to stay `Ok`
+//!   (pause-emulation must not break), so warn is the loud channel.
+//!   `teardown_worker` additionally warns on worker panic at join.
+//!
 //! Version compat (verified, not guessed): `wasapi` 0.26.0 requires
 //! `windows ^0.62.2` = the workspace pin (0.62.2, unified by cargo);
 //! MSRV 1.85 ≤ our 1.88. Linux: the crate does NOT compile here (its
@@ -1221,16 +1238,18 @@ mod win32 {
     use std::sync::Arc;
 
     /// One feed wake: padding → plan → `write_to_device` → commit. Returns
-    /// `false` when a hard device error asks the worker to stop (mpv requests
-    /// an AO reload there; we surface it as silence plus a trace log and keep
-    /// the client usable).
-    fn feed_once(st: &WorkerState) -> bool {
+    /// the frames committed, or `None` when a hard device error asks the
+    /// worker to stop (mpv requests an AO reload there; we surface it as
+    /// silence plus a warn log and keep the client usable). Counts into
+    /// `tel` so the box can tell feeding from quiet from dead.
+    fn feed_once(st: &WorkerState, tel: &mut WorkerTelemetry) -> Option<u32> {
         let padding = st.client.get_current_padding().unwrap_or(u32::MAX);
         let plan = super::plan_feed(st.mode, st.buffer_frames, padding);
         if plan.frames_to_fill == 0 {
             refresh_played(st);
-            return true;
+            return Some(0);
         }
+        tel.feeds += 1;
         let (samples, short) = match st.pump.lock() {
             Ok(mut staging) => staging.drain_frames(plan.frames_to_fill),
             Err(_) => (
@@ -1239,6 +1258,7 @@ mod win32 {
             ),
         };
         if short > 0 {
+            tel.underrun_frames += short;
             tracing::debug!(target: "engine_audio", "WASAPI underrun: {short} silent frames");
         }
         // Staging always drains interleaved f32 (planar→packed interleave on
@@ -1254,14 +1274,15 @@ mod win32 {
             Ok(()) => {}
             Err(e) => {
                 tracing::warn!(target: "engine_audio", "WASAPI write_to_device failed: {e}");
-                return false;
+                return None;
             }
         }
         st.pump
             .committed
             .fetch_add(plan.frames_to_fill as u64, Ordering::Release);
+        tel.frames_filled += plan.frames_to_fill as u64;
         refresh_played(st);
-        true
+        Some(plan.frames_to_fill)
     }
 
     /// Refresh the played-sample counter from `AudioClock` (the position
@@ -1282,6 +1303,50 @@ mod win32 {
     /// Event-wait slice (ms): bounds shutdown latency and keeps the played
     /// counter fresh on quiet stretches.
     const FEED_WAIT_MS: u32 = 250;
+
+    /// Feed-worker telemetry: cumulative counters, worker-thread-local (no
+    /// atomics — nothing here crosses threads). Logged at debug on a
+    /// heartbeat so the box can distinguish "never started" (no Start ack,
+    /// feeds 0), "event quiet" (Start ack, signaled 0, quiet_slices growing),
+    /// and "feeding silence" (frames growing, underruns growing) from logs
+    /// alone. Pure counters: headless-safe, no device needed.
+    #[derive(Debug, Default)]
+    struct WorkerTelemetry {
+        /// Event-wait loop iterations.
+        iterations: u64,
+        /// Waits that returned signaled (device wants data).
+        signaled: u64,
+        /// Timeout slices with no signal.
+        quiet_slices: u64,
+        /// `feed_once` executions that reached the device write.
+        feeds: u64,
+        /// Frames committed to the device (cumulative).
+        frames_filled: u64,
+        /// Silent frames emitted on staging underrun (cumulative).
+        underrun_frames: u64,
+    }
+
+    /// Heartbeat cadence in wait slices (≈ this many × 250 ms): the worker
+    /// summarizes itself this often even when the event stays quiet, so a
+    /// live-but-quiet worker still proves liveness in the log.
+    const TELEMETRY_HEARTBEAT_SLICES: u64 = 40;
+
+    /// One heartbeat line: the full worker state in numbers. `started` /
+    /// `paused` are the command-driven flags the transitions below mutate.
+    fn log_heartbeat(tel: &WorkerTelemetry, started: bool, paused: bool) {
+        tracing::debug!(
+            target: "engine_audio",
+            iterations = tel.iterations,
+            started,
+            paused,
+            signaled = tel.signaled,
+            quiet_slices = tel.quiet_slices,
+            feeds = tel.feeds,
+            frames_filled = tel.frames_filled,
+            underrun_frames = tel.underrun_frames,
+            "WASAPI worker heartbeat",
+        );
+    }
 
     /// Exclusive catch-up predicate, evaluated after a feed: re-enter the
     /// feed immediately while less than one full buffer is queued (mpv's
@@ -1314,6 +1379,9 @@ mod win32 {
                 }
                 *started = true;
                 *paused = false;
+                // Start-apply ack: the box telling "never started" from
+                // "started but quiet" hinges on this line.
+                tracing::debug!(target: "engine_audio", "WASAPI worker: Start applied, streaming live");
                 true
             }
             super::WorkerCmd::SetPause(p) => {
@@ -1327,14 +1395,19 @@ mod win32 {
                         tracing::warn!(target: "engine_audio", "WASAPI resume failed: {e}");
                     }
                 }
+                tracing::debug!(target: "engine_audio", "WASAPI worker: pause={p} applied");
                 true
             }
             super::WorkerCmd::Reset => {
                 let _ = st.client.stop_stream();
                 let _ = st.client.reset_stream();
+                tracing::debug!(target: "engine_audio", "WASAPI worker: Reset applied (Stop+Reset)");
                 true
             }
-            super::WorkerCmd::Shutdown => false,
+            super::WorkerCmd::Shutdown => {
+                tracing::debug!(target: "engine_audio", "WASAPI worker: Shutdown received, exiting");
+                false
+            }
         }
     }
 
@@ -1362,28 +1435,46 @@ mod win32 {
     pub(super) fn feed_worker(st: WorkerState, rx: std::sync::mpsc::Receiver<super::WorkerCmd>) {
         let ownership = match co_init() {
             Ok(o) => o,
-            Err(_) => return,
+            Err(e) => {
+                // Was a silent early return: a worker that never enters its
+                // loop leaves `start()` sends failing with no other trace.
+                tracing::warn!(target: "engine_audio", "WASAPI worker: COM init failed, exiting before feed loop: {e}");
+                return;
+            }
         };
         let mut started = false;
         let mut paused = false;
+        let mut tel = WorkerTelemetry::default();
+        tracing::debug!(target: "engine_audio", "WASAPI worker: feed loop entered, awaiting Start");
         loop {
             if !poll_cmds(&st, &rx, &mut started, &mut paused) {
                 break;
             }
+            tel.iterations += 1;
             // `Ok` = the device signaled (old `WAIT_OBJECT_0`);
             // `EventTimeout` = the normal 250 ms timeout slice; any other
             // wait error degrades to the same slice with a debug log, exactly
             // as non-`WAIT_OBJECT_0` returns did.
             let waited = match st.event.wait_for_event(FEED_WAIT_MS) {
-                Ok(()) => true,
-                Err(WasapiError::EventTimeout) => false,
+                Ok(()) => {
+                    tel.signaled += 1;
+                    true
+                }
+                Err(WasapiError::EventTimeout) => {
+                    tel.quiet_slices += 1;
+                    false
+                }
                 Err(e) => {
+                    tel.quiet_slices += 1;
                     tracing::debug!(target: "engine_audio", "WASAPI event wait failed: {e}");
                     false
                 }
             };
             if !poll_cmds(&st, &rx, &mut started, &mut paused) {
                 break;
+            }
+            if tel.iterations % TELEMETRY_HEARTBEAT_SLICES == 0 {
+                log_heartbeat(&tel, started, paused);
             }
             if !started || paused {
                 // Not delivering: keep the clock fresh, feed nothing.
@@ -1396,20 +1487,57 @@ mod win32 {
                 refresh_played(&st);
                 continue;
             }
-            if !feed_once(&st) {
-                break;
+            match feed_once(&st, &mut tel) {
+                None => {
+                    tracing::warn!(
+                        target: "engine_audio",
+                        feeds = tel.feeds,
+                        frames_filled = tel.frames_filled,
+                        "WASAPI worker: feed error, exiting feed loop (stream silent from here)",
+                    );
+                    break;
+                }
+                Some(_) if tel.feeds == 1 => {
+                    // First-feed proof: the device accepted frames at least
+                    // once (audible flow starts here, barring staging
+                    // silence — see underrun_frames in the heartbeat).
+                    tracing::debug!(
+                        target: "engine_audio",
+                        frames_filled = tel.frames_filled,
+                        "WASAPI worker: first feed committed",
+                    );
+                }
+                Some(_) => {}
             }
-            // Exclusive catch-up: loop without waiting (mpv's `refill`).
+            // Exclusive catch-up: loop without waiting (mpv's `refill`). A
+            // catch-up feed error exits the whole loop, not just the inner
+            // one — re-waiting after a hard device error only spams.
+            let mut feed_fatal = false;
             while needs_catch_up(&st) {
                 if !poll_cmds(&st, &rx, &mut started, &mut paused) {
                     break;
                 }
-                if !feed_once(&st) {
+                if feed_once(&st, &mut tel).is_none() {
+                    tracing::warn!(
+                        target: "engine_audio",
+                        feeds = tel.feeds,
+                        frames_filled = tel.frames_filled,
+                        "WASAPI worker: catch-up feed error, exiting feed loop",
+                    );
+                    feed_fatal = true;
                     break;
                 }
             }
+            if feed_fatal {
+                break;
+            }
         }
         let _ = st.client.stop_stream();
+        // Final numbers: whatever ended the loop, the totals show whether
+        // this worker ever fed (frames_filled 0 + started true = the box's
+        // flat-meter signature — event quiet or Start never applied).
+        log_heartbeat(&tel, started, paused);
+        tracing::debug!(target: "engine_audio", "WASAPI worker: feed loop exited, stream stopped");
         // `event: Handle` closes itself on drop (`CloseHandle`); COM balance
         // below is the only manual teardown left.
         if ownership == super::CoinitOwnership::Owned {
@@ -1697,11 +1825,41 @@ impl WasapiBackend {
     #[cfg(windows)]
     fn teardown_worker(&mut self) {
         if let Some(ctl) = self.worker.take() {
-            // Best effort: a dead worker must not fail teardown.
-            let _ = ctl.tx.send(WorkerCmd::Shutdown);
+            // Best effort: a dead worker must not fail teardown, but a dead
+            // worker is always worth a warn (it means an earlier feed error
+            // already ended the stream — see the worker's exit lines).
+            if ctl.join.is_finished() {
+                tracing::debug!(target: "engine_audio", "WASAPI teardown: worker already exited");
+            }
+            if ctl.tx.send(WorkerCmd::Shutdown).is_err() {
+                tracing::warn!(target: "engine_audio", "WASAPI teardown: worker gone, Shutdown send failed");
+            }
             // Bounded in practice: the worker only blocks in 250 ms wait
             // slices (`FEED_WAIT_MS`), polling commands between wakes.
-            let _ = ctl.join.join();
+            match ctl.join.join() {
+                Ok(()) => {}
+                Err(_) => {
+                    tracing::warn!(target: "engine_audio", "WASAPI teardown: worker thread panicked");
+                }
+            }
+        }
+    }
+
+    /// Send one command to the feed worker, failing loudly when the worker
+    /// is gone. Previously every send site used `let _`, so a dead worker
+    /// meant silently-flat audio (live session, flat meter, no logs). The
+    /// trait's `start`/`reset` return `()` and cannot propagate the failure,
+    /// so a warn is the loud channel there; `set_pause` keeps returning
+    /// `Ok` (pause-emulation paths must not break) and warns the same way.
+    #[cfg(windows)]
+    fn send_cmd(&self, ctx: &str, cmd: WorkerCmd) {
+        if let Some(w) = self.worker.as_ref() {
+            if w.join.is_finished() {
+                tracing::warn!(target: "engine_audio", "WASAPI {ctx}: worker thread already exited, audio will stay silent");
+            }
+            if w.tx.send(cmd).is_err() {
+                tracing::warn!(target: "engine_audio", "WASAPI {ctx}: worker gone (command send failed), audio will stay silent");
+            }
         }
     }
 
@@ -1732,6 +1890,7 @@ impl WasapiBackend {
                 self.adopted = Some(adopted);
                 self.pump = Some(pump);
                 self.worker = Some(WorkerCtl { tx: cmd_tx, join });
+                tracing::debug!(target: "engine_audio", "WASAPI init: adopted {adopted}, worker live");
                 Ok(adopted)
             }
             Err(e) => {
@@ -1787,12 +1946,10 @@ impl AudioBackend for WasapiBackend {
 
     fn reset(&mut self) {
         // mpv `thread_reset`: the device does Stop + Reset while staging +
-        // counters clear synchronously here. The command is best effort — a
-        // dead device must not fail a seek.
+        // counters clear synchronously here. A dead device must not fail a
+        // seek, but it must not die quietly either (see `send_cmd`).
         #[cfg(windows)]
-        if let Some(w) = self.worker.as_ref() {
-            let _ = w.tx.send(WorkerCmd::Reset);
-        }
+        self.send_cmd("reset", WorkerCmd::Reset);
         if let Some(p) = self.pump.as_ref() {
             if let Ok(mut s) = p.lock() {
                 s.clear();
@@ -1809,11 +1966,10 @@ impl AudioBackend for WasapiBackend {
         // Direct hardware pause (mpv `thread_pause/unpause`); best effort —
         // the local flag is authoritative for `get_state`, the device
         // follows on the next worker poll. Never fails: push backends may
-        // emulate pause via `reset`, and a dead worker must not fail UI.
+        // emulate pause via `reset`, and a dead worker must not fail UI —
+        // but it warns loudly via `send_cmd` instead of `let _` silence.
         #[cfg(windows)]
-        if let Some(w) = self.worker.as_ref() {
-            let _ = w.tx.send(WorkerCmd::SetPause(paused));
-        }
+        self.send_cmd("set_pause", WorkerCmd::SetPause(paused));
         Ok(())
     }
 
@@ -1821,11 +1977,11 @@ impl AudioBackend for WasapiBackend {
         self.playing = true;
         // The worker applies `IAudioClient::Start` on its next poll and
         // begins feeding staged audio (mpv `thread_resume` without the
-        // reset, which the caller pairs with seeks explicitly).
+        // reset, which the caller pairs with seeks explicitly). The trait
+        // returns `()`, so a dead worker cannot fail here — `send_cmd`
+        // warns instead of dropping the command into the void.
         #[cfg(windows)]
-        if let Some(w) = self.worker.as_ref() {
-            let _ = w.tx.send(WorkerCmd::Start);
-        }
+        self.send_cmd("start", WorkerCmd::Start);
     }
 
     fn write(&mut self, frame: &AudioFrame) -> Result<(), AudioError> {
