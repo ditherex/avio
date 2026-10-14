@@ -23,11 +23,14 @@ rubato = { workspace = true, optional = true }
 # build time and a running PipeWire daemon at runtime; default builds never
 # touch it. MIT license, matching the workspace.
 pipewire = { version = "0.10", optional = true }
-# Native Windows backend (Phase 5, WASAPI leg): reuses the pinned workspace
-# `windows` crate (same one the D3D backend uses), so no new external crate.
-# Windows-only: the `windows` crate (via `windows-future`) does not compile
-# on non-Windows hosts, so the dep is target-gated; the pure negotiation/feed
-# math in `wasapi.rs` still builds and tests everywhere behind the feature.
+# Native Windows backend (Phase 5, WASAPI leg): the `wasapi` crate
+# (HEnquist/wasapi-rs v0.26.x, MIT) over the pinned workspace `windows`
+# crate (same one the D3D backend uses; `wasapi` requires `windows ^0.62.2`,
+# satisfied by the workspace 0.62.2 pin).
+# Windows-only: neither crate compiles on non-Windows hosts (the `wasapi`
+# dep chain fails via `windows-future` on Linux — probed, not guessed), so
+# both deps are target-gated; the pure negotiation/feed math in `wasapi.rs`
+# still builds and tests everywhere behind the feature.
 # Optional + default-off, exactly like `cpal-output` above.
 
 [features]
@@ -40,10 +43,10 @@ ffmpeg = ["engine-decode/ffmpeg"]
 # headers at build time (ALSA on Linux).
 cpal-output = ["dep:cpal", "dep:rubato"]
 # Native Windows output: shared-mode WASAPI first (primary), exclusive-mode
-# opt-in. DEFAULT OFF. The `windows` calls are `#[cfg(windows)]`-gated so
-# headless Linux builds run the negotiation/feed math + graceful-unavailable
-# paths; audible proof is a Windows-box job.
-wasapi = ["dep:windows"]
+# opt-in. DEFAULT OFF. The `wasapi`-crate calls are `#[cfg(windows)]`-gated
+# so headless Linux builds run the negotiation/feed math +
+# graceful-unavailable paths; audible proof is a Windows-box job.
+wasapi = ["dep:wasapi", "dep:windows"]
 # Native Linux output: PipeWire (primary per docs/08-audio-design.md §3).
 # DEFAULT OFF. The `pipewire` calls live in a feature-gated worker module so
 # default builds never need the system lib; headless builds run the
@@ -65,9 +68,15 @@ auhal-output = [
 ]
 
 [target.'cfg(windows)'.dependencies]
-# Target-gated (see above): the `windows` crate does not compile on
-# non-Windows hosts. `wasapi = ["dep:windows"]` enables it on Windows; on
-# other targets the feature resolves to the pure-Rust module only.
+# Target-gated (see above): neither the `wasapi` crate nor the `windows`
+# crate compiles on non-Windows hosts. `wasapi = ["dep:wasapi",
+# "dep:windows"]` enables them on Windows; on other targets the feature
+# resolves to the pure-Rust module only.
+# `wasapi` 0.26.0 (latest 0.26.x, 2026-10-11; MSRV 1.85 vs our 1.88; MIT).
+# Only `AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED` is used from `windows` directly
+# (the exclusive align-hack retry); every other COM call goes through the
+# `wasapi` safe bindings, so the `windows` feature set below stays as-is.
+wasapi = { version = "0.26.0", optional = true }
 windows = { workspace = true, optional = true, features = [
     "Win32_Media_Audio",
     "Win32_Media_KernelStreaming",
