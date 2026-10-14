@@ -1270,7 +1270,8 @@ impl Renderer {
     /// back to passthrough — `tracing::debug`, never a second warning.
     ///
     /// On a D3D11 context (Windows + `d3d11`, device attached) the Tier-2
-    /// D3D11 arm at the top of the body runs first: `to_cpu_frame` →
+    /// D3D11 arm at the top of the body runs first: `to_cpu_frame` (retrying
+    /// planar YUV420P via `cpu_frame_from_software`) →
     /// `D3dFrame::upload_cpu_frame` → `D3dFrame` (Bug-3 fix, docs/38 item
     /// 1). It mirrors the Tier-1 tail in
     /// [`render_d3d11va`](Self::render_d3d11va): the uploaded texture rides
@@ -1282,7 +1283,9 @@ impl Renderer {
         // Tier-2 SW decode → D3D11 upload arm (Bug-3 fix, docs/38 item 1).
         //
         // Shape: `to_cpu_frame` materialises the owned NV12/P010 bytes out
-        // of the live `AVFrame`, `D3dFrame::upload_cpu_frame` re-uploads
+        // of the live `AVFrame` — or, when it rejects planar YUV420P
+        // (MPEG-4 SW decode), the `cpu_frame_from_software` retry repacks
+        // those bytes to NV12 first — `D3dFrame::upload_cpu_frame` re-uploads
         // them with `UpdateSubresource` into a single-slice texture at
         // container dims, and the frame flows through the SAME `OutputFrame`
         // / `D3dFrame` / present tail as a native import (single
@@ -1320,7 +1323,17 @@ impl Renderer {
             )
         ))]
         if let Some(device) = self.d3d11_device.as_ref() {
-            match frame.to_cpu_frame() {
+            // MPEG-4 gap (docs/38 item 1): software decode vends planar
+            // YUV420P, which `to_cpu_frame` rejects (NV12/P010 gate) — retry
+            // through the YUV420P→NV12 repack before falling to passthrough.
+            // NV12/P010 frames take the first arm exactly as before (the
+            // retry never runs for them); anything the repack also rejects
+            // keeps the same debug + passthrough spelling below.
+            let cpu = match frame.to_cpu_frame() {
+                Ok(cpu) => Ok(cpu),
+                Err(_) => frame.cpu_frame_from_software(),
+            };
+            match cpu {
                 Ok(cpu) => match D3dFrame::upload_cpu_frame(device, &cpu) {
                     Ok(d3d_frame) => {
                         return Ok(OutputFrame {
@@ -2515,6 +2528,45 @@ mod tests {
             renderer.warned_software,
             "passthrough must reuse the single warned-once transition"
         );
+    }
+
+    /// Dispatch-level pin for the YUV420P retry (docs/38 item 1): a planar
+    /// YUV420P software frame with no live bytes — the handle shape MPEG-4
+    /// SW decode vends — routed through `render_software` with no D3D11
+    /// device attached must keep the legacy CPU passthrough (warned-once,
+    /// `d3d_frame: None`), never an error. The retry engagement itself
+    /// (YUV420P → NV12 → upload) is pinned headlessly by the decode-side
+    /// dispatch test (`yuv420p_retry_engages_where_to_cpu_frame_fails`,
+    /// the exact `to_cpu_frame`-Err condition this arm retries on) and on
+    /// hardware by the P1 `d3d11_player` run — the windows-only upload arm
+    /// cannot execute on this box.
+    #[test]
+    fn render_software_yuv420p_without_device_keeps_passthrough() {
+        let mut renderer = Renderer::new();
+        renderer.attach_d3d11_device(None);
+        assert!(!renderer.warned_software);
+        // pix_fmt 0 == AV_PIX_FMT_YUV420P: the MPEG-4 handle shape.
+        let frame = HwFrame::new(
+            HwSurfaceHandle::Software {
+                width: 64,
+                height: 48,
+                pix_fmt: 0,
+            },
+            40_000,
+            40_000,
+            64,
+            48,
+            1,
+            ColorMetadata::default(),
+        );
+        let out = renderer
+            .render_software(frame)
+            .expect("YUV420P without device must pass through");
+        assert!(renderer.warned_software);
+        assert!(!out.native_handle.is_null());
+        assert_eq!((out.width, out.height), (64, 48));
+        assert!(out.d3d_frame.is_none());
+        assert!(out.recycle_drop.is_some());
     }
 
     /// Fail-clean spellings the Tier-2 D3D11 arm relies on when unbuilt

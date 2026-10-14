@@ -1948,6 +1948,70 @@ impl HwFrame {
         )
     }
 
+    /// Materialise an owned [`CpuFrame`] from a software-decoded frame,
+    /// accepting planar YUV420P via an NV12 repack (Tier-2 retry entry).
+    ///
+    /// Tier-2 MPEG-4 arm (docs/38 item 1): MPEG-4 software-decodes to planar
+    /// YUV420P, which [`to_cpu_frame`][HwFrame#method.to_cpu_frame] rejects
+    /// (NV12/P010 gate), so the Tier-2 D3D11 upload arm fell to passthrough
+    /// with no video. This entry accepts exactly one more input — YUV420P —
+    /// repacked to NV12 through
+    /// [`copy_yuv420p_planes_as_nv12`][crate::hw_frame::copy_yuv420p_planes_as_nv12]
+    /// (scalar inverse of the ported `split_semiplanar` kernel,
+    /// `decode/tests/mpv_repack.rs`) into compact strides, with colour
+    /// metadata and PTS cloned through unchanged. Every other input
+    /// delegates to [`to_cpu_frame`][HwFrame#method.to_cpu_frame] verbatim,
+    /// so NV12/P010 bytes and all rejects (non-software handles, missing
+    /// guard, unsupported formats, bad dimensions) are identical to today —
+    /// no behaviour change for already-working inputs.
+    pub fn cpu_frame_from_software(&self) -> Result<CpuFrame, DecodeError> {
+        use crate::hw_frame::copy_yuv420p_planes_as_nv12;
+
+        let (width, height, _) = match &self.handle {
+            HwSurfaceHandle::Software {
+                width,
+                height,
+                pix_fmt,
+            } => (*width, *height, *pix_fmt),
+            _ => {
+                return Err(DecodeError::SurfaceExtract(
+                    "to_cpu_frame supports HwSurfaceHandle::Software only \
+                     (HW surfaces use the per-row Tier-1 readback arms)"
+                        .into(),
+                ));
+            }
+        };
+
+        let guard = self._drop_guard.as_ref().ok_or_else(|| {
+            DecodeError::SurfaceExtract("HwFrame has no live AVFrame drop guard".into())
+        })?;
+        let av_guard = guard.downcast_ref::<AvFrameGuard>().ok_or_else(|| {
+            DecodeError::SurfaceExtract("HwFrame drop guard is not a live AVFrame".into())
+        })?;
+        // SAFETY: `AvFrameGuard::frame` is a valid `av_frame_clone` output
+        // owned by the guard, which outlives this call (`&self` borrow) —
+        // the same borrow `to_cpu_frame` takes.
+        let av_frame = unsafe { &*av_guard.frame };
+        if av_frame.format != CpuFrame::PIX_FMT_YUV420P {
+            // NV12/P010 bytes and every other reject path: verbatim
+            // delegation, so bytes and error strings match `to_cpu_frame`.
+            return self.to_cpu_frame();
+        }
+        debug_assert_eq!(av_frame.width as u32, width);
+        debug_assert_eq!(av_frame.height as u32, height);
+
+        let (planes, strides) = copy_yuv420p_planes_as_nv12(av_frame)?;
+        CpuFrame::new(
+            width,
+            height,
+            CpuFrame::PIX_FMT_NV12,
+            planes,
+            strides,
+            self.color_metadata.clone(),
+            self.pts_us,
+        )
+    }
+
     /// Build the decode-owned NVDEC readback layout for this frame.
     ///
     /// Reads the chroma device pointer, device pitches, plane format, and
@@ -2303,6 +2367,291 @@ mod cpu_frame_materialise_tests {
         }
     }
 
+    /// Allocate a writable planar YUV420P `AVFrame` and fill all three planes
+    /// with distinguishable position-dependent bytes (luma `(i*7+1)`, U
+    /// `(i*5+2)`, V `(i*3+4)`, stride-aware like `synthetic_av_frame`).
+    ///
+    /// Returns an owned frame pointer; the caller must wrap it in an
+    /// `AvFrameGuard` (which frees it).
+    unsafe fn synthetic_yuv420p_frame(
+        w: i32,
+        h: i32,
+    ) -> *mut ffmpeg_sys_next::AVFrame {
+        use ffmpeg_sys_next::*;
+        // SAFETY: fresh `av_frame_alloc` output; all pointer ops below stay
+        // within the `av_frame_get_buffer` allocation (`linesize * rows`).
+        unsafe {
+            let f = av_frame_alloc();
+            assert!(!f.is_null(), "av_frame_alloc failed (OOM)");
+            (*f).format = AVPixelFormat::AV_PIX_FMT_YUV420P as i32;
+            (*f).width = w;
+            (*f).height = h;
+            assert_eq!(av_frame_get_buffer(f, 0), 0, "av_frame_get_buffer failed");
+            assert_eq!(av_frame_make_writable(f), 0);
+            let strides = [
+                (*f).linesize[0] as usize,
+                (*f).linesize[1] as usize,
+                (*f).linesize[2] as usize,
+            ];
+            for y in 0..h as usize {
+                let dst = (*f).data[0].add(y * strides[0]);
+                for x in 0..w as usize {
+                    *dst.add(x) = (((y * strides[0] + x) * 7 + 1) % 256) as u8;
+                }
+            }
+            for y in 0..h as usize / 2 {
+                for (plane, mult, add) in [(1usize, 5usize, 2usize), (2, 3, 4)] {
+                    let dst = (*f).data[plane].add(y * strides[plane]);
+                    for x in 0..w as usize / 2 {
+                        *dst.add(x) = (((y * strides[plane] + x) * mult + add) % 256) as u8;
+                    }
+                }
+            }
+            f
+        }
+    }
+
+    /// Snapshot the source YUV420P content rows as the NV12 expectation:
+    /// luma verbatim, chroma interleaved U,V per pair (the `CpuFrame` §5
+    /// layout the repack must produce byte-exactly).
+    ///
+    /// SAFETY: `f` must be a live writable YUV420P `AVFrame` with `w`×`h`
+    /// dimensions; reads `linesize * rows` bytes per plane.
+    unsafe fn expect_nv12_from_yuv420p(
+        f: *mut ffmpeg_sys_next::AVFrame,
+        w: usize,
+        h: usize,
+    ) -> [Vec<u8>; 2] {
+        unsafe {
+            let f = &*f;
+            let (ys, us, vs) = (
+                f.linesize[0] as usize,
+                f.linesize[1] as usize,
+                f.linesize[2] as usize,
+            );
+            let mut luma = Vec::with_capacity(w * h);
+            for y in 0..h {
+                luma.extend_from_slice(std::slice::from_raw_parts(
+                    f.data[0].add(y * ys),
+                    w,
+                ));
+            }
+            let mut chroma = Vec::with_capacity(w * h / 2);
+            for y in 0..h / 2 {
+                let urow =
+                    std::slice::from_raw_parts(f.data[1].add(y * us), w / 2);
+                let vrow =
+                    std::slice::from_raw_parts(f.data[2].add(y * vs), w / 2);
+                for (u, v) in urow.iter().zip(vrow.iter()) {
+                    chroma.push(*u);
+                    chroma.push(*v);
+                }
+            }
+            [luma, chroma]
+        }
+    }
+
+    /// Wrap a raw frame pointer the way `extract_frame` does and materialise
+    /// through the Tier-2 retry entry.
+    fn materialise_retry_from_raw(
+        frame: *mut ffmpeg_sys_next::AVFrame,
+        pix_fmt: i32,
+        w: u32,
+        h: u32,
+    ) -> Result<CpuFrame, DecodeError> {
+        let hw = HwFrame::new(
+            HwSurfaceHandle::Software {
+                width: w,
+                height: h,
+                pix_fmt,
+            },
+            2000,
+            0,
+            w,
+            h,
+            0,
+            ColorMetadata::default(),
+        )
+        .with_drop_guard(Arc::new(AvFrameGuard { frame }));
+        hw.cpu_frame_from_software()
+    }
+
+    /// Dispatch contract for the Tier-2 D3D11 retry (`render_software`): a
+    /// YUV420P software frame — what MPEG-4 SW decode vends — is rejected by
+    /// `to_cpu_frame` (the docs/38 item-1 gap) and accepted by
+    /// `cpu_frame_from_software` as byte-exact NV12 with compact strides and
+    /// cloned PTS. This is the exact condition the playback retry keys on
+    /// (`to_cpu_frame` Err → retry → upload instead of passthrough).
+    #[test]
+    fn yuv420p_retry_engages_where_to_cpu_frame_fails() {
+        use ffmpeg_sys_next::AVPixelFormat;
+        let w = 64u32;
+        let h = 48u32;
+        // SAFETY: `frame` is snapshotted then immediately moved into an
+        // `AvFrameGuard`.
+        let frame = unsafe { synthetic_yuv420p_frame(w as i32, h as i32) };
+        let expected = unsafe { expect_nv12_from_yuv420p(frame, w as usize, h as usize) };
+        let hw = HwFrame::new(
+            HwSurfaceHandle::Software {
+                width: w,
+                height: h,
+                pix_fmt: AVPixelFormat::AV_PIX_FMT_YUV420P as i32,
+            },
+            2000,
+            0,
+            w,
+            h,
+            0,
+            ColorMetadata::default(),
+        )
+        .with_drop_guard(Arc::new(AvFrameGuard { frame }));
+        let gap = hw
+            .to_cpu_frame()
+            .expect_err("YUV420P must fail the NV12/P010 gate");
+        assert!(
+            gap.to_string().contains("unsupported"),
+            "unexpected gap error: {gap}"
+        );
+        let cpu = hw
+            .cpu_frame_from_software()
+            .expect("YUV420P repack must succeed");
+        assert_eq!((cpu.width, cpu.height), (w, h));
+        assert_eq!(cpu.pix_fmt, CpuFrame::PIX_FMT_NV12);
+        assert_eq!(cpu.strides, [w as usize, w as usize]);
+        assert_eq!(cpu.planes, expected);
+        assert_eq!(cpu.pts_us, 2000);
+    }
+
+    /// Odd-dimension YUV420P is rejected by the retry (the NV12 carrier
+    /// needs even dims) — a new input class, so a new message, but still
+    /// fail-closed, never a truncated plane.
+    #[test]
+    fn yuv420p_retry_rejects_odd_dimensions() {
+        use ffmpeg_sys_next::AVPixelFormat;
+        // SAFETY: `frame` is immediately moved into an `AvFrameGuard`.
+        let frame = unsafe { synthetic_yuv420p_frame(63, 48) };
+        let err = materialise_retry_from_raw(
+            frame,
+            AVPixelFormat::AV_PIX_FMT_YUV420P as i32,
+            63,
+            48,
+        )
+        .expect_err("odd-width YUV420P must be rejected");
+        assert!(
+            err.to_string().contains("even"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// No behaviour change for already-working inputs: on NV12 and P010
+    /// frames `cpu_frame_from_software` returns carriers identical to
+    /// `to_cpu_frame` (format, strides, and every byte).
+    #[test]
+    fn retry_parity_for_nv12_and_p010() {
+        use ffmpeg_sys_next::AVPixelFormat;
+        for (fmt, pix_fmt, bpp) in [
+            (AVPixelFormat::AV_PIX_FMT_NV12, CpuFrame::PIX_FMT_NV12, 1),
+            (
+                AVPixelFormat::AV_PIX_FMT_P010LE,
+                CpuFrame::PIX_FMT_P010,
+                2,
+            ),
+        ] {
+            let w = 64u32;
+            let h = 48u32;
+            // SAFETY: `frame` is immediately moved into an `AvFrameGuard`.
+            let frame = unsafe { synthetic_av_frame(fmt, w as i32, h as i32, bpp) };
+            let hw = HwFrame::new(
+                HwSurfaceHandle::Software {
+                    width: w,
+                    height: h,
+                    pix_fmt,
+                },
+                1000,
+                0,
+                w,
+                h,
+                0,
+                ColorMetadata::default(),
+            )
+            .with_drop_guard(Arc::new(AvFrameGuard { frame }));
+            let direct = hw.to_cpu_frame().expect("NV12/P010 direct path");
+            let retry = hw
+                .cpu_frame_from_software()
+                .expect("NV12/P010 retry path");
+            assert_eq!(direct.pix_fmt, retry.pix_fmt);
+            assert_eq!(direct.strides, retry.strides);
+            assert_eq!(direct.planes, retry.planes);
+            assert_eq!(direct.pts_us, retry.pts_us);
+        }
+    }
+
+    /// Rejection matrix unchanged: every input `to_cpu_frame` rejects,
+    /// `cpu_frame_from_software` rejects with the IDENTICAL string (verbatim
+    /// delegation) — packed RGB24, single-plane GRAY8, and a guard-less
+    /// software frame (no live AVFrame).
+    #[test]
+    fn rejection_matrix_unchanged_for_other_formats() {
+        use ffmpeg_sys_next::*;
+        for pix_fmt in [
+            AVPixelFormat::AV_PIX_FMT_RGB24 as i32,
+            AVPixelFormat::AV_PIX_FMT_GRAY8 as i32,
+        ] {
+            // SAFETY: freshly allocated frame, immediately moved into an
+            // `AvFrameGuard`. No pixel buffer: the format gate rejects
+            // before any byte is read.
+            let frame = unsafe {
+                let f = av_frame_alloc();
+                assert!(!f.is_null(), "av_frame_alloc failed (OOM)");
+                (*f).format = pix_fmt;
+                (*f).width = 64;
+                (*f).height = 48;
+                f
+            };
+            let hw = HwFrame::new(
+                HwSurfaceHandle::Software {
+                    width: 64,
+                    height: 48,
+                    pix_fmt,
+                },
+                0,
+                0,
+                64,
+                48,
+                0,
+                ColorMetadata::default(),
+            )
+            .with_drop_guard(Arc::new(AvFrameGuard { frame }));
+            let direct = hw.to_cpu_frame().expect_err("non-v1 format");
+            let retry = hw.cpu_frame_from_software().expect_err("non-v1 format");
+            assert_eq!(
+                direct.to_string(),
+                retry.to_string(),
+                "pix_fmt={pix_fmt}: retry must reject identically"
+            );
+        }
+        // Guard-less software frame: identical "no live AVFrame" diagnostic.
+        let bare = HwFrame::new(
+            HwSurfaceHandle::Software {
+                width: 64,
+                height: 48,
+                pix_fmt: CpuFrame::PIX_FMT_NV12,
+            },
+            0,
+            0,
+            64,
+            48,
+            0,
+            ColorMetadata::default(),
+        );
+        assert_eq!(
+            bare.to_cpu_frame().expect_err("no guard").to_string(),
+            bare.cpu_frame_from_software()
+                .expect_err("no guard")
+                .to_string(),
+        );
+    }
+
     /// `to_cpu_frame` rejects non-software handles (HW bytes belong to the
     /// Tier-1 readback arms, never this path).
     #[cfg(target_os = "linux")]
@@ -2408,6 +2757,104 @@ mod cpu_frame_materialise_tests {
         assert_eq!(cpu.planes[1].len(), cpu.strides[1] * 24);
         assert_eq!(cpu.row(0, 0).map(|r| r.len()), Some(64));
         // testsrc output is real picture content, never all-black.
+        let luma_sum: u64 = cpu.planes[0].iter().map(|&b| b as u64).sum();
+        assert!(luma_sum > 0, "luma plane is unexpectedly all zero");
+    }
+
+    /// §10.3 (Tier-2 MPEG-4 arm, docs/38 item 1): a lavfi-generated MPEG-4
+    /// fixture software-decodes to planar YUV420P — the exact P1 gap shape.
+    /// `to_cpu_frame` must reject it (NV12/P010 gate) while
+    /// `cpu_frame_from_software` yields a compact NV12 `CpuFrame` with real
+    /// picture content. Skips gracefully without the ffmpeg CLI or the
+    /// mpeg4 encoder (same discipline as the NV12 fixture test above).
+    #[test]
+    fn extract_from_lavfi_mpeg4_yuv420p_fixture() {
+        use std::process::Command;
+
+        // Own subdirectory: the NV12 fixture test above shares the pid
+        // namespace, and both tests run in parallel — a shared dir races
+        // `remove_dir` against the sibling's encode/decode.
+        let dir = fixture_dir().join("mpeg4");
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            eprintln!("SKIP: cannot create fixture dir {}: {e}", dir.display());
+            return;
+        }
+        let clip = dir.join("yuv420p.mp4");
+        let gen = Command::new("ffmpeg")
+            .args(["-hide_banner", "-y", "-loglevel", "error"])
+            .args(["-f", "lavfi", "-i", "testsrc=size=64x48:rate=10:duration=1"])
+            .args(["-c:v", "mpeg4", "-pix_fmt", "yuv420p"])
+            .arg(&clip)
+            .status();
+        let status = match gen {
+            Err(e) => {
+                eprintln!("SKIP: ffmpeg CLI not available: {e}");
+                return;
+            }
+            Ok(s) => s,
+        };
+        if !status.success() {
+            eprintln!("SKIP: mpeg4 encoder missing");
+            return;
+        }
+        let interrupt = Arc::new(AtomicBool::new(false));
+        let mut dec = match VideoDecoder::open(
+            clip.to_str().unwrap(),
+            HwAccelKind::Software,
+            None,
+            interrupt,
+        ) {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = std::fs::remove_file(&clip);
+                panic!("software decoder open failed: {e}");
+            }
+        };
+        let mut cpu: Option<CpuFrame> = None;
+        while cpu.is_none() {
+            match dec.decode_one_frame() {
+                Ok(Some(frame)) => {
+                    assert_eq!((frame.width, frame.height), (64, 48));
+                    match &frame.handle {
+                        HwSurfaceHandle::Software { pix_fmt, .. } => {
+                            assert_eq!(
+                                *pix_fmt,
+                                CpuFrame::PIX_FMT_YUV420P,
+                                "MPEG-4 SW decode must vend planar YUV420P"
+                            );
+                        }
+                        _ => panic!("expected Software handle, got {:?}", frame.handle),
+                    }
+                    // The gap, pinned: the NV12/P010-only entry rejects.
+                    let gap = frame
+                        .to_cpu_frame()
+                        .expect_err("YUV420P must fail the NV12/P010 gate");
+                    assert!(
+                        gap.to_string().contains("unsupported"),
+                        "unexpected gap error: {gap}"
+                    );
+                    // The fix: the retry entry yields compact NV12.
+                    cpu = Some(
+                        frame
+                            .cpu_frame_from_software()
+                            .expect("YUV420P repack must succeed"),
+                    );
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&clip);
+                    panic!("decode failed: {e}");
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&clip);
+        let _ = std::fs::remove_dir(&dir);
+        let cpu = cpu.expect("fixture produced no frames");
+        assert_eq!((cpu.width, cpu.height), (64, 48));
+        assert_eq!(cpu.pix_fmt, CpuFrame::PIX_FMT_NV12);
+        assert_eq!(cpu.strides, [64, 64]);
+        assert_eq!(cpu.planes[0].len(), 64 * 48);
+        assert_eq!(cpu.planes[1].len(), 64 * 24);
         let luma_sum: u64 = cpu.planes[0].iter().map(|&b| b as u64).sum();
         assert!(luma_sum > 0, "luma plane is unexpectedly all zero");
     }

@@ -391,6 +391,15 @@ impl CpuFrame {
     ///
     /// Same literal-vs-binding rationale as [`PIX_FMT_NV12`][Self::PIX_FMT_NV12].
     pub const PIX_FMT_P010: i32 = 158;
+    /// Numeric value of `AV_PIX_FMT_YUV420P` (0 — the first real format in
+    /// `pixfmt.h`).
+    ///
+    /// Accepted INPUT for the Tier-2 YUV420P→NV12 repack only
+    /// ([`copy_yuv420p_planes_as_nv12`]); never stored in the carrier — the
+    /// repacked frame is always NV12, so [`CpuFrame::new`] keeps its
+    /// NV12/P010 gate. Same literal-vs-binding rationale as
+    /// [`PIX_FMT_NV12`][Self::PIX_FMT_NV12].
+    pub const PIX_FMT_YUV420P: i32 = 0;
 
     /// v1 format gate: NV12 and P010 only (§5 "Source format gate").
     pub fn is_supported_pix_fmt(pix_fmt: i32) -> bool {
@@ -565,6 +574,149 @@ pub(crate) fn copy_cpu_planes(
         strides[plane] = stride;
     }
     Ok((planes, strides))
+}
+
+// ── YUV420P → NV12 repack (Tier-2 MPEG-4 arm) ─────────────────────────────────
+//
+// MPEG-4 (and other legacy codecs) software-decode to planar YUV420P, which
+// does not fit the 2-plane `CpuFrame` carrier. The repack below converts
+// those bytes to NV12 so the Tier-2 upload tails (`D3dFrame::upload_cpu_frame`
+// on Windows, `render_software_upload` on Vulkan) stay single-format.
+//
+// Kernel provenance: the scalar inverse of the ported `split_semiplanar`
+// kernel in `decode/tests/mpv_repack.rs` (`nv12_splits_uv_in_order`, mpv
+// `repack.c:148-149`) — Y verbatim, U/V interleaved per pair — closed by its
+// round-trip property (`semiplanar_split_round_trips`: split then
+// re-interleave is the identity). Scalar loop matching the ported code, no
+// SIMD, no new deps.
+
+/// Repack planar YUV420P rows into compact NV12 planes.
+///
+/// `y`/`u`/`v` are the source plane bytes with their source strides
+/// (`y_stride >= width`, `u_stride`/`v_stride >= width/2`); `width` and
+/// `height` must both be even and nonzero (checked by the caller,
+/// [`copy_yuv420p_planes_as_nv12`]). Returns compact `[luma, chroma]` planes
+/// with strides `[width, width]`: luma rows copy verbatim (padding excluded),
+/// chroma rows interleave one U byte then one V byte per pair.
+pub fn repack_yuv420p_to_nv12(
+    y: &[u8],
+    y_stride: usize,
+    u: &[u8],
+    u_stride: usize,
+    v: &[u8],
+    v_stride: usize,
+    width: usize,
+    height: usize,
+) -> [Vec<u8>; 2] {
+    let mut luma = vec![0u8; width * height];
+    for (row, dst_row) in luma.chunks_exact_mut(width).enumerate() {
+        let src = &y[row * y_stride..row * y_stride + width];
+        dst_row.copy_from_slice(src);
+    }
+    let half_w = width / 2;
+    let half_h = height / 2;
+    let mut chroma = vec![0u8; width * half_h];
+    for row in 0..half_h {
+        let us = &u[row * u_stride..row * u_stride + half_w];
+        let vs = &v[row * v_stride..row * v_stride + half_w];
+        let dst = &mut chroma[row * width..row * width + width];
+        for (x, pair) in dst.chunks_exact_mut(2).enumerate() {
+            pair[0] = us[x];
+            pair[1] = vs[x];
+        }
+    }
+    [luma, chroma]
+}
+
+/// Copy planar YUV420P out of a live `AVFrame`, repacked as NV12 (FFmpeg-only).
+///
+/// Reads `data[0..3]` + `linesize[0..3]` + dimensions and returns owned
+/// compact NV12 planes (`strides == [width, width]`) via
+/// [`repack_yuv420p_to_nv12`]. The caller must guarantee the frame outlives
+/// the call (for [`HwFrame::cpu_frame_from_software`] this is the
+/// `_drop_guard` lifetime); the returned `Vec`s are independent copies.
+///
+/// Validation mirrors [`copy_cpu_planes`]: a non-YUV420P format is
+/// `SurfaceExtract("unsupported ...")` with the same message shape as the
+/// NV12/P010 gate, and odd/zero dimensions are rejected exactly like
+/// [`CpuFrame::new`] rejects them (so the repack output always passes the
+/// carrier constructor).
+#[cfg(feature = "ffmpeg")]
+pub(crate) fn copy_yuv420p_planes_as_nv12(
+    frame: &ffmpeg_sys_next::AVFrame,
+) -> Result<([Vec<u8>; 2], [usize; 2]), crate::DecodeError> {
+    let width = frame.width as u32;
+    let height = frame.height as u32;
+    if frame.format != CpuFrame::PIX_FMT_YUV420P {
+        return Err(crate::DecodeError::SurfaceExtract(format!(
+            "unsupported pixel format {} for CpuFrame (v1: NV12/P010 only)",
+            frame.format,
+        )));
+    }
+    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+        return Err(crate::DecodeError::SurfaceExtract(format!(
+            "invalid CpuFrame dimensions {width}x{height} (must be nonzero even)"
+        )));
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let y_stride = frame.linesize[0];
+    let u_stride = frame.linesize[1];
+    let v_stride = frame.linesize[2];
+    if y_stride <= 0 || (y_stride as usize) < w {
+        return Err(crate::DecodeError::SurfaceExtract(format!(
+            "AVFrame luma linesize {y_stride} smaller than row width {w}"
+        )));
+    }
+    if u_stride <= 0 || (u_stride as usize) < w / 2 {
+        return Err(crate::DecodeError::SurfaceExtract(format!(
+            "AVFrame U linesize {u_stride} smaller than row width {}",
+            w / 2,
+        )));
+    }
+    if v_stride <= 0 || (v_stride as usize) < w / 2 {
+        return Err(crate::DecodeError::SurfaceExtract(format!(
+            "AVFrame V linesize {v_stride} smaller than row width {}",
+            w / 2,
+        )));
+    }
+    // SAFETY: `data[0..3]` point at `linesize * rows` readable bytes for a
+    // valid decoded software AVFrame, and the caller guarantees the frame
+    // outlives this copy (same contract as `copy_cpu_planes`).
+    unsafe {
+        for (name, ptr) in [
+            ("Y", frame.data[0]),
+            ("U", frame.data[1]),
+            ("V", frame.data[2]),
+        ] {
+            if ptr.is_null() {
+                return Err(crate::DecodeError::SurfaceExtract(format!(
+                    "AVFrame {name} plane data pointer is null"
+                )));
+            }
+        }
+        let y =
+            std::slice::from_raw_parts(frame.data[0] as *const u8, y_stride as usize * h);
+        let u = std::slice::from_raw_parts(
+            frame.data[1] as *const u8,
+            u_stride as usize * h / 2,
+        );
+        let v = std::slice::from_raw_parts(
+            frame.data[2] as *const u8,
+            v_stride as usize * h / 2,
+        );
+        let planes = repack_yuv420p_to_nv12(
+            y,
+            y_stride as usize,
+            u,
+            u_stride as usize,
+            v,
+            v_stride as usize,
+            w,
+            h,
+        );
+        Ok((planes, [w, w]))
+    }
 }
 
 // ── Color extraction helper (FFmpeg-only) ─────────────────────────────────────
@@ -1131,5 +1283,89 @@ mod cpu_frame_tests {
             CpuFrame::PIX_FMT_P010,
             AVPixelFormat::AV_PIX_FMT_P010LE as i32
         );
+        assert_eq!(
+            CpuFrame::PIX_FMT_YUV420P,
+            AVPixelFormat::AV_PIX_FMT_YUV420P as i32
+        );
+    }
+}
+
+// ── YUV420P → NV12 repack tests (Tier-2 MPEG-4 arm) ───────────────────────────
+//
+// Pure-Rust vectors over [`repack_yuv420p_to_nv12`]: no FFmpeg, no GPU, so
+// these run in the stub suite (`cargo test --workspace --no-default-features`).
+// Expected bytes are hand-computed below; the chroma-order vectors reuse the
+// BT.601 full-range primaries so a U/V swap fails loudly, not silently.
+
+#[cfg(test)]
+mod yuv420p_repack_tests {
+    use super::*;
+
+    /// BT.601 full-range luma/chroma for the sRGB primaries (hand-computed):
+    /// Y = 0.299R + 0.587G + 0.114B, U = -0.16874R - 0.33126G + 0.5B + 128,
+    /// V = 0.5R - 0.41869G - 0.08131B + 128, rounded and clamped to 8 bits.
+    /// Pure red (255,0,0) → (76, 85, 255); pure blue (0,0,255) → (29, 255, 107).
+    /// The kernel only shuffles bytes — these patterns pin the routing: a
+    /// U/V swap would emit [255, 85] for red instead of [85, 255].
+    const RED_YUV: (u8, u8, u8) = (76, 85, 255);
+    const BLUE_YUV: (u8, u8, u8) = (29, 255, 107);
+
+    #[test]
+    fn neutral_gray_repacks_verbatim() {
+        // 4x2 mid-gray: every sample 0x80, tight strides.
+        let y = vec![0x80u8; 4 * 2];
+        let u = vec![0x80u8; 2];
+        let v = vec![0x80u8; 2];
+        let [luma, chroma] = repack_yuv420p_to_nv12(&y, 4, &u, 2, &v, 2, 4, 2);
+        assert_eq!(luma, vec![0x80u8; 8]);
+        assert_eq!(chroma, vec![0x80u8; 4]);
+    }
+
+    #[test]
+    fn pure_red_routes_chroma_in_order() {
+        // 2x2 pure red: Y=76 everywhere, one U/V pair (85, 255).
+        let (ry, ru, rv) = RED_YUV;
+        let [luma, chroma] =
+            repack_yuv420p_to_nv12(&vec![ry; 4], 2, &[ru], 1, &[rv], 1, 2, 2);
+        assert_eq!(luma, vec![ry; 4]);
+        // Interleaved U,V — NOT swapped (cf. `nv21_splits_uv_swapped`).
+        assert_eq!(chroma, vec![ru, rv]);
+    }
+
+    #[test]
+    fn pure_blue_routes_chroma_in_order() {
+        // 2x2 pure blue: Y=29 everywhere, one U/V pair (255, 107).
+        let (by, bu, bv) = BLUE_YUV;
+        let [luma, chroma] =
+            repack_yuv420p_to_nv12(&vec![by; 4], 2, &[bu], 1, &[bv], 1, 2, 2);
+        assert_eq!(luma, vec![by; 4]);
+        assert_eq!(chroma, vec![bu, bv]);
+    }
+
+    #[test]
+    fn multi_pair_rows_keep_positional_pairing() {
+        // 4x2 with distinct pairs per position: U=[10, 20], V=[30, 40] must
+        // interleave positionally to [10, 30, 20, 40], never [10, 20, 30, 40].
+        let y: Vec<u8> = (1u8..=8).collect();
+        let [luma, chroma] =
+            repack_yuv420p_to_nv12(&y, 4, &[10, 20], 2, &[30, 40], 2, 4, 2);
+        assert_eq!(luma, y);
+        assert_eq!(chroma, vec![10, 30, 20, 40]);
+    }
+
+    #[test]
+    fn stride_padded_input_compacts_to_width() {
+        // 4x2 with padded source strides (y_stride 8 > 4, uv_stride 4 > 2):
+        // padding bytes (0xAA) must not leak into the compact output.
+        let mut y = vec![0xAAu8; 8 * 2];
+        y[0..4].copy_from_slice(&[1, 2, 3, 4]);
+        y[8..12].copy_from_slice(&[5, 6, 7, 8]);
+        let mut u = vec![0xAAu8; 4];
+        let mut v = vec![0xAAu8; 4];
+        u[0..2].copy_from_slice(&[11, 12]);
+        v[0..2].copy_from_slice(&[13, 14]);
+        let [luma, chroma] = repack_yuv420p_to_nv12(&y, 8, &u, 4, &v, 4, 4, 2);
+        assert_eq!(luma, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(chroma, vec![11, 13, 12, 14]);
     }
 }
