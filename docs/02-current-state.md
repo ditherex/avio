@@ -494,6 +494,18 @@ decisions and mpv references in `04-decisions.md`. Older full-state snapshots:
     baseline 0 errors, header ✓, headless 547/547, C 10/10. Only `main`
     remains. Next: NDK toolchain wave (D2), VDPAU Nouveau proof, Tier-3
     live-present + VT cache wiring on boxes.
+50. Audio-null + aspect waves merged (coordinator, smallest-first):
+    `agent/audio-null` (root cause proven: winit's `OleInitialize` makes
+    the event-loop thread STA, our MTA `CoInitializeEx` fails with
+    `RPC_ECHANGED_MODE` → empty list → null; fix: COM-guest mode + worker
+    apartment-balance fix; mpv never hits it — owns its threads) →
+    `agent/aspect-sar` (verdict: code gap, SAR read nowhere; SAR plumbed
+    demux→frame→output with frame→container fallback per mpv
+    `f_decoder_wrapper`, DAR rect computed at converter rebuild, no new
+    externs; VP9 leaves frame SAR 0:0, handled). Merged-tree matrix: stub/
+    all-targets/msvc-d3d11+d3d12 0 errors, header ✓, headless 568/568,
+    decode incl. sar_coverage 2/2, C 10/10. Only `main` remains. Next:
+    audible A1 + 40 ms assert, webm SAR-vs-window verdict + PNG compare.
 49. Audit wave merged (coordinator, smallest-first): `docs/32` (player-core:
     all rulings confirmed, 22 drifted cites + 1 dead symbol, 0 mismatches)
     → `docs/33` (video: 1 serious fabricated `utils.c` cite killed + 6
