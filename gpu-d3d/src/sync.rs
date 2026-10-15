@@ -164,18 +164,32 @@ mod tests {
     use super::*;
     use crate::device::{AdapterSelector, D3dDevice};
 
-    /// Acquire the WARP device, or print SKIP and report "not acquired".
+    /// Acquire a D3D11 device, preferring WARP and falling back to hardware.
     ///
     /// Every HW test in this module goes through here so a box without a
     /// usable D3D11 runtime prints `SKIP`, never fails (executed-vs-skipped
-    /// discipline, docs/20 §3.4).
-    fn acquire_warp() -> Option<D3dDevice> {
+    /// discipline, docs/20 §3.4). WARP is preferred because it isolates the
+    /// helper from driver quirks; hardware is accepted because some boxes
+    /// (no WARP rasterizer installed) serve only hardware.
+    fn acquire_device() -> Option<D3dDevice> {
         // SAFETY: no caller pointer — we create our own device.
         match unsafe { D3dDevice::create_d3d11_on(None, AdapterSelector::Warp) } {
             Ok(dev) => Some(dev),
-            Err(e) => {
-                println!("T-D11-06 sync: SKIP — WARP acquisition failed: {e}");
-                None
+            Err(warp_err) => {
+                match unsafe { D3dDevice::create_d3d11_on(None, AdapterSelector::Hardware) } {
+                    Ok(dev) => {
+                        println!(
+                            "T-D11-06 sync: WARP unavailable ({warp_err}), using hardware adapter"
+                        );
+                        Some(dev)
+                    }
+                    Err(hw_err) => {
+                        println!(
+                            "T-D11-06 sync: SKIP — device acquisition failed (WARP: {warp_err}; hardware: {hw_err})"
+                        );
+                        None
+                    }
+                }
             }
         }
     }
@@ -185,7 +199,7 @@ mod tests {
     #[test]
     #[ignore = "needs a D3D11 device on the Windows box (WARP suffices)"]
     fn event_query_completes_on_empty_queue() {
-        let Some(dev) = acquire_warp() else {
+        let Some(dev) = acquire_device() else {
             return;
         };
         let _guard = dev
@@ -206,7 +220,7 @@ mod tests {
     #[test]
     #[ignore = "needs a D3D11 device on the Windows box (WARP suffices)"]
     fn event_query_zero_bound_times_out() {
-        let Some(dev) = acquire_warp() else {
+        let Some(dev) = acquire_device() else {
             return;
         };
         let _guard = dev
