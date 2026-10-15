@@ -22,6 +22,7 @@ pub mod converter;
 pub mod device;
 pub mod frame;
 pub mod swapchain;
+pub mod sync;
 
 #[cfg(all(test, target_os = "windows", any(feature = "d3d11", feature = "d3d12")))]
 mod device_tests;
@@ -30,6 +31,9 @@ pub use converter::VideoConverter;
 pub use device::{D3d12Device, D3dDevice};
 pub use frame::D3dFrame;
 pub use swapchain::DxgiSwapchain;
+#[cfg(feature = "d3d11")]
+pub use sync::wait_for_event;
+pub use sync::WaitConfig;
 
 use engine_core::EngineError;
 use thiserror::Error;
@@ -77,6 +81,24 @@ pub enum GpuD3dError {
         got: String,
         /// What avio requires.
         need: String,
+    },
+
+    /// A D3D11 event-query wait timed out before the GPU drained.
+    #[error("D3D11 event query timed out after {waited_ms} ms ({polls} polls without completion)")]
+    QueryTimeout {
+        /// Wall-clock milliseconds waited.
+        waited_ms: u64,
+        /// `GetData` polls issued.
+        polls: u32,
+    },
+
+    /// A D3D11 event-query wait failed (HRESULT).
+    #[error("D3D11 event query failed (HRESULT {hresult:#010x}): {msg}")]
+    QueryFailed {
+        /// The failing HRESULT.
+        hresult: u32,
+        /// What was being attempted, for the error text.
+        msg: String,
     },
 }
 
