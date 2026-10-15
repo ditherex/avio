@@ -27,6 +27,8 @@ pub mod sync;
 #[cfg(all(test, target_os = "windows", any(feature = "d3d11", feature = "d3d12")))]
 mod device_tests;
 #[cfg(all(test, target_os = "windows", feature = "d3d11"))]
+mod caps_probe_tests;
+#[cfg(all(test, target_os = "windows", feature = "d3d11"))]
 mod rgba_row_tests;
 
 pub use converter::VideoConverter;
