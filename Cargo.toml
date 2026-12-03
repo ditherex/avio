@@ -20,7 +20,7 @@ version = "0.1.0"
 edition = "2021"
 authors = ["Media Engine Contributors"]
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/bangersys/avio"
+repository = "https://github.com/ditherex/avio"
 
 # --------------------------------------------------------------------------
 # Shared dependency versions pinned here; workspace members use `workspace = true`
