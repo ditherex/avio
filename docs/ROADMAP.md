@@ -14,6 +14,8 @@ The development baseline uses original checksummed media fixtures, a cbindgen-ge
 
 Negotiate hardware decode and rendering against the same D3D11 device. Hold the decoder's texture and subresource until the renderer finishes using them. Use the existing CPU-frame path when negotiation fails. Confirm the decoded surface reaches presentation without CPU readback or upload. Verify supported formats, seek and resize, and record physical-GPU results separately from WARP. Evaluate HDR after the SDR texture path is established.
 
+The [Windows hardware video proposal](decisions/0003-windows-hardware-video.md) records negotiation, surface lifetime and acceptance criteria.
+
 ## 3. Linux Vulkan and macOS Metal
 
 Add platform adapters in that order. Reuse the registry, timing model and media contracts. Document native device and surface capabilities for each adapter and record runtime results on its target platform.
