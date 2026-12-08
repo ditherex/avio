@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022]
+        os: [ubuntu-24.04, windows-2022, macos-15]
         include: ${{ fromJSON(github.ref == 'refs/heads/rewrite/v2' && ((github.event_name == 'workflow_dispatch' && inputs.require_wasapi) || (github.event_name == 'push' && vars.MEDIA_WASAPI_RUNNER_ENABLED == 'true')) && '[{"os":"wasapi","runner":["self-hosted","windows","x64","media-wasapi"]}]' || '[]') }}
     runs-on: ${{ matrix.runner || matrix.os }}
     steps:
@@ -48,7 +48,7 @@ jobs:
             foreach ($key in 'PATH','LIB','INCLUDE','LIBPATH','VCINSTALLDIR','VCToolsInstallDir','WindowsSdkDir','WindowsSDKVersion') {
               "$key=$([Environment]::GetEnvironmentVariable($key))" >> $env:GITHUB_ENV
             }
-          } else {
+          } elseif ($IsLinux) {
             'CC=clang' >> $env:GITHUB_ENV
             'CXX=clang++' >> $env:GITHUB_ENV
             'AR=llvm-ar' >> $env:GITHUB_ENV
@@ -89,7 +89,7 @@ jobs:
       - name: Lints and documentation
         run: cargo xtask check
       - name: Public API integration tests
-        if: runner.os == 'Linux'
+        if: runner.os != 'Windows'
         run: cargo xtask test
       - name: Public API integration tests and WASAPI coverage
         if: runner.os == 'Windows'
