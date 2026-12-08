@@ -1,4 +1,5 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -101,11 +102,20 @@ struct TemporaryFile(PathBuf);
 impl TemporaryFile {
     fn new(bytes: &[u8]) -> Self {
         static COUNT: AtomicUsize = AtomicUsize::new(0);
-        let count = COUNT.fetch_add(1, Ordering::Relaxed);
-        let name = format!("raw-media-test-{}-{count}", std::process::id());
-        let path = std::env::temp_dir().join(name);
-        fs::write(&path, bytes).unwrap();
-        Self(path)
+        loop {
+            let count = COUNT.fetch_add(1, Ordering::Relaxed);
+            let name = format!("raw-media-test-{}-{count}", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                result => {
+                    let mut file = result.unwrap();
+                    let temporary = Self(path);
+                    file.write_all(bytes).unwrap();
+                    return temporary;
+                }
+            }
+        }
     }
 }
 
@@ -139,22 +149,22 @@ fn reader_rejects_truncated_payloads_and_large_y4m_headers() {
 
 #[test]
 fn registry_plays_portable_video_and_audio() {
-    use std::cell::Cell;
-    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
 
     use playback_core::{Clock, PlaybackState, Player, Registry};
 
-    struct ManualClock(Rc<Cell<Duration>>);
+    struct ManualClock(Arc<AtomicU64>);
 
     impl Clock for ManualClock {
         fn now(&self) -> Duration {
-            self.0.get()
+            Duration::from_millis(self.0.load(Ordering::Relaxed))
         }
     }
 
     let mut registry = Registry::new();
     raw_media::register(&mut registry);
-    let now = Rc::new(Cell::new(Duration::ZERO));
+    let now = Arc::new(AtomicU64::new(0));
     let mut player = Player::with_clock(registry, Box::new(ManualClock(now.clone())));
     player.open(&fixture("planar.y4m")).unwrap();
     assert_eq!(
@@ -166,14 +176,14 @@ fn registry_plays_portable_video_and_audio() {
         Duration::ZERO
     );
 
-    now.set(Duration::from_millis(250));
+    now.store(250, Ordering::Relaxed);
     assert_eq!(
         player.poll().unwrap().video.unwrap().timestamp,
         Duration::from_millis(250)
     );
 
     player.pause().unwrap();
-    now.set(Duration::from_millis(500));
+    now.store(500, Ordering::Relaxed);
     let paused = player.poll().unwrap();
     assert_eq!(paused.state, PlaybackState::Paused);
     assert_eq!(paused.position, Duration::from_millis(250));
@@ -184,7 +194,7 @@ fn registry_plays_portable_video_and_audio() {
         player.poll().unwrap().video.unwrap().timestamp,
         Duration::from_millis(750)
     );
-    now.set(Duration::from_secs(1));
+    now.store(1000, Ordering::Relaxed);
     assert_eq!(player.poll().unwrap().state, PlaybackState::Ended);
 
     player.open(&fixture("pcm.wav")).unwrap();
