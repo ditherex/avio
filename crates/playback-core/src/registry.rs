@@ -310,20 +310,22 @@ pub(crate) struct Factories {
     audio_sinks: Vec<Entry<dyn AudioSinkFactory>>,
 }
 
-fn add<T: ?Sized>(entries: &mut Vec<Entry<T>>, id: String, priority: i32, factory: Arc<T>) {
-    entries.retain(|entry| entry.id != id);
-    entries.push(Entry {
-        id,
-        priority,
-        factory,
-    });
-    entries.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.id.cmp(&b.id)));
+fn add<T: ?Sized>(entries: &mut Vec<Entry<T>>, entry: Entry<T>) -> Option<Entry<T>> {
+    let old = remove(entries, &entry.id);
+    let index = entries.partition_point(|other| other.key() < entry.key());
+    entries.insert(index, entry);
+    old
 }
 
-fn remove<T: ?Sized>(entries: &mut Vec<Entry<T>>, id: &str) -> bool {
-    let length = entries.len();
-    entries.retain(|entry| entry.id != id);
-    entries.len() != length
+fn remove<T: ?Sized>(entries: &mut Vec<Entry<T>>, id: &str) -> Option<Entry<T>> {
+    let index = entries.iter().position(|entry| entry.id == id)?;
+    Some(entries.remove(index))
+}
+
+impl<T: ?Sized> Entry<T> {
+    fn key(&self) -> (std::cmp::Reverse<i32>, &str) {
+        (std::cmp::Reverse(self.priority), &self.id)
+    }
 }
 
 macro_rules! register {
@@ -332,11 +334,21 @@ macro_rules! register {
         pub fn $method(&self, factory: Arc<dyn $kind>) {
             let id = factory.id().to_owned();
             let priority = factory.priority();
-            let mut factories = self
-                .factories
-                .write()
-                .unwrap_or_else(|state| state.into_inner());
-            add(&mut factories.$field, id, priority, factory);
+            let replaced = {
+                let mut factories = self
+                    .factories
+                    .write()
+                    .unwrap_or_else(|state| state.into_inner());
+                add(
+                    &mut factories.$field,
+                    Entry {
+                        id,
+                        priority,
+                        factory,
+                    },
+                )
+            };
+            drop(replaced);
         }
     };
 }
@@ -401,17 +413,28 @@ impl Registry {
 
     /// Removes all registrations with this identifier and reports whether one existed.
     pub fn remove(&self, id: &str) -> bool {
-        let mut factories = self
-            .factories
-            .write()
-            .unwrap_or_else(|state| state.into_inner());
-        remove(&mut factories.readers, id)
-            | remove(&mut factories.demuxers, id)
-            | remove(&mut factories.decoders, id)
-            | remove(&mut factories.filters, id)
-            | remove(&mut factories.encoders, id)
-            | remove(&mut factories.renderers, id)
-            | remove(&mut factories.audio_sinks, id)
+        let (reader, demuxer, decoder, filter, encoder, renderer, sink) = {
+            let mut factories = self
+                .factories
+                .write()
+                .unwrap_or_else(|state| state.into_inner());
+            (
+                remove(&mut factories.readers, id),
+                remove(&mut factories.demuxers, id),
+                remove(&mut factories.decoders, id),
+                remove(&mut factories.filters, id),
+                remove(&mut factories.encoders, id),
+                remove(&mut factories.renderers, id),
+                remove(&mut factories.audio_sinks, id),
+            )
+        };
+        reader.is_some()
+            || demuxer.is_some()
+            || decoder.is_some()
+            || filter.is_some()
+            || encoder.is_some()
+            || renderer.is_some()
+            || sink.is_some()
     }
 
     /// Selects and creates a filter, returning its component identifier.
@@ -474,54 +497,74 @@ pub(crate) struct OpenedComponents {
 
 impl Factories {
     pub(crate) fn open(&self, path: &Path) -> Result<OpenedComponents> {
-        for entry in &self.readers {
-            let mut capabilities = entry
-                .factory
-                .capabilities()
-                .iter()
-                .filter(|capability| capability.accepts_path(path))
-                .peekable();
-            if capabilities.peek().is_none() {
-                continue;
-            }
-            let input = match entry.factory.open(path) {
-                Ok(input) => input,
-                Err(Error::Unsupported(_)) => continue,
-                Err(error) => return Err(error),
+        let mut readers = self.readers.iter().peekable();
+        let mut demuxers = self.demuxers.iter().peekable();
+        loop {
+            let use_reader = match (readers.peek(), demuxers.peek()) {
+                (Some(reader), Some(demuxer)) => reader.key() <= demuxer.key(),
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
             };
-            if !capabilities.any(|capability| capability.accepts_output(input.info())) {
-                return Err(Error::InvalidData(format!(
-                    "{} produced an undeclared format",
-                    entry.id
-                )));
-            }
-            let selected = SelectedComponents {
-                reader: Some(entry.id.clone()),
-                ..Default::default()
+            let opened = if use_reader {
+                let entry = readers.next().expect("selected a reader");
+                self.open_reader(path, entry)
+            } else {
+                let entry = demuxers.next().expect("selected a demuxer");
+                self.open_demuxer(path, entry)
             };
-            match self.outputs(input, selected, Some(entry.factory.clone())) {
-                Err(Error::Unsupported(_)) => continue,
-                result => return result,
-            }
-        }
-        for entry in &self.demuxers {
-            if !entry.factory.supports(path) {
-                continue;
-            }
-            let opened = entry
-                .factory
-                .open(path, Box::new(File::open(path)?))
-                .and_then(|demuxer| PipelineReader::new(self, entry, demuxer))
-                .and_then(|(reader, selected)| self.outputs(Box::new(reader), selected, None));
             match opened {
-                Err(Error::Unsupported(_)) => continue,
-                result => return result,
+                Ok(Some(components)) => return Ok(components),
+                Ok(None) | Err(Error::Unsupported(_)) => {}
+                Err(error) => return Err(error),
             }
         }
         Err(Error::Unsupported(format!(
             "no compatible playback components for {}",
             path.display()
         )))
+    }
+
+    fn open_reader(
+        &self,
+        path: &Path,
+        entry: &Entry<dyn ReaderFactory>,
+    ) -> Result<Option<OpenedComponents>> {
+        let mut capabilities = entry
+            .factory
+            .capabilities()
+            .iter()
+            .filter(|capability| capability.accepts_path(path))
+            .peekable();
+        if capabilities.peek().is_none() {
+            return Ok(None);
+        }
+        let input = entry.factory.open(path)?;
+        if !capabilities.any(|capability| capability.accepts_output(input.info())) {
+            return Err(Error::InvalidData(format!(
+                "{} produced an undeclared format",
+                entry.id
+            )));
+        }
+        let selected = SelectedComponents {
+            reader: Some(entry.id.clone()),
+            ..Default::default()
+        };
+        self.outputs(input, selected, Some(entry.factory.clone()))
+            .map(Some)
+    }
+
+    fn open_demuxer(
+        &self,
+        path: &Path,
+        entry: &Entry<dyn DemuxerFactory>,
+    ) -> Result<Option<OpenedComponents>> {
+        if !entry.factory.supports(path) {
+            return Ok(None);
+        }
+        let demuxer = entry.factory.open(path, Box::new(File::open(path)?))?;
+        let (reader, selected) = PipelineReader::new(self, entry, demuxer)?;
+        self.outputs(Box::new(reader), selected, None).map(Some)
     }
 
     fn outputs(

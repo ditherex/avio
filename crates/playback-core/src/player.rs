@@ -12,6 +12,7 @@ use std::{
 const VIDEO_QUEUE_CAPACITY: usize = 8;
 const AUDIO_QUEUE_CAPACITY: usize = 4;
 const POLL_READ_BUDGET: usize = 32;
+const POLL_WRITE_BUDGET: usize = 32;
 const MAX_WRITE_SAMPLES: usize = 16_384;
 
 /// A monotonic time source used for media without an active audio clock.
@@ -38,7 +39,7 @@ pub enum PlaybackState {
     Playing,
     /// The presentation clock is frozen.
     Paused,
-    /// The input and outputs have finished.
+    /// The input and outputs have finished and been released.
     Ended,
     /// An active component returned an error and was released.
     Failed,
@@ -62,6 +63,8 @@ pub struct PollOutcome {
 /// The player uses the selected audio output as its master clock while PCM
 /// is playing. Otherwise it uses a monotonic clock. The host drives all I/O
 /// and presentation by calling [Player::poll] regularly on the creating thread.
+/// After draining the presentation, the player releases its components.
+/// Use [Player::open] to start a new session from [PlaybackState::Ended].
 pub struct Player {
     registry: Registry,
     clock: Box<dyn Clock>,
@@ -306,8 +309,9 @@ impl Session {
         let mut video = None;
         let mut audio = None;
         if playing {
+            let mut writes = POLL_WRITE_BUDGET;
             self.update_position(now)?;
-            self.submit_audio()?;
+            self.submit_audio(&mut writes)?;
             self.take_due(&mut video, &mut audio);
             for _ in 0..POLL_READ_BUDGET {
                 if self.input_done
@@ -320,7 +324,7 @@ impl Session {
                     Some(frame) => self.enqueue(frame)?,
                     None => self.input_done = true,
                 }
-                self.submit_audio()?;
+                self.submit_audio(&mut writes)?;
                 self.take_due(&mut video, &mut audio);
             }
             self.update_position(now)?;
@@ -329,13 +333,7 @@ impl Session {
                 renderer.present(frame)?;
             }
         }
-        let end_position = self
-            .info
-            .duration
-            .unwrap_or_default()
-            .max(self.audio_end)
-            .max(self.last_video.unwrap_or_default())
-            .max(self.origin);
+        let end_position = self.end_position();
         let ended = playing
             && self.input_done
             && self.video.is_empty()
@@ -351,6 +349,15 @@ impl Session {
             audio,
             ended,
         })
+    }
+
+    fn end_position(&self) -> Duration {
+        self.info
+            .duration
+            .unwrap_or_default()
+            .max(self.audio_end)
+            .max(self.last_video.unwrap_or_default())
+            .max(self.origin)
     }
 
     fn audio_needs_input(&self) -> bool {
@@ -457,12 +464,13 @@ impl Session {
         } else {
             self.position = self
                 .wall_position
-                .saturating_add(now.saturating_sub(self.wall_origin));
+                .saturating_add(now.saturating_sub(self.wall_origin))
+                .min(self.end_position());
         }
         Ok(())
     }
 
-    fn submit_audio(&mut self) -> Result<()> {
+    fn submit_audio(&mut self, writes: &mut usize) -> Result<()> {
         let (Some(device), Some(sink), Some(format)) =
             (&mut self.device, &mut self.components.sink, self.info.audio)
         else {
@@ -473,15 +481,15 @@ impl Session {
             let capacity = (audio_lead(format) - (device.submitted - device.played))
                 .min((MAX_WRITE_SAMPLES / channels).max(1) as u64)
                 as usize;
-            if capacity == 0 {
+            if capacity == 0 || *writes == 0 {
                 break;
             }
             let timestamp = pending.block.timestamp;
-            let block_start = duration_frames(timestamp.saturating_sub(self.origin), format);
+            let offset = pending.offset as u64;
             let target = if timestamp < self.origin {
-                device.submitted
+                offset.saturating_sub(duration_frames(self.origin - timestamp, format))
             } else {
-                block_start.saturating_add(pending.offset as u64)
+                duration_frames(timestamp - self.origin, format).saturating_add(offset)
             };
             let silence = target.saturating_sub(device.submitted) != 0;
             let samples = if silence {
@@ -489,13 +497,11 @@ impl Session {
                 device.silence.resize(frames * channels, 0.0);
                 &device.silence
             } else {
-                if timestamp >= self.origin {
-                    let skip = device
-                        .submitted
-                        .saturating_sub(target)
-                        .min((pending.block.frames() - pending.offset) as u64);
-                    pending.offset += skip as usize;
-                }
+                let skip = device
+                    .submitted
+                    .saturating_sub(target)
+                    .min((pending.block.frames() - pending.offset) as u64);
+                pending.offset += skip as usize;
                 let end = pending.block.frames().min(pending.offset + capacity);
                 &pending.block.samples[pending.offset * channels..end * channels]
             };
@@ -503,6 +509,7 @@ impl Session {
                 self.audio.pop_front();
                 continue;
             }
+            *writes -= 1;
             let written = sink.write(samples)?;
             if written > samples.len() / channels {
                 return Err(Error::Backend(

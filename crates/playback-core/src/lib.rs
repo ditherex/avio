@@ -1,6 +1,6 @@
 //! Runtime component selection and clocked media playback.
 #![forbid(unsafe_code)]
-#![warn(missing_docs)]
+#![deny(missing_docs)]
 
 mod frame;
 mod player;
