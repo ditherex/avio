@@ -33,10 +33,11 @@ fn wave_pcm_blocks_seek_and_eof() {
         };
         assert_eq!(block.format, format);
         assert_eq!(block.timestamp, Duration::from_micros(index * 125));
-        assert_eq!(block.samples.len() % 2, 0);
-        for stereo in block.samples.chunks_exact(2) {
+        let (stereo_frames, remainder) = block.samples.as_chunks::<2>();
+        assert!(remainder.is_empty());
+        for stereo in stereo_frames {
             let phase = (index % 16) as f32;
-            assert_eq!(stereo, [-1.0 + phase / 8.0, 0.5 - phase / 16.0]);
+            assert_eq!(*stereo, [-1.0 + phase / 8.0, 0.5 - phase / 16.0]);
             index += 1;
         }
     }
@@ -162,11 +163,11 @@ fn registry_plays_portable_video_and_audio() {
         }
     }
 
-    let mut registry = Registry::new();
-    raw_media::register(&mut registry);
+    let registry = Registry::new();
+    raw_media::register(&registry);
     let now = Arc::new(AtomicU64::new(0));
     let mut player = Player::with_clock(registry, Box::new(ManualClock(now.clone())));
-    player.open(&fixture("planar.y4m")).unwrap();
+    player.open(fixture("planar.y4m")).unwrap();
     assert_eq!(
         player.selected().unwrap().reader.as_deref(),
         Some("raw-media")
@@ -197,7 +198,7 @@ fn registry_plays_portable_video_and_audio() {
     now.store(1000, Ordering::Relaxed);
     assert_eq!(player.poll().unwrap().state, PlaybackState::Ended);
 
-    player.open(&fixture("pcm.wav")).unwrap();
+    player.open(fixture("pcm.wav")).unwrap();
     assert_eq!(
         player.selected().unwrap().reader.as_deref(),
         Some("raw-media")

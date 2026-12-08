@@ -1,6 +1,7 @@
 //! Runtime reader for integer PCM in RIFF/WAVE and progressive 8-bit 4:2:0 Y4M.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 mod wave;
 mod y4m;
@@ -21,7 +22,7 @@ use y4m::PlanarReader;
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
 
 /// Add the portable reader to a registry.
-pub fn register(registry: &mut Registry) {
+pub fn register(registry: &Registry) {
     registry.register_reader(Arc::new(RawReaderFactory));
 }
 

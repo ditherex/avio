@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Seek, SeekFrom};
 use std::time::Duration;
 
 use playback_core::{AudioBlock, AudioFormat, Error, MediaFrame, MediaInfo, Reader, Result};
