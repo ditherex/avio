@@ -284,7 +284,7 @@ impl Api {
             DictItem::new(c"media.type", c"Audio"),
             DictItem::new(c"media.category", c"Playback"),
             DictItem::new(c"media.role", c"Movie"),
-            DictItem::new(c"node.name", c"avio.playback"),
+            DictItem::new(c"node.name", c"media.playback"),
         ];
         let dict = Dict {
             flags: 0,
