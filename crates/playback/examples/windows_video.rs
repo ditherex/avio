@@ -23,7 +23,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     builder
         .registry()
         .register_renderer(std::sync::Arc::new(renderer));
-    windows::run(builder, path, "sample.mp4", |info| info.video.is_some())
+    windows::run(builder, path, "sample.mp4", |info| info.video.is_some())?;
+    Ok(())
 }
 
 #[cfg(not(windows))]

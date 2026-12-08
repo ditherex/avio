@@ -94,6 +94,16 @@ jobs:
       - name: Run the headless MP4 example with AVFoundation
         if: runner.os == 'macOS'
         run: cargo run --locked -p playback --example play -- --headless tests/fixtures/sample.mp4
+      - name: Run the D3D12 MP4 example with WARP
+        if: matrix.os == 'windows-2022'
+        run: |
+          $output = @(cargo run --locked -p playback --example windows_d3d12 -- --warp tests/fixtures/sample.mp4)
+          $exitCode = $LASTEXITCODE
+          $output | Write-Host
+          if ($exitCode) { exit $exitCode }
+          $presented = $output -match '^Presented [1-9][0-9]* video frames$'
+          if (-not $presented) { throw 'No video frames were presented by the D3D12 WARP example.' }
+          "* D3D12 WARP on Windows Server 2022 ($env:ImageVersion). $presented." >> $env:GITHUB_STEP_SUMMARY
       - name: Public API integration tests and WASAPI coverage
         if: runner.os == 'Windows'
         env:

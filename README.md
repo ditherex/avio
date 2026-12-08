@@ -6,13 +6,13 @@ A Rust playback library with an in-process plugin registry and an original C int
 
 | Platform | Media input | Video output | Audio output |
 | --- | --- | --- | --- |
-| Windows 10 and later | Media Foundation H.264/AAC MP4, WAV, Y4M | D3D11 with hardware-first selection and WARP fallback | WASAPI shared mode |
-| Linux | WAV, Y4M | Vulkan on X11, including an XWayland display | PipeWire |
+| Windows 10 and later | Media Foundation H.264/AAC MP4, WAV, Y4M | D3D11 by default with hardware-first selection and WARP fallback. Opt-in D3D12 with hardware or WARP | WASAPI shared mode |
+| Linux | WAV, Y4M | Vulkan on native Wayland or X11. Opt-in OpenGL ES on X11 | PipeWire |
 | macOS | AVFoundation H.264/AAC MP4, WAV, Y4M | Metal in an AppKit window | CoreAudio Audio Queue Services |
 
 On compatible Windows hardware, Media Foundation and the D3D11 video processor can share decoder NV12 surfaces. The processor reads the surface and writes to the swap chain without uploading decoded pixels from the CPU. The playback example reports `shared_video_device: true` when this path was selected. Unsupported configurations use the CPU-frame reader and renderer path.
 
-Linux desktop mode requires a Vulkan ICD and a display server. Audio requires a running PipeWire session with an output. macOS desktop video requires a Metal device and the process main thread. Use `--headless` to run a portable input without a display or audio endpoint.
+Linux desktop playback defaults to Vulkan and requires a Vulkan ICD and a display server. It prefers native Wayland when `WAYLAND_DISPLAY` is set and can fall back to X11 or XWayland through `DISPLAY`. The OpenGL ES example requires EGL 1.5, OpenGL ES 3, and the EGL XCB platform extension. Audio requires a running PipeWire session with an output. macOS desktop video requires a Metal device and the process main thread. Use `--headless` to run a portable input without a display or audio endpoint.
 
 ## Build and verify
 
@@ -44,7 +44,14 @@ Run these from the repository root in an x64 Visual Studio developer PowerShell 
 ```powershell
 cargo run --locked -p playback --example windows_audio
 cargo run --locked -p playback --example windows_video -- --warp
+cargo run --locked -p playback --example windows_d3d12 -- --warp
 cargo run --locked -p playback --example play -- 'C:\Videos\clip.mp4'
 ```
 
-The audio example defaults to the included PCM WAV. The video example defaults to the included H.264 MP4 and renders video without opening an audio endpoint. Omit `--warp` to try hardware D3D11 first. Either example also accepts a file path. For a longer clip, use the combined `play` example and enter the playback commands in the terminal.
+The audio example defaults to the included PCM WAV. Both video examples default to the included H.264 MP4 and render video without opening an audio endpoint. Omit `--warp` to select the default D3D12 hardware adapter or try hardware D3D11 first, depending on the example. Each example accepts a file path. For a longer clip, use the combined `play` example and enter the playback commands in the terminal.
+
+Rust hosts can register `playback::d3d12::VideoFactory` through `PlayerBuilder::headless().registry()` to select D3D12 explicitly. The adapter presents CPU-visible SDR frames in a resizable window. See the [D3D12 adapter notes](crates/windows-d3d12/README.md) for format, ownership, and validation details.
+
+## Linux OpenGL ES example
+
+Run `cargo run --locked -p playback --example gles` from the repository root with an X11 `DISPLAY` set. The example registers the `gles` renderer and opens the included Y4M fixture in a resizable window. Pass `-- FILE` to play another Y4M file. See the [OpenGL ES adapter notes](crates/linux-gl/README.md).

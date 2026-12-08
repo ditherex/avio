@@ -3,6 +3,8 @@
 #![deny(missing_docs)]
 
 pub use playback_core::*;
+#[cfg(windows)]
+pub use windows_d3d12 as d3d12;
 
 /// Constructs a player with the standard readers and optional device outputs.
 pub struct PlayerBuilder {

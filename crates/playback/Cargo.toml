@@ -16,6 +16,7 @@ raw-media = { path = "../raw-media" }
 
 [target.'cfg(windows)'.dependencies]
 system-reader = { path = "../system-reader" }
+windows-d3d12 = { path = "../windows-d3d12" }
 windows-output = { path = "../windows-output" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -26,6 +27,9 @@ apple-reader = { path = "../apple-reader" }
 [target.'cfg(target_os = "linux")'.dependencies]
 linux-audio = { path = "../linux-audio" }
 linux-video = { path = "../linux-video" }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+linux-gl = { path = "../linux-gl" }
 
 [target.'cfg(any(windows, target_os = "linux"))'.dev-dependencies]
 software-video = { path = "../software-video" }
