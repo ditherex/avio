@@ -7,12 +7,12 @@ A Rust playback library with an in-process plugin registry and an original C int
 | Platform | Media input | Video output | Audio output |
 | --- | --- | --- | --- |
 | Windows 10 and later | Media Foundation H.264/AAC MP4, WAV, Y4M | D3D11 with hardware-first selection and WARP fallback | WASAPI shared mode |
-| Linux | WAV, Y4M | Vulkan on X11, including an XWayland display | PipeWire |
+| Linux | WAV, Y4M | Vulkan on native Wayland or X11 | PipeWire |
 | macOS | AVFoundation H.264/AAC MP4, WAV, Y4M | Metal in an AppKit window | CoreAudio Audio Queue Services |
 
 On compatible Windows hardware, Media Foundation and the D3D11 video processor can share decoder NV12 surfaces. The processor reads the surface and writes to the swap chain without uploading decoded pixels from the CPU. The playback example reports `shared_video_device: true` when this path was selected. Unsupported configurations use the CPU-frame reader and renderer path.
 
-Linux desktop mode requires a Vulkan ICD and a display server. Audio requires a running PipeWire session with an output. macOS desktop video requires a Metal device and the process main thread. Use `--headless` to run a portable input without a display or audio endpoint.
+Linux desktop video requires a Vulkan ICD and a display server. It prefers native Wayland when `WAYLAND_DISPLAY` is set and can fall back to X11 or XWayland through `DISPLAY`. Audio requires a running PipeWire session with an output. macOS desktop video requires a Metal device and the process main thread. Use `--headless` to run a portable input without a display or audio endpoint.
 
 ## Build and verify
 

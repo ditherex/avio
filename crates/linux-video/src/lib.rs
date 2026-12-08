@@ -1,7 +1,7 @@
-//! Vulkan video presentation in an owned X11 window on Linux.
+//! Vulkan video presentation in an owned Wayland or X11 window on Linux.
 //!
 //! The renderer is thread-affine. Its platform modules keep the Vulkan instance,
-//! device, surface, swapchain, and XCB connection alive in dependency order.
+//! device, surface, swapchain, and native display connection alive in dependency order.
 //! Every Vulkan submission and native window operation runs on the owning
 //! playback thread. The adapter exposes no raw handles or unsafe public API.
 #![cfg(target_os = "linux")]
@@ -21,10 +21,10 @@ use window::{Events, Window};
 /// Registry identifier of the Linux Vulkan renderer.
 pub const RENDERER_ID: &str = "linux.vulkan";
 
-/// Creates a Vulkan renderer in a standalone resizable X11 window.
+/// Creates a Vulkan renderer in a standalone resizable window.
 ///
-/// The X server can be native X11 or XWayland. Native Wayland surfaces and
-/// external GPU frame imports are outside this renderer's current scope.
+/// Prefers a native Wayland surface when `WAYLAND_DISPLAY` is set and falls
+/// back to the X11 display when available. X11 also works through XWayland.
 pub struct VideoFactory {
     size: (u32, u32),
     title: String,
@@ -58,19 +58,31 @@ impl RendererFactory for VideoFactory {
         if !self.supports(format) {
             return Err(Error::Unsupported("Linux Vulkan video format".into()));
         }
-        let window = Window::new(self.size, &self.title)?;
-        let presenter = Presenter::new(&window, *format)?;
-        Ok(Box::new(VideoOutput {
-            presenter,
-            window,
-            format: *format,
-            pixels: Vec::new(),
-        }))
+        let create = |window| VideoOutput::new(window, *format);
+        let x11 = || Window::x11(self.size, &self.title).and_then(create);
+        let wayland = std::env::var_os("WAYLAND_DISPLAY").filter(|name| !name.is_empty());
+        let output = match wayland {
+            Some(display) => {
+                match Window::wayland(self.size, &self.title, display).and_then(create) {
+                    Ok(output) => output,
+                    Err(wayland_error) if std::env::var_os("DISPLAY").is_some() => {
+                        x11().map_err(|x11_error| {
+                            Error::Backend(format!(
+                                "Wayland presentation: {wayland_error}. X11 fallback: {x11_error}"
+                            ))
+                        })?
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            None => x11()?,
+        };
+        Ok(Box::new(output))
     }
 }
 
 struct VideoOutput {
-    // Drop the surface and its GPU resources before disconnecting from X.
+    // Drop the surface and its GPU resources before disconnecting from the display.
     presenter: Presenter,
     window: Window,
     format: VideoFormat,
@@ -78,6 +90,16 @@ struct VideoOutput {
 }
 
 impl VideoOutput {
+    fn new(window: Window, format: VideoFormat) -> Result<Self> {
+        let presenter = Presenter::new(&window, format)?;
+        Ok(Self {
+            presenter,
+            window,
+            format,
+            pixels: Vec::new(),
+        })
+    }
+
     fn events(&mut self, events: Events) -> Result<()> {
         if events.changed {
             self.presenter.resize(&self.window)?;
