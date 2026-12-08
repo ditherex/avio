@@ -6,7 +6,7 @@ The implementation PR merged the initial Rust and C playback paths into `rewrite
 
 The merged implementation's [Playback workflow](https://github.com/ditherex/avio/actions/runs/47998516062) passed on Ubuntu and Windows Server 2022. The Ubuntu job also checked the Windows MSVC target. The Windows job exercised the Media Foundation fixture and WARP rendering, including BT.601, BT.709 and BT.2020 in limited and full range. The [dependency workflow](https://github.com/ditherex/avio/actions/runs/47998515947) passed on the same commit.
 
-WASAPI acceptance requires a default Windows render endpoint. On that host, set `MEDIA_REQUIRE_WASAPI=1` and run `cargo xtask test` from the developer shell. Verify the device-clock test and the C host's MP4 playback with audio, including pause, seek and drain. Record actual endpoint execution alongside the run result.
+WASAPI acceptance requires a default Windows render endpoint. On that host, set `MEDIA_REQUIRE_WASAPI=1` and run `cargo xtask test` from the developer shell. Verify the device-clock test and the C host's MP4 playback with audio, including pause, seek and drain. Record actual endpoint execution alongside the run result. The [hosted endpoint probe](https://github.com/ditherex/avio/actions/runs/48025603832) reported zero sound devices on both Windows Server 2022 and 2025 with the Windows audio services running. Both jobs skipped WASAPI execution.
 
 The development baseline uses original checksummed media fixtures, a cbindgen-generated header, separate fuzz and benchmark projects, and integration tests through the public entry points.
 
