@@ -7,8 +7,9 @@ implements the raw display and window handle traits. The dimensions are in
 physical pixels. Keep the host window and display valid during playback and
 forward nonzero size changes to `Player::resize`. This lets the renderer redraw
 its last frame while paused. The factory creates a device and surface for each
-session. A lost device or surface returns an error and requires reopening
-playback.
+session. Device loss or a surface loss detected during texture acquisition
+requires reopening playback. Surface loss during presentation is reported
+when a later texture acquisition detects it.
 
 The renderer uploads CPU-visible YUV420p, NV12, RGBA8, and BGRA8 planes
 using their row strides. A WGSL shader applies the BT.601, BT.709, or BT.2020 SDR
@@ -37,8 +38,10 @@ Khronos Vulkan validation layer 1.4.309 with synchronization validation. X11
 readback of an odd-sized BT.601 limited-range frame measured RGB `(254, 0, 0)`
 in the image and `(0, 0, 0)` in the bars at 640×360, 320×180, and 230×390
 while paused. Playback resumed and reached EOF. Additional window readback
-verified red pixels in padded NV12, RGBA8, and BGRA8 uploads. The runs emitted
-no validation diagnostics. Physical GPUs and native Wayland remain unverified.
+verified red pixels in padded NV12, RGBA8, and BGRA8 uploads. A probe sent 48
+720p frames while the surface size was zero. After restoring the size, window
+readback confirmed the newest frame appeared. The runs emitted no validation
+diagnostics. Physical GPUs and native Wayland remain unverified.
 
 ## References and licenses
 

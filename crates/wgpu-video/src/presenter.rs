@@ -1,6 +1,6 @@
 use std::sync::{Arc, mpsc};
 
-use playback_core::{Error, Renderer, Result, VideoData, VideoFormat, VideoFrame};
+use playback_core::{Error, Renderer, Result, VideoData, VideoFormat, VideoFrame, VideoPlane};
 use wgpu::{CurrentSurfaceTexture, TextureFormat};
 
 use crate::{backend, picture::Picture};
@@ -13,6 +13,7 @@ pub(crate) struct Presenter {
     errors: mpsc::Receiver<String>,
     picture: Picture,
     format: VideoFormat,
+    pending: Option<Vec<VideoPlane>>,
     reconfigure: bool,
     redraw: bool,
     have_frame: bool,
@@ -72,6 +73,7 @@ impl Presenter {
             errors,
             picture,
             format,
+            pending: None,
             reconfigure: true,
             redraw: false,
             have_frame: false,
@@ -95,7 +97,16 @@ impl Presenter {
         self.check_device()
     }
 
-    fn draw(&mut self) -> Result<()> {
+    fn draw_pending(&mut self) -> Result<()> {
+        let pending = self.pending.take();
+        self.draw(pending.as_deref())?;
+        if self.redraw {
+            self.pending = pending;
+        }
+        Ok(())
+    }
+
+    fn draw(&mut self, planes: Option<&[VideoPlane]>) -> Result<()> {
         if self.config.width == 0 || self.config.height == 0 {
             return Ok(());
         }
@@ -123,6 +134,10 @@ impl Presenter {
                 ));
             }
         };
+        if let Some(planes) = planes {
+            self.picture.upload(&self.queue, planes)?;
+            self.have_frame = true;
+        }
         let view = output.texture.create_view(&Default::default());
         let mut encoder = self
             .device
@@ -151,6 +166,7 @@ impl Presenter {
             }
         }
         self.queue.submit([encoder.finish()]);
+        // wgpu reports surface loss during presentation on a later acquisition.
         self.queue.present(output);
         self.redraw = false;
         self.check_device()
@@ -168,10 +184,15 @@ impl Renderer for Presenter {
                 "wgpu presentation requires CPU-visible frames".into(),
             ));
         };
-        self.picture.upload(&self.queue, planes)?;
-        self.have_frame = true;
+        self.pending = None;
         self.redraw = true;
-        self.draw()
+        self.draw(Some(planes))?;
+        // A skipped draw retains only the latest CPU frame. Queue writes are
+        // staged only after acquisition, when they can be submitted.
+        if self.redraw {
+            self.pending = Some(planes.clone());
+        }
+        Ok(())
     }
 
     fn resize(&mut self, width: u32, height: u32) -> Result<()> {
@@ -181,13 +202,14 @@ impl Renderer for Presenter {
             self.reconfigure = true;
         }
         self.redraw = true;
-        self.draw()
+        self.draw_pending()
     }
 
     fn flush(&mut self) -> Result<()> {
+        self.pending = None;
         self.have_frame = false;
         self.redraw = true;
-        self.draw()
+        self.draw(None)
     }
 
     fn pump(&mut self) -> Result<()> {
@@ -196,7 +218,7 @@ impl Renderer for Presenter {
             .map_err(|error| backend("poll wgpu video device", error))?;
         self.check_device()?;
         if self.redraw {
-            self.draw()?;
+            self.draw_pending()?;
         }
         Ok(())
     }
