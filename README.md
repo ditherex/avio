@@ -30,3 +30,15 @@ The architecture and first implementation live on `rewrite/v2`. The prototype hi
 - [Milestones and acceptance](docs/ROADMAP.md)
 - [Decisions](docs/decisions/)
 - [Pinned engineering references](refs/REFS.md)
+
+## Windows examples
+
+Run these from the repository root in an x64 Visual Studio developer PowerShell with stable Rust. The audio example uses the default multimedia render endpoint.
+
+```powershell
+cargo run --locked -p playback --example windows_audio
+cargo run --locked -p playback --example windows_video -- --warp
+cargo run --locked -p playback --example play -- 'C:\Videos\clip.mp4'
+```
+
+The audio example defaults to the included PCM WAV. The video example defaults to the included H.264 MP4 and renders video without opening an audio endpoint. Omit `--warp` to try hardware D3D11 first. Either example also accepts a file path. For a longer clip, use the combined `play` example and enter the playback commands in the terminal.
