@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022]
+        os: [ubuntu-24.04, windows-2022, windows-2025]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Extract the event commit using the GitHub archive API
@@ -68,6 +68,9 @@ jobs:
         run: |
           Start-Service AudioEndpointBuilder
           Start-Service Audiosrv
+          $services = (Get-Service AudioEndpointBuilder, Audiosrv | ForEach-Object { "$($_.Name)=$($_.Status)" }) -join ', '
+          $devices = @(Get-CimInstance Win32_SoundDevice).Count
+          Write-Host "::notice title=Windows audio devices::$env:ImageOS $env:ImageVersion, $services, Win32_SoundDevice count=$devices"
       - name: Verify the C header
         if: runner.os == 'Linux'
         run: |
@@ -79,7 +82,24 @@ jobs:
       - name: Lints and documentation
         run: cargo xtask check
       - name: Public API integration tests
+        if: runner.os == 'Linux'
         run: cargo xtask test
+      - name: Public API integration tests and WASAPI coverage
+        if: runner.os == 'Windows'
+        run: |
+          cargo xtask test 2>&1 | Tee-Object -Variable testOutput
+          $testExit = $LASTEXITCODE
+          $testLog = $testOutput -join "`n"
+          if ($testLog.Contains('WASAPI execution passed using the default render endpoint') -and $testLog.Contains('C_WASAPI=passed')) {
+            Write-Host '::notice title=WASAPI coverage::The device clock and C MP4 playback passed using the default render endpoint.'
+            '* WASAPI device clock and C MP4 playback passed on the default render endpoint.' >> $env:GITHUB_STEP_SUMMARY
+          } elseif ($testLog.Contains('WASAPI execution skipped: no default render endpoint') -and $testLog.Contains('C_WASAPI=skipped_no_default_audio_endpoint')) {
+            Write-Host '::warning title=WASAPI coverage::The hosted Windows runner has no default render endpoint. Device-clock and C audio playback checks were skipped.'
+            '* WASAPI device clock and C MP4 audio playback were skipped because Windows reported no default render endpoint.' >> $env:GITHUB_STEP_SUMMARY
+          } elseif ($testExit -eq 0) {
+            throw 'The Windows integration tests did not report matching WASAPI outcomes.'
+          }
+          exit $testExit
       - name: Check Windows from Linux
         if: runner.os == 'Linux'
         run: |
