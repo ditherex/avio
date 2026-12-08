@@ -272,7 +272,7 @@ pub unsafe extern "C" fn media_poll(
         let result = MediaPollResult {
             state,
             position_us: u64::try_from(outcome.position.as_micros()).unwrap_or(u64::MAX),
-            video_ready: u8::from(outcome.video.is_some()),
+            video_ready: u8::from(outcome.video_presented || outcome.video.is_some()),
             audio_ready: u8::from(outcome.audio.is_some()),
         };
         // SAFETY: The caller provides writable output storage independent of the player.

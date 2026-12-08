@@ -59,7 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let outcome = player.poll()?;
         audio += usize::from(outcome.audio.is_some());
-        video += usize::from(outcome.video.is_some());
+        video += usize::from(outcome.video_presented || outcome.video.is_some());
         if outcome.state == PlaybackState::Ended {
             break;
         }

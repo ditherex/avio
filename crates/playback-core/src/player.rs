@@ -1,7 +1,7 @@
 use crate::registry::OpenedComponents;
 use crate::{
     AudioBlock, AudioFormat, Error, MediaFrame, MediaInfo, Registry, Result, SelectedComponents,
-    VideoFrame,
+    VideoData, VideoFrame,
 };
 use std::{
     collections::VecDeque,
@@ -10,6 +10,7 @@ use std::{
 };
 
 const VIDEO_QUEUE_CAPACITY: usize = 8;
+const DEVICE_VIDEO_QUEUE_CAPACITY: usize = 3;
 const AUDIO_QUEUE_CAPACITY: usize = 4;
 const POLL_READ_BUDGET: usize = 32;
 const POLL_WRITE_BUDGET: usize = 32;
@@ -52,8 +53,10 @@ pub struct PollOutcome {
     pub state: PlaybackState,
     /// Presentation timestamp after the poll.
     pub position: Duration,
-    /// Most recent video frame due in this poll, also sent to the renderer.
+    /// Most recent exportable video frame due in this poll.
     pub video: Option<VideoFrame>,
+    /// Whether the renderer presented a video frame during this poll.
+    pub video_presented: bool,
     /// Next due audio block for headless playback.
     pub audio: Option<AudioBlock>,
 }
@@ -138,12 +141,14 @@ impl Player {
     /// Reads more input, advances the clock, and presents the most recent due frame.
     pub fn poll(&mut self) -> Result<PollOutcome> {
         let mut video = None;
+        let mut video_presented = false;
         let mut audio = None;
         if let Some(session) = &mut self.session {
             let result = session.poll(self.clock.now(), self.state == PlaybackState::Playing);
             let progress = self.finish_operation(result)?;
             self.position = progress.position;
             video = progress.video;
+            video_presented = progress.video_presented;
             audio = progress.audio;
             if progress.ended {
                 self.session = None;
@@ -154,6 +159,7 @@ impl Player {
             state: self.state,
             position: self.position,
             video,
+            video_presented,
             audio,
         })
     }
@@ -258,6 +264,7 @@ struct DeviceClock {
 struct Progress {
     position: Duration,
     video: Option<VideoFrame>,
+    video_presented: bool,
     audio: Option<AudioBlock>,
     ended: bool,
 }
@@ -307,6 +314,7 @@ impl Session {
             renderer.pump()?;
         }
         let mut video = None;
+        let mut video_presented = false;
         let mut audio = None;
         if playing {
             let mut writes = POLL_WRITE_BUDGET;
@@ -316,7 +324,8 @@ impl Session {
             for _ in 0..POLL_READ_BUDGET {
                 if self.input_done
                     || self.audio.len() == AUDIO_QUEUE_CAPACITY
-                    || (self.video.len() == VIDEO_QUEUE_CAPACITY && !self.audio_needs_input())
+                    || (self.video.len() == self.video_queue_capacity()
+                        && !self.audio_needs_input())
                 {
                     break;
                 }
@@ -331,6 +340,11 @@ impl Session {
             self.take_due(&mut video, &mut audio);
             if let (Some(renderer), Some(frame)) = (&mut self.components.renderer, &video) {
                 renderer.present(frame)?;
+                video_presented = true;
+                if self.components.renderer_owns_surfaces && matches!(frame.data, VideoData::Gpu(_))
+                {
+                    video = None;
+                }
             }
         }
         let end_position = self.end_position();
@@ -346,6 +360,7 @@ impl Session {
         Ok(Progress {
             position: self.position,
             video,
+            video_presented,
             audio,
             ended,
         })
@@ -358,6 +373,14 @@ impl Session {
             .max(self.audio_end)
             .max(self.last_video.unwrap_or_default())
             .max(self.origin)
+    }
+
+    fn video_queue_capacity(&self) -> usize {
+        if self.components.renderer_owns_surfaces {
+            DEVICE_VIDEO_QUEUE_CAPACITY
+        } else {
+            VIDEO_QUEUE_CAPACITY
+        }
     }
 
     fn audio_needs_input(&self) -> bool {
@@ -382,7 +405,7 @@ impl Session {
                 }
                 // When audio needs more input, retain the earliest due frames
                 // and the latest frame while reading through future video.
-                if self.video.len() == VIDEO_QUEUE_CAPACITY {
+                if self.video.len() == self.video_queue_capacity() {
                     self.video.pop_back();
                 }
                 self.last_video = Some(frame.timestamp);
@@ -570,9 +593,9 @@ impl Session {
         if let Some(renderer) = &mut self.components.renderer {
             renderer.flush()?;
         }
-        self.components.input.seek(position)?;
         self.video.clear();
         self.audio.clear();
+        self.components.input.seek(position)?;
         self.device = self
             .components
             .sink

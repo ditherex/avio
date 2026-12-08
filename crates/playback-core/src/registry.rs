@@ -44,6 +44,9 @@ impl ReaderCapability {
     }
 }
 
+/// An opaque native device shared by a compatible reader and renderer.
+pub type DecodeDevice = dyn std::any::Any + Send + Sync;
+
 /// Opens media with a component that combines demuxing and decoding.
 pub trait ReaderFactory: Send + Sync {
     /// Stable component identifier.
@@ -56,6 +59,22 @@ pub trait ReaderFactory: Send + Sync {
     fn capabilities(&self) -> &[ReaderCapability];
     /// Opens an input. Return [Error::Unsupported] to try another factory.
     fn open(&self, path: &Path) -> Result<Box<dyn Reader>>;
+    /// Whether this factory can try opening input on a renderer's native device.
+    fn supports_device_decode(&self) -> bool {
+        false
+    }
+    /// Opens input for direct presentation on the supplied device.
+    ///
+    /// Return [Error::Unsupported] when ordinary CPU decoding should be tried.
+    fn open_with_decode_device(
+        &self,
+        _path: &Path,
+        _device: &DecodeDevice,
+    ) -> Result<Box<dyn Reader>> {
+        Err(Error::Unsupported(
+            "reader does not share a decode device".into(),
+        ))
+    }
 }
 
 /// A thread-affine demuxing and decoding session.
@@ -215,6 +234,20 @@ pub trait RendererFactory: Send + Sync {
     fn supports(&self, format: &VideoFormat) -> bool;
     /// Creates a presentation surface for the given video format.
     fn create(&self, format: &VideoFormat) -> Result<Box<dyn Renderer>>;
+    /// Prepares a session device that the reader can use for hardware decoding.
+    fn decode_device(&self) -> Result<Option<Arc<DecodeDevice>>> {
+        Ok(None)
+    }
+    /// Creates a surface on the exact device supplied to the reader.
+    fn create_with_decode_device(
+        &self,
+        _format: &VideoFormat,
+        _device: &DecodeDevice,
+    ) -> Result<Box<dyn Renderer>> {
+        Err(Error::Unsupported(
+            "renderer does not share a decode device".into(),
+        ))
+    }
 }
 
 /// A thread-affine video presentation surface.
@@ -485,9 +518,13 @@ fn choose<F: ?Sized, T>(
     Ok(None)
 }
 
+type RendererSelection = (Entry<dyn RendererFactory>, Box<dyn Renderer>);
+
 pub(crate) struct OpenedComponents {
-    pub input: Box<dyn Reader>,
+    pub renderer_owns_surfaces: bool,
+    // Release device work before shutting down the reader that owns the decode session.
     pub renderer: Option<Box<dyn Renderer>>,
+    pub input: Box<dyn Reader>,
     pub sink: Option<Box<dyn AudioSink>>,
     pub selected: SelectedComponents,
     _reader: Option<Arc<dyn ReaderFactory>>,
@@ -530,28 +567,78 @@ impl Factories {
         path: &Path,
         entry: &Entry<dyn ReaderFactory>,
     ) -> Result<Option<OpenedComponents>> {
-        let mut capabilities = entry
-            .factory
-            .capabilities()
+        let factory = entry.factory.as_ref();
+        let capabilities = factory.capabilities();
+        if !capabilities
             .iter()
-            .filter(|capability| capability.accepts_path(path))
-            .peekable();
-        if capabilities.peek().is_none() {
+            .any(|capability| capability.accepts_path(path))
+        {
             return Ok(None);
-        }
-        let input = entry.factory.open(path)?;
-        if !capabilities.any(|capability| capability.accepts_output(input.info())) {
-            return Err(Error::InvalidData(format!(
-                "{} produced an undeclared format",
-                entry.id
-            )));
         }
         let selected = SelectedComponents {
             reader: Some(entry.id.clone()),
             ..Default::default()
         };
-        self.outputs(input, selected, Some(entry.factory.clone()))
+        if factory.supports_device_decode()
+            && let Some(renderer) = self.renderers.first()
+        {
+            match Self::open_device_reader(path, entry, renderer) {
+                Ok(Some((input, output))) => {
+                    return self
+                        .outputs(input, selected, Some(entry.factory.clone()), Some(output))
+                        .map(Some);
+                }
+                Ok(None) | Err(Error::Unsupported(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let input = factory.open(path)?;
+        Self::validate_reader(path, entry, input.info())?;
+        self.outputs(input, selected, Some(entry.factory.clone()), None)
             .map(Some)
+    }
+
+    fn validate_reader(
+        path: &Path,
+        entry: &Entry<dyn ReaderFactory>,
+        info: &MediaInfo,
+    ) -> Result<()> {
+        if entry
+            .factory
+            .capabilities()
+            .iter()
+            .any(|capability| capability.accepts_path(path) && capability.accepts_output(info))
+        {
+            return Ok(());
+        }
+        Err(Error::InvalidData(format!(
+            "{} produced an undeclared format",
+            entry.id
+        )))
+    }
+
+    fn open_device_reader(
+        path: &Path,
+        entry: &Entry<dyn ReaderFactory>,
+        renderer: &Entry<dyn RendererFactory>,
+    ) -> Result<Option<(Box<dyn Reader>, RendererSelection)>> {
+        let Some(device) = renderer.factory.decode_device()? else {
+            return Ok(None);
+        };
+        let input = entry
+            .factory
+            .open_with_decode_device(path, device.as_ref())?;
+        Self::validate_reader(path, entry, input.info())?;
+        let Some(format) = input.info().video else {
+            return Ok(None);
+        };
+        if !renderer.factory.supports(&format) {
+            return Ok(None);
+        }
+        let output = renderer
+            .factory
+            .create_with_decode_device(&format, device.as_ref())?;
+        Ok(Some((input, (renderer.clone(), output))))
     }
 
     fn open_demuxer(
@@ -564,7 +651,8 @@ impl Factories {
         }
         let demuxer = entry.factory.open(path, Box::new(File::open(path)?))?;
         let (reader, selected) = PipelineReader::new(self, entry, demuxer)?;
-        self.outputs(Box::new(reader), selected, None).map(Some)
+        self.outputs(Box::new(reader), selected, None, None)
+            .map(Some)
     }
 
     fn outputs(
@@ -572,11 +660,14 @@ impl Factories {
         input: Box<dyn Reader>,
         mut selected: SelectedComponents,
         reader: Option<Arc<dyn ReaderFactory>>,
+        prepared_renderer: Option<RendererSelection>,
     ) -> Result<OpenedComponents> {
         let info = *input.info();
         info.validate()?;
-        let renderer = match info.video {
-            Some(format) if !self.renderers.is_empty() => Some(
+        let renderer_owns_surfaces = prepared_renderer.is_some();
+        let renderer = match (prepared_renderer, info.video) {
+            (Some(output), _) => Some(output),
+            (None, Some(format)) if !self.renderers.is_empty() => Some(
                 choose(&self.renderers, |factory| {
                     factory.supports(&format).then(|| factory.create(&format))
                 })?
@@ -608,6 +699,7 @@ impl Factories {
             None => (None, None),
         };
         Ok(OpenedComponents {
+            renderer_owns_surfaces,
             input,
             renderer,
             sink,
