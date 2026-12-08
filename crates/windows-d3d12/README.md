@@ -1,0 +1,9 @@
+# Windows D3D12 output
+
+The D3D12 renderer uses one direct command queue and a two-buffer BGRA8 DXGI flip-discard swap chain on Windows 10 or later. It supports hardware adapters at feature level 11_0 and the Windows WARP software adapter. It accepts CPU-visible YUV420p, NV12, RGBA8, and BGRA8 SDR frames. YUV conversion uses the frame's BT.601, BT.709, or BT.2020 matrix and limited or full range. Color conversion and aspect-ratio-preserving scaling run on the CPU. D3D12 copies the resulting BGRA8 pixels into the current back buffer. Shared decoder surfaces use the default D3D11 path.
+
+Each back buffer owns an upload buffer and command allocator. The renderer waits for its queue fence before reusing either resource. Resize retires submitted work, releases back-buffer references, and recreates buffers for the updated client area. Flush retires queued work and clears the saved picture. The swap chain and Win32 window stay on their creating thread.
+
+Run `cargo run --locked -p playback --example windows_d3d12 -- --warp tests/fixtures/sample.mp4` from an x64 Visual Studio developer shell. The Playback workflow runs this example on hosted Windows Server 2022 and verifies that it presents a decoded frame using WARP. Omit `--warp` to try the default hardware adapter. Physical GPU verification requires a Windows machine with a D3D12 driver.
+
+The implementation uses generated Windows SDK bindings. It follows the DXGI buffer retirement contract, also reviewed in the repository's pinned Dawn reference. [D3D12 resource barriers](https://learn.microsoft.com/windows/win32/direct3d12/using-resource-barriers-to-synchronize-resource-states-in-direct3d-12) · [DXGI ResizeBuffers](https://learn.microsoft.com/windows/win32/api/dxgi/nf-dxgi-idxgiswapchain-resizebuffers) · [Pinned references](../../refs/REFS.md)

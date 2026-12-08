@@ -12,5 +12,8 @@ bench = false
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ash = { version = "0.38", default-features = false, features = ["loaded"] }
+libloading = "0.8"
 playback-core = { path = "../playback-core" }
+rustix = { version = "1.1", features = ["event"] }
+wayland-sys = { version = "0.31", features = ["client", "dlopen"] }
 x11rb = { version = "0.14", features = ["dl-libxcb"] }

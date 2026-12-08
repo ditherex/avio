@@ -34,7 +34,8 @@ use windows::Win32::Graphics::Dxgi::IDXGIAdapter;
 use windows::core::{BOOL, Interface};
 use windows_device::{DecodeDevice, Surface};
 
-use crate::{backend, pixels};
+use crate::backend;
+use windows_surface::{fit, supported_size};
 
 const MAX_IN_FLIGHT: usize = 3;
 const RETIRE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -328,9 +329,9 @@ fn configure(
 ) -> Result<Configuration> {
     let (width, height) = output;
     if format.pixel_format != PixelFormat::Nv12
-        || !pixels::supported_size(format.width, format.height)
-        || !pixels::supported_size(input.0, input.1)
-        || !pixels::supported_size(width, height)
+        || !supported_size(format.width, format.height)
+        || !supported_size(input.0, input.1)
+        || !supported_size(width, height)
     {
         return Err(Error::Unsupported(
             "D3D11 processor requires a valid NV12 format".into(),
@@ -384,7 +385,7 @@ fn configure(
         (enumerator, processor)
     };
     let source = rect(0, 0, format.width, format.height);
-    let (left, top, fit_width, fit_height) = pixels::fit((format.width, format.height), output);
+    let (left, top, fit_width, fit_height) = fit((format.width, format.height), output);
     let destination = rect(left, top, fit_width, fit_height);
     let black = D3D11_VIDEO_COLOR {
         Anonymous: D3D11_VIDEO_COLOR_0 {
