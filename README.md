@@ -8,7 +8,7 @@ A Rust playback library with an in-process plugin registry and an original C int
 | --- | --- | --- | --- |
 | Windows 10 and later | Media Foundation H.264/AAC MP4, WAV, Y4M | D3D11 with hardware-first selection and WARP fallback | WASAPI shared mode |
 | Linux | WAV, Y4M | Vulkan on X11, including an XWayland display | PipeWire |
-| macOS | WAV, Y4M | Metal in an AppKit window | CoreAudio Audio Queue Services |
+| macOS | AVFoundation H.264/AAC MP4, WAV, Y4M | Metal in an AppKit window | CoreAudio Audio Queue Services |
 
 On compatible Windows hardware, Media Foundation and the D3D11 video processor can share decoder NV12 surfaces. The processor reads the surface and writes to the swap chain without uploading decoded pixels from the CPU. The playback example reports `shared_video_device: true` when this path was selected. Unsupported configurations use the CPU-frame reader and renderer path.
 

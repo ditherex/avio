@@ -45,6 +45,8 @@ impl PlayerBuilder {
         raw_media::register(&registry);
         #[cfg(windows)]
         system_reader::register(&registry);
+        #[cfg(target_os = "macos")]
+        apple_reader::register(&registry);
         Self { registry }
     }
 

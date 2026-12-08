@@ -91,6 +91,9 @@ jobs:
       - name: Public API integration tests
         if: runner.os != 'Windows'
         run: cargo xtask test
+      - name: Run the headless MP4 example with AVFoundation
+        if: runner.os == 'macOS'
+        run: cargo run --locked -p playback --example play -- --headless tests/fixtures/sample.mp4
       - name: Public API integration tests and WASAPI coverage
         if: runner.os == 'Windows'
         env:
