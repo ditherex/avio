@@ -16,10 +16,8 @@
 #![deny(missing_docs)]
 
 mod audio;
-mod pixels;
 mod processor;
 mod video;
-mod window;
 
 pub use audio::{AudioFactory, AudioOutput, default_audio_endpoint_available};
 pub use video::{Readback, VideoFactory, VideoOutput};

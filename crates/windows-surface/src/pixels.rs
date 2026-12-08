@@ -3,16 +3,18 @@
 use playback_core::{ColorMatrix, ColorRange, Error, PixelFormat, Result, VideoData, VideoFrame};
 
 // The maximum 2D texture dimension at D3D feature level 11_0.
-pub(crate) const MAX_DIMENSION: u32 = 16_384;
+const MAX_DIMENSION: u32 = 16_384;
 
-pub(crate) fn supported_size(width: u32, height: u32) -> bool {
+/// Return whether both dimensions fit a feature-level 11_0 texture.
+pub fn supported_size(width: u32, height: u32) -> bool {
     (1..=MAX_DIMENSION).contains(&width) && (1..=MAX_DIMENSION).contains(&height)
 }
 
-pub(crate) fn blank(width: u32, height: u32) -> Result<Vec<u8>> {
+/// Allocate an opaque black BGRA8 image with tightly packed rows.
+pub fn blank(width: u32, height: u32) -> Result<Vec<u8>> {
     if !supported_size(width, height) {
         return Err(Error::Unsupported(format!(
-            "D3D11 surface dimensions {width} × {height}"
+            "BGRA surface dimensions {width} × {height}"
         )));
     }
     let len = width as usize * height as usize * 4;
@@ -26,24 +28,28 @@ pub(crate) fn blank(width: u32, height: u32) -> Result<Vec<u8>> {
     Ok(bgra)
 }
 
-pub(crate) struct Image {
+/// An owned CPU-converted BGRA8 image.
+pub struct Image {
     width: u32,
     height: u32,
     bgra: Vec<u8>,
 }
 
 impl Image {
-    pub(crate) fn from_frame(frame: &VideoFrame) -> Result<Self> {
+    /// Validate CPU planes and convert their pixels to BGRA8.
+    pub fn from_frame(frame: &VideoFrame) -> Result<Self> {
         let format = &frame.format;
         let (width, height) = (format.width, format.height);
         if !supported_size(width, height) {
             return Err(Error::Unsupported(format!(
-                "D3D11 frame dimensions {width} × {height}"
+                "BGRA conversion dimensions {width} × {height}"
             )));
         }
         frame.validate()?;
         let VideoData::Cpu(planes) = &frame.data else {
-            return Err(Error::Unsupported("D3D11 requires CPU video frames".into()));
+            return Err(Error::Unsupported(
+                "BGRA conversion requires CPU video frames".into(),
+            ));
         };
         let mut bgra = blank(width, height)?;
         let stride = width as usize * 4;
@@ -87,7 +93,8 @@ impl Image {
         })
     }
 
-    pub(crate) fn fit(&self, width: u32, height: u32) -> Result<std::borrow::Cow<'_, [u8]>> {
+    /// Scale to fit the target, preserving aspect ratio against opaque black.
+    pub fn fit(&self, width: u32, height: u32) -> Result<std::borrow::Cow<'_, [u8]>> {
         if (width, height) == (self.width, self.height) {
             return Ok(std::borrow::Cow::Borrowed(&self.bgra));
         }
@@ -108,7 +115,9 @@ impl Image {
     }
 }
 
-pub(crate) fn fit(source: (u32, u32), output: (u32, u32)) -> (u32, u32, u32, u32) {
+/// Fit a source inside an output rectangle, returning left, top, width, height.
+/// Both source and output must have dimensions accepted by [`supported_size`].
+pub fn fit(source: (u32, u32), output: (u32, u32)) -> (u32, u32, u32, u32) {
     // Both extents are bounded by the FL11_0 limit, so the products fit u32.
     let (source_width, source_height) = source;
     let (width, height) = output;

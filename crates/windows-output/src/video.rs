@@ -25,9 +25,8 @@ use windows::core::Interface;
 use windows_device::{DecodeDevice as NativeDevice, Surface};
 
 use crate::backend;
-use crate::pixels::{Image, blank, supported_size};
 use crate::processor::{Processor, hardware_device};
-use crate::window::Window;
+use windows_surface::{Image, Window, blank, supported_size};
 
 #[derive(Clone, Copy)]
 enum Driver {
