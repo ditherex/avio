@@ -335,6 +335,7 @@ dependencies = [
  "playback-core",
  "raw-media",
  "system-reader",
+ "windows-d3d12",
  "windows-output",
 ]
 
@@ -406,6 +407,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "windows-d3d12"
+version = "0.1.0"
+dependencies = [
+ "playback-core",
+ "windows",
+ "windows-surface",
+]
+
+[[package]]
 name = "windows-device"
 version = "0.1.0"
 dependencies = [
@@ -451,6 +461,7 @@ dependencies = [
  "playback-core",
  "windows",
  "windows-device",
+ "windows-surface",
 ]
 
 [[package]]
@@ -479,6 +490,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3301e29c2a308301e0e84fe4242684b1310864f3e15aba65b4ae41f1a44f7f95"
 dependencies = [
  "windows-link 0.101.0",
+]
+
+[[package]]
+name = "windows-surface"
+version = "0.1.0"
+dependencies = [
+ "playback-core",
+ "windows",
 ]
 
 [[package]]

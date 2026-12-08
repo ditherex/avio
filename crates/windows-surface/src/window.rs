@@ -68,14 +68,16 @@ impl Drop for WindowClass {
     }
 }
 
-pub(crate) struct Window {
+/// A resizable Win32 window that belongs to the creating thread.
+pub struct Window {
     hwnd: HWND,
     _class: WindowClass,
     _thread: PhantomData<Rc<()>>,
 }
 
 impl Window {
-    pub(crate) fn new(width: u32, height: u32, title: &str) -> Result<Self> {
+    /// Create a hidden window with the requested client dimensions.
+    pub fn new(width: u32, height: u32, title: &str) -> Result<Self> {
         let (width, height) = outer_size(width, height)?;
         if title.contains('\0') {
             return Err(Error::InvalidData("window title contains NUL".into()));
@@ -108,16 +110,19 @@ impl Window {
         })
     }
 
-    pub(crate) fn handle(&self) -> HWND {
+    /// Return the live window handle for native surface creation.
+    pub fn handle(&self) -> HWND {
         self.hwnd
     }
 
-    pub(crate) fn show(&self) {
+    /// Show the owned window.
+    pub fn show(&self) {
         // SAFETY: We own the live window and are on its creating thread.
         let _ = unsafe { ShowWindow(self.hwnd, SW_SHOW) };
     }
 
-    pub(crate) fn pump(&self) -> Result<()> {
+    /// Dispatch pending messages for this window and report a close request.
+    pub fn pump(&self) -> Result<()> {
         let mut message = MSG::default();
         // SAFETY: The owned window is live; message storage is writable.
         while unsafe { PeekMessageW(&mut message, Some(self.hwnd), 0, 0, PM_REMOVE) }.as_bool() {
@@ -137,7 +142,8 @@ impl Window {
         self.check_open()
     }
 
-    pub(crate) fn client_size(&self) -> Result<Option<(u32, u32)>> {
+    /// Return visible client dimensions, or `None` when minimized or empty.
+    pub fn client_size(&self) -> Result<Option<(u32, u32)>> {
         self.check_open()?;
         let mut rect = RECT::default();
         // SAFETY: The window is live on this thread; the RECT is writable.
@@ -151,7 +157,8 @@ impl Window {
         Ok((width > 0 && height > 0).then_some((width, height)))
     }
 
-    pub(crate) fn resize(&self, width: u32, height: u32) -> Result<()> {
+    /// Request a change in client dimensions without moving the window.
+    pub fn resize(&self, width: u32, height: u32) -> Result<()> {
         self.check_open()?;
         let (width, height) = outer_size(width, height)?;
         // SAFETY: This call changes only the size of our live window.

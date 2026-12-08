@@ -7,7 +7,7 @@ pub fn run(
     path: Option<std::ffi::OsString>,
     fixture: &str,
     validate: impl FnOnce(MediaInfo) -> bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<usize, Box<dyn std::error::Error>> {
     let path = path.map(PathBuf::from).unwrap_or_else(|| {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures")
@@ -21,14 +21,20 @@ pub fn run(
         .selected()
         .expect("an opened session selects components");
     println!("Playing {} with {selected:?}", path.display());
+    let mut presented = 0;
     loop {
         match player.poll() {
-            Ok(outcome) if outcome.state == PlaybackState::Ended => break,
-            Ok(_) => thread::sleep(Duration::from_millis(2)),
+            Ok(outcome) => {
+                presented += usize::from(outcome.video_presented);
+                if outcome.state == PlaybackState::Ended {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
             Err(Error::InvalidState(message)) if message == "video window was closed" => break,
             Err(error) => return Err(error.into()),
         }
     }
     player.close()?;
-    Ok(())
+    Ok(presented)
 }

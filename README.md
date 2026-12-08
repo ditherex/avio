@@ -6,7 +6,7 @@ A Rust playback library with an in-process plugin registry and an original C int
 
 | Platform | Media input | Video output | Audio output |
 | --- | --- | --- | --- |
-| Windows 10 and later | Media Foundation H.264/AAC MP4, WAV, Y4M | D3D11 with hardware-first selection and WARP fallback | WASAPI shared mode |
+| Windows 10 and later | Media Foundation H.264/AAC MP4, WAV, Y4M | D3D11 by default with hardware-first selection and WARP fallback. Opt-in D3D12 with hardware or WARP | WASAPI shared mode |
 | Linux | WAV, Y4M | Vulkan on X11, including an XWayland display | PipeWire |
 | macOS | AVFoundation H.264/AAC MP4, WAV, Y4M | Metal in an AppKit window | CoreAudio Audio Queue Services |
 
@@ -44,7 +44,10 @@ Run these from the repository root in an x64 Visual Studio developer PowerShell 
 ```powershell
 cargo run --locked -p playback --example windows_audio
 cargo run --locked -p playback --example windows_video -- --warp
+cargo run --locked -p playback --example windows_d3d12 -- --warp
 cargo run --locked -p playback --example play -- 'C:\Videos\clip.mp4'
 ```
 
-The audio example defaults to the included PCM WAV. The video example defaults to the included H.264 MP4 and renders video without opening an audio endpoint. Omit `--warp` to try hardware D3D11 first. Either example also accepts a file path. For a longer clip, use the combined `play` example and enter the playback commands in the terminal.
+The audio example defaults to the included PCM WAV. Both video examples default to the included H.264 MP4 and render video without opening an audio endpoint. Omit `--warp` to select the default D3D12 hardware adapter or try hardware D3D11 first, depending on the example. Each example accepts a file path. For a longer clip, use the combined `play` example and enter the playback commands in the terminal.
+
+Rust hosts can register `playback::d3d12::VideoFactory` through `PlayerBuilder::headless().registry()` to select D3D12 explicitly. The adapter presents CPU-visible SDR frames in a resizable window. See the [D3D12 adapter notes](crates/windows-d3d12/README.md) for format, ownership, and validation details.
