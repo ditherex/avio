@@ -23,3 +23,14 @@ redraws the last frame when the window is resized or exposed.
 
 The X11 client uses `x11rb` and the GDI adapter uses `windows` bindings, both
 of which are already used elsewhere in the workspace.
+
+## Validation
+
+On Debian 13 x86-64 with Xvfb 21.1.16, the example presented all four Y4M
+fixture frames with 24-bit and 16-bit TrueColor root visuals. A separate X11
+pixel readback confirmed that the center image and black bars were visible
+before and after resizing the client area from 640×360 to 320×320.
+
+On GitHub-hosted Windows Server 2022 x64, GDI presented all four Y4M fixture
+frames and the example completed playback of the H.264 MP4 through Media
+Foundation. [Windows run](https://github.com/ditherex/avio/actions/runs/48081519775)
