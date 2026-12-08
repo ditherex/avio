@@ -37,7 +37,7 @@ pub(crate) struct Presenter {
 
 impl Presenter {
     pub fn new(window: &Window, format: VideoFormat) -> Result<Self> {
-        let instance = Instance::new()?;
+        let instance = Instance::new(window)?;
         let surface = Surface::new(&instance, window)?;
         let device = Device::new(&instance, &surface)?;
         let commands = Commands::new(&device)?;

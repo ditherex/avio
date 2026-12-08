@@ -10,20 +10,24 @@ pub(super) struct Instance {
 }
 
 impl Instance {
-    pub fn new() -> Result<Self> {
+    pub fn new(window: &Window) -> Result<Self> {
         // SAFETY: Load the system Vulkan loader for use only through ash's
         // typed dispatch tables. The entry stays alive until after destruction.
         let entry = unsafe { Entry::load() }.map_err(|error| backend("load Vulkan", error))?;
         let application = vk::ApplicationInfo::default()
             .application_name(c"Playback")
             .api_version(vk::API_VERSION_1_0);
-        let extensions = [khr::surface::NAME.as_ptr(), khr::xcb_surface::NAME.as_ptr()];
+        let window_extension = match window {
+            Window::X11(_) => khr::xcb_surface::NAME,
+            Window::Wayland(_) => khr::wayland_surface::NAME,
+        };
+        let extensions = [khr::surface::NAME.as_ptr(), window_extension.as_ptr()];
         let create = vk::InstanceCreateInfo::default()
             .application_info(&application)
             .enabled_extension_names(&extensions);
         // SAFETY: Instance create info and its pointers live for the call.
         let raw = unsafe { entry.create_instance(&create, None) }
-            .map_err(|error| backend("create Vulkan instance with XCB WSI", error))?;
+            .map_err(|error| backend("create Vulkan instance with native WSI", error))?;
         Ok(Self { raw, entry })
     }
 }
@@ -42,15 +46,29 @@ pub(super) struct Surface {
 
 impl Surface {
     pub fn new(instance: &Instance, window: &Window) -> Result<Self> {
-        let wsi = khr::xcb_surface::Instance::new(&instance.entry, &instance.raw);
         let loader = khr::surface::Instance::new(&instance.entry, &instance.raw);
-        let info = vk::XcbSurfaceCreateInfoKHR::default()
-            .connection(window.connection().cast())
-            .window(window.id());
-        // SAFETY: The XCB connection and mapped window outlive this surface,
-        // and both required surface extensions are enabled on the instance.
-        let handle = unsafe { wsi.create_xcb_surface(&info, None) }
-            .map_err(|error| backend("create Vulkan XCB surface", error))?;
+        let handle = match window {
+            Window::X11(window) => {
+                let wsi = khr::xcb_surface::Instance::new(&instance.entry, &instance.raw);
+                let info = vk::XcbSurfaceCreateInfoKHR::default()
+                    .connection(window.connection().cast())
+                    .window(window.id());
+                // SAFETY: The live XCB connection and mapped window outlive the
+                // Vulkan surface. The instance enabled the XCB surface extension.
+                unsafe { wsi.create_xcb_surface(&info, None) }
+                    .map_err(|error| backend("create Vulkan XCB surface", error))?
+            }
+            Window::Wayland(window) => {
+                let wsi = khr::wayland_surface::Instance::new(&instance.entry, &instance.raw);
+                let info = vk::WaylandSurfaceCreateInfoKHR::default()
+                    .display(window.display().cast())
+                    .surface(window.surface().cast());
+                // SAFETY: These native display and configured Wayland surface
+                // pointers outlive the Vulkan surface. Its extension is enabled.
+                unsafe { wsi.create_wayland_surface(&info, None) }
+                    .map_err(|error| backend("create Vulkan Wayland surface", error))?
+            }
+        };
         Ok(Self { loader, handle })
     }
 }
@@ -84,7 +102,7 @@ impl Device {
             }
         }
         Err(Error::Unsupported(
-            "no Vulkan device can blit to the X11 surface".into(),
+            "no Vulkan device can blit to the window surface".into(),
         ))
     }
 
@@ -136,7 +154,7 @@ impl Device {
                 .loader
                 .get_physical_device_surface_capabilities(physical, surface.handle)
         }
-        .map_err(|error| backend("query Vulkan X11 surface capabilities", error))?;
+        .map_err(|error| backend("query Vulkan window surface capabilities", error))?;
         if !capabilities
             .supported_usage_flags
             .contains(vk::ImageUsageFlags::TRANSFER_DST)
@@ -190,7 +208,7 @@ impl Device {
                     .loader
                     .get_physical_device_surface_support(physical, family, surface.handle)
             }
-            .map_err(|error| backend("query Vulkan X11 queue support", error))?;
+            .map_err(|error| backend("query Vulkan window queue support", error))?;
             if presents {
                 return Ok(Some(family));
             }
@@ -234,7 +252,7 @@ pub(super) fn surface_format(
             .loader
             .get_physical_device_surface_formats(physical, surface.handle)
     }
-    .map_err(|error| backend("query Vulkan X11 surface formats", error))?;
+    .map_err(|error| backend("query Vulkan window surface formats", error))?;
     for format in [vk::Format::B8G8R8A8_UNORM, vk::Format::R8G8B8A8_UNORM] {
         let available = formats.iter().any(|candidate| {
             (candidate.format == format || candidate.format == vk::Format::UNDEFINED)
