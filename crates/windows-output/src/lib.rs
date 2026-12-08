@@ -7,8 +7,9 @@
 //! interfaces are released before the creating thread's COM initialization is
 //! balanced. Decoder buffers are validated before conversion. D3D11 readback
 //! and WASAPI writes use only the mapped storage owned by their current API
-//! transaction. Public methods take owned values or Rust references and require
-//! no raw handles or caller-managed platform lifetimes.
+//! transaction. GPU frames use a multithread-protected device and the processor
+//! holds their decoder sample leases until device work retires. Public methods
+//! take owned values or Rust references and manage their platform lifetimes.
 
 #![cfg(windows)]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -16,6 +17,7 @@
 
 mod audio;
 mod pixels;
+mod processor;
 mod video;
 mod window;
 

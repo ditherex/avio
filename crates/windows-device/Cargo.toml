@@ -1,0 +1,17 @@
+[package]
+name = "windows-device"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+test = false
+doctest = false
+
+[target.'cfg(windows)'.dependencies]
+playback-core = { path = "../playback-core" }
+windows = { version = "0.101.0", default-features = false, features = [
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi_Common",
+] }

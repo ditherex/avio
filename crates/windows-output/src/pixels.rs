@@ -93,12 +93,7 @@ impl Image {
         }
 
         let mut bgra = blank(width, height)?;
-        // Fit within the client rectangle, keeping the decoded aspect ratio.
-        // Dimensions are bounded by the FL11_0 limit, so the products fit u32.
-        let fit_width = width.min((height * self.width / self.height).max(1));
-        let fit_height = height.min((width * self.height / self.width).max(1));
-        let left = (width - fit_width) / 2;
-        let top = (height - fit_height) / 2;
+        let (left, top, fit_width, fit_height) = fit((self.width, self.height), (width, height));
         for row in 0..fit_height {
             let source_row = row * self.height / fit_height;
             let output_row = (row + top) * width + left;
@@ -111,6 +106,20 @@ impl Image {
         }
         Ok(std::borrow::Cow::Owned(bgra))
     }
+}
+
+pub(crate) fn fit(source: (u32, u32), output: (u32, u32)) -> (u32, u32, u32, u32) {
+    // Both extents are bounded by the FL11_0 limit, so the products fit u32.
+    let (source_width, source_height) = source;
+    let (width, height) = output;
+    let fit_width = width.min((height * source_width / source_height).max(1));
+    let fit_height = height.min((width * source_height / source_width).max(1));
+    (
+        (width - fit_width) / 2,
+        (height - fit_height) / 2,
+        fit_width,
+        fit_height,
+    )
 }
 
 struct YuvConversion {

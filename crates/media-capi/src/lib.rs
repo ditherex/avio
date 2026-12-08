@@ -27,9 +27,9 @@ pub const MEDIA_ERROR_INTERNAL: i32 = 7;
 
 /// Use the reader and advance playback without platform output devices.
 pub const MEDIA_OUTPUT_HEADLESS: i32 = 0;
-/// Use a resizable WARP window and system audio on Windows.
+/// Use the native video output and system audio when available for this platform.
 pub const MEDIA_OUTPUT_PLATFORM: i32 = 1;
-/// Use a resizable WARP window on Windows and leave audio output disabled.
+/// Use the native video output without audio. Windows selects WARP for this mode.
 pub const MEDIA_OUTPUT_WINDOW: i32 = 2;
 
 /// No open session.
@@ -150,7 +150,27 @@ fn register_outputs(registry: &Registry, output: i32) -> i32 {
                 }
                 MEDIA_OK
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            {
+                use std::sync::Arc;
+                registry
+                    .register_renderer(Arc::new(apple_video::VideoFactory::new(640, 360, "Media")));
+                if output == MEDIA_OUTPUT_PLATFORM {
+                    registry.register_audio_sink(Arc::new(apple_audio::AudioFactory));
+                }
+                MEDIA_OK
+            }
+            #[cfg(target_os = "linux")]
+            {
+                use std::sync::Arc;
+                registry
+                    .register_renderer(Arc::new(linux_video::VideoFactory::new(640, 360, "Media")));
+                if output == MEDIA_OUTPUT_PLATFORM {
+                    linux_audio::register(registry);
+                }
+                MEDIA_OK
+            }
+            #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
             {
                 let _ = registry;
                 MEDIA_ERROR_UNSUPPORTED
@@ -180,6 +200,8 @@ pub unsafe extern "C" fn media_create(output: i32, out_player: *mut *mut MediaPl
         raw_media::register(&registry);
         #[cfg(windows)]
         system_reader::register(&registry);
+        #[cfg(target_os = "macos")]
+        apple_reader::register(&registry);
         let status = register_outputs(&registry, output);
         if status != MEDIA_OK {
             return Err(status);
@@ -272,7 +294,7 @@ pub unsafe extern "C" fn media_poll(
         let result = MediaPollResult {
             state,
             position_us: u64::try_from(outcome.position.as_micros()).unwrap_or(u64::MAX),
-            video_ready: u8::from(outcome.video.is_some()),
+            video_ready: u8::from(outcome.video_presented || outcome.video.is_some()),
             audio_ready: u8::from(outcome.audio.is_some()),
         };
         // SAFETY: The caller provides writable output storage independent of the player.

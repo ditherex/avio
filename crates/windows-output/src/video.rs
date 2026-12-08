@@ -1,5 +1,9 @@
+use std::any::Any;
+use std::sync::Arc;
+
 use playback_core::{
-    Error, PixelFormat, Renderer, RendererFactory, Result, VideoFormat, VideoFrame,
+    DecodeDevice, Error, PixelFormat, Renderer, RendererFactory, Result, VideoData, VideoFormat,
+    VideoFrame,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
@@ -14,18 +18,26 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SWAP_CHAIN_DESC, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_EFFECT_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIFactory,
-    IDXGISwapChain,
+    DXGI_SWAP_EFFECT_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice,
+    IDXGIFactory, IDXGISwapChain,
 };
+use windows::core::Interface;
+use windows_device::{DecodeDevice as NativeDevice, Surface};
 
 use crate::backend;
 use crate::pixels::{Image, blank, supported_size};
+use crate::processor::{Processor, hardware_device};
 use crate::window::Window;
 
 #[derive(Clone, Copy)]
 enum Driver {
     HardwareOrWarp,
     Warp,
+}
+
+enum OpenDevice<'a> {
+    Standalone(Driver),
+    Shared(&'a NativeDevice, VideoFormat),
 }
 
 /// Creates a resizable Win32 video renderer using D3D11 feature level 11_0.
@@ -77,7 +89,36 @@ impl RendererFactory for VideoFactory {
             self.width,
             self.height,
             &self.title,
-            self.driver,
+            OpenDevice::Standalone(self.driver),
+        )?))
+    }
+
+    fn decode_device(&self) -> Result<Option<Arc<DecodeDevice>>> {
+        Ok(match self.driver {
+            Driver::HardwareOrWarp => hardware_device().map(|device| Arc::new(device) as _),
+            Driver::Warp => None,
+        })
+    }
+
+    fn create_with_decode_device(
+        &self,
+        format: &VideoFormat,
+        device: &DecodeDevice,
+    ) -> Result<Box<dyn Renderer>> {
+        if matches!(self.driver, Driver::Warp)
+            || format.pixel_format != PixelFormat::Nv12
+            || !self.supports(format)
+        {
+            return Err(Error::Unsupported("D3D11 hardware decode format".into()));
+        }
+        let device = device
+            .downcast_ref::<NativeDevice>()
+            .ok_or_else(|| Error::Unsupported("renderer requires a shared D3D11 device".into()))?;
+        Ok(Box::new(VideoOutput::open(
+            self.width,
+            self.height,
+            &self.title,
+            OpenDevice::Shared(device, *format),
         )?))
     }
 }
@@ -93,29 +134,40 @@ pub struct Readback {
     pub bgra: Vec<u8>,
 }
 
+enum Picture {
+    Cpu(Image),
+    Gpu(Arc<Surface>, VideoFormat),
+}
+
 /// Thread-affine owner of a D3D11 context, swap chain and Win32 window.
 pub struct VideoOutput {
+    processor: Option<Processor>,
+    last: Option<Picture>,
     chain: IDXGISwapChain,
     context: ID3D11DeviceContext,
     device: ID3D11Device,
     window: Window,
     surface: (u32, u32),
-    last: Option<Image>,
     redraw: bool,
 }
 
 impl VideoOutput {
     /// Show a video window using hardware D3D11 with WARP as a fallback.
     pub fn new(width: u32, height: u32, title: &str) -> Result<Self> {
-        Self::open(width, height, title, Driver::HardwareOrWarp)
+        Self::open(
+            width,
+            height,
+            title,
+            OpenDevice::Standalone(Driver::HardwareOrWarp),
+        )
     }
 
     /// Show a video window using WARP software rendering.
     pub fn warp(width: u32, height: u32, title: &str) -> Result<Self> {
-        Self::open(width, height, title, Driver::Warp)
+        Self::open(width, height, title, OpenDevice::Standalone(Driver::Warp))
     }
 
-    fn open(width: u32, height: u32, title: &str, driver: Driver) -> Result<Self> {
+    fn open(width: u32, height: u32, title: &str, device: OpenDevice<'_>) -> Result<Self> {
         let window = Window::new(width, height, title)?;
         let (width, height) = window
             .client_size()?
@@ -138,15 +190,31 @@ impl VideoOutput {
             SwapEffect: DXGI_SWAP_EFFECT_DISCARD,
             Flags: 0,
         };
-        let (chain, device, context) = match driver {
-            Driver::Warp => create_device(&description, D3D_DRIVER_TYPE_WARP),
-            Driver::HardwareOrWarp => create_device(&description, D3D_DRIVER_TYPE_HARDWARE)
-                .or_else(|hardware| {
-                    create_device(&description, D3D_DRIVER_TYPE_WARP).map_err(|warp| {
-                        Error::Backend(format!("D3D11 hardware: {hardware}, WARP: {warp}"))
-                    })
-                }),
-        }?;
+        let (chain, device, context, processor) = match device {
+            OpenDevice::Standalone(driver) => {
+                let (chain, device, context) = match driver {
+                    Driver::Warp => create_device(&description, D3D_DRIVER_TYPE_WARP),
+                    Driver::HardwareOrWarp => create_device(&description, D3D_DRIVER_TYPE_HARDWARE)
+                        .or_else(|hardware| {
+                            create_device(&description, D3D_DRIVER_TYPE_WARP).map_err(|warp| {
+                                Error::Backend(format!("D3D11 hardware: {hardware}, WARP: {warp}"))
+                            })
+                        }),
+                }?;
+                (chain, device, context, None)
+            }
+            OpenDevice::Shared(device, format) => {
+                let (chain, context) = create_shared_chain(device.device(), &description)?;
+                let processor = Processor::new(
+                    device.clone(),
+                    context.clone(),
+                    format,
+                    (width, height),
+                    &back_buffer(&chain)?,
+                )?;
+                (chain, device.device().clone(), context, Some(processor))
+            }
+        };
         // SAFETY: The swap chain is live and belongs to window; its DXGI parent
         // controls keyboard mode changes for this window.
         unsafe {
@@ -158,12 +226,13 @@ impl VideoOutput {
                 .map_err(|error| backend("configure windowed DXGI presentation", error))?;
         }
         let mut output = Self {
+            processor,
+            last: None,
             chain,
             context,
             device,
             window,
             surface: (width, height),
-            last: None,
             redraw: false,
         };
         output.window.show();
@@ -174,13 +243,32 @@ impl VideoOutput {
     /// Present a frame and return a staging-copy readback of its back buffer.
     /// Returns `None` while the window is minimized or otherwise has no surface.
     pub fn present_with_readback(&mut self, frame: &VideoFrame) -> Result<Option<Readback>> {
-        self.last = Some(Image::from_frame(frame)?);
+        self.set_picture(frame)?;
         self.render(true)
     }
 
     /// Current swap chain dimensions in pixels, including while minimized.
     pub fn surface_size(&self) -> (u32, u32) {
         self.surface
+    }
+
+    fn set_picture(&mut self, frame: &VideoFrame) -> Result<()> {
+        let picture = match &frame.data {
+            VideoData::Cpu(_) => Picture::Cpu(Image::from_frame(frame)?),
+            VideoData::Gpu(resource) => {
+                frame.validate()?;
+                if self.processor.is_none() {
+                    return Err(Error::Unsupported("no shared D3D11 decoder device".into()));
+                }
+                let resource: Arc<dyn Any + Send + Sync> = resource.clone();
+                let surface = resource.downcast::<Surface>().map_err(|_| {
+                    Error::Unsupported("GPU frame is not a D3D11 decoder surface".into())
+                })?;
+                Picture::Gpu(surface, frame.format)
+            }
+        };
+        self.last = Some(picture);
+        Ok(())
     }
 
     fn refresh_surface(&mut self, size: (u32, u32)) -> Result<()> {
@@ -192,6 +280,9 @@ impl VideoOutput {
             return Err(Error::Unsupported(format!(
                 "D3D11 surface dimensions {width} × {height}"
             )));
+        }
+        if let Some(processor) = self.processor.as_mut() {
+            processor.retire()?;
         }
         // SAFETY: Only render() acquires back buffers, releasing them at the
         // end of each call. No buffers are bound to the immediate context.
@@ -215,26 +306,20 @@ impl VideoOutput {
             return Ok(None);
         };
         self.refresh_surface((width, height))?;
-        let blank_pixels;
-        let pixels = match self.last.as_ref() {
-            Some(image) => image.fit(width, height)?,
-            None => {
-                blank_pixels = blank(width, height)?;
-                std::borrow::Cow::Borrowed(blank_pixels.as_slice())
+        let buffer = back_buffer(&self.chain)?;
+        match self.last.as_ref() {
+            Some(Picture::Gpu(surface, format)) => {
+                let processor = self.processor.as_mut().ok_or_else(|| {
+                    Error::InvalidState("D3D11 GPU picture has no video processor".into())
+                })?;
+                processor.draw(surface, *format, &buffer, (width, height))?;
             }
-        };
-        // SAFETY: Buffer zero exists in this discard swap chain. The packed
-        // surface has precisely width * height BGRA pixels and remains valid
-        // until the immediate context returns from UpdateSubresource.
-        let buffer: ID3D11Texture2D = unsafe {
-            let buffer = self
-                .chain
-                .GetBuffer(0)
-                .map_err(|error| backend("get D3D11 back buffer", error))?;
-            self.context
-                .UpdateSubresource(&buffer, 0, None, pixels.as_ptr().cast(), width * 4, 0);
-            buffer
-        };
+            Some(Picture::Cpu(image)) => {
+                let pixels = image.fit(width, height)?;
+                self.upload(&buffer, &pixels);
+            }
+            None => self.upload(&buffer, &blank(width, height)?),
+        }
         let snapshot = if readback {
             Some(self.read_back(&buffer)?)
         } else {
@@ -248,6 +333,18 @@ impl VideoOutput {
             .map_err(|error| backend("present D3D11 swap chain", error))?;
         self.redraw = false;
         Ok(snapshot)
+    }
+
+    fn upload(&self, buffer: &ID3D11Texture2D, pixels: &[u8]) {
+        let (width, height) = self.surface;
+        assert_eq!(pixels.len(), width as usize * height as usize * 4);
+        // SAFETY: The packed surface has precisely width * height BGRA pixels
+        // and remains valid until UpdateSubresource returns. The buffer is the
+        // current same-device swap-chain back buffer with these dimensions.
+        unsafe {
+            self.context
+                .UpdateSubresource(buffer, 0, None, pixels.as_ptr().cast(), width * 4, 0);
+        }
     }
 
     fn read_back(&self, source: &ID3D11Texture2D) -> Result<Readback> {
@@ -308,6 +405,43 @@ impl VideoOutput {
     }
 }
 
+fn back_buffer(chain: &IDXGISwapChain) -> Result<ID3D11Texture2D> {
+    // SAFETY: Buffer zero exists in this live discard swap chain.
+    unsafe { chain.GetBuffer(0) }.map_err(|error| backend("get D3D11 back buffer", error))
+}
+
+fn create_shared_chain(
+    device: &ID3D11Device,
+    description: &DXGI_SWAP_CHAIN_DESC,
+) -> Result<(IDXGISwapChain, ID3D11DeviceContext)> {
+    let dxgi: IDXGIDevice = device
+        .cast()
+        .map_err(|error| Error::Unsupported(format!("query shared DXGI device: {error}")))?;
+    let mut chain = None;
+    // SAFETY: Get the factory of the shared device's own adapter and create a
+    // swap chain with that exact device. The description names the live window,
+    // and both the description and COM output slot remain valid for the call.
+    let context = unsafe {
+        let adapter = dxgi
+            .GetAdapter()
+            .map_err(|error| Error::Unsupported(format!("get shared DXGI adapter: {error}")))?;
+        let factory: IDXGIFactory = adapter
+            .GetParent()
+            .map_err(|error| Error::Unsupported(format!("get shared DXGI factory: {error}")))?;
+        factory
+            .CreateSwapChain(device, description, &mut chain)
+            .ok()
+            .map_err(|error| {
+                Error::Unsupported(format!("create shared DXGI swap chain: {error}"))
+            })?;
+        device
+            .GetImmediateContext()
+            .map_err(|error| Error::Unsupported(format!("get shared immediate context: {error}")))?
+    };
+    let chain = chain.ok_or_else(|| Error::Unsupported("missing shared DXGI swap chain".into()))?;
+    Ok((chain, context))
+}
+
 fn create_device(
     description: &DXGI_SWAP_CHAIN_DESC,
     driver: D3D_DRIVER_TYPE,
@@ -343,7 +477,7 @@ fn create_device(
 
 impl Renderer for VideoOutput {
     fn present(&mut self, frame: &VideoFrame) -> Result<()> {
-        self.last = Some(Image::from_frame(frame)?);
+        self.set_picture(frame)?;
         self.render(false).map(|_| ())
     }
 
@@ -354,11 +488,17 @@ impl Renderer for VideoOutput {
 
     fn flush(&mut self) -> Result<()> {
         self.last = None;
+        if let Some(processor) = self.processor.as_mut() {
+            processor.retire()?;
+        }
         self.render(false).map(|_| ())
     }
 
     fn pump(&mut self) -> Result<()> {
         self.window.pump()?;
+        if let Some(processor) = self.processor.as_mut() {
+            processor.collect()?;
+        }
         if self
             .window
             .client_size()?

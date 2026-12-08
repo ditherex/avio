@@ -617,3 +617,193 @@ fn standalone_components_dispatch_through_public_api() -> Result<()> {
     );
     Ok(())
 }
+
+#[derive(Debug)]
+struct SharedToken(u32);
+
+impl GpuResource for SharedToken {
+    fn device_id(&self) -> &str {
+        "shared-test-device"
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+struct SharedDeviceReader {
+    info: MediaInfo,
+    frames: VecDeque<MediaFrame>,
+}
+
+impl Reader for SharedDeviceReader {
+    fn info(&self) -> &MediaInfo {
+        &self.info
+    }
+
+    fn next(&mut self) -> Result<Option<MediaFrame>> {
+        Ok(self.frames.pop_front())
+    }
+
+    fn seek(&mut self, _position: Duration) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct SharedDeviceInput {
+    allow_shared: bool,
+}
+
+impl ReaderFactory for SharedDeviceInput {
+    fn id(&self) -> &str {
+        "shared-input"
+    }
+
+    fn capabilities(&self) -> &[ReaderCapability] {
+        CAPABILITIES
+    }
+
+    fn open(&self, _path: &Path) -> Result<Box<dyn Reader>> {
+        Ok(Box::new(SharedDeviceReader {
+            info: MediaInfo {
+                video: Some(VIDEO),
+                audio: None,
+                duration: Some(ms(20)),
+            },
+            frames: VecDeque::from([video(0)]),
+        }))
+    }
+
+    fn supports_device_decode(&self) -> bool {
+        true
+    }
+
+    fn open_with_decode_device(
+        &self,
+        _path: &Path,
+        device: &DecodeDevice,
+    ) -> Result<Box<dyn Reader>> {
+        if !self.allow_shared {
+            return Err(Error::Unsupported("shared device unavailable".into()));
+        }
+        let token = device
+            .downcast_ref::<SharedToken>()
+            .ok_or_else(|| Error::Unsupported("unexpected device token".into()))?;
+        assert_eq!(token.0, 7);
+        let gpu_frame = MediaFrame::Video(VideoFrame {
+            timestamp: ms(0),
+            format: VIDEO,
+            data: VideoData::Gpu(Arc::new(SharedToken(99))),
+        });
+        Ok(Box::new(SharedDeviceReader {
+            info: MediaInfo {
+                video: Some(VIDEO),
+                audio: None,
+                duration: Some(ms(20)),
+            },
+            frames: VecDeque::from([gpu_frame]),
+        }))
+    }
+}
+
+struct CountingRenderer {
+    presented: Arc<Mutex<usize>>,
+}
+
+impl Renderer for CountingRenderer {
+    fn present(&mut self, _frame: &VideoFrame) -> Result<()> {
+        *self.presented.lock().unwrap() += 1;
+        Ok(())
+    }
+
+    fn resize(&mut self, _width: u32, _height: u32) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct SharedDeviceRendererFactory {
+    presented: Arc<Mutex<usize>>,
+}
+
+impl RendererFactory for SharedDeviceRendererFactory {
+    fn id(&self) -> &str {
+        "shared-renderer"
+    }
+
+    fn supports(&self, _format: &VideoFormat) -> bool {
+        true
+    }
+
+    fn create(&self, _format: &VideoFormat) -> Result<Box<dyn Renderer>> {
+        Ok(Box::new(CountingRenderer {
+            presented: self.presented.clone(),
+        }))
+    }
+
+    fn decode_device(&self) -> Result<Option<Arc<DecodeDevice>>> {
+        Ok(Some(Arc::new(SharedToken(7))))
+    }
+
+    fn create_with_decode_device(
+        &self,
+        _format: &VideoFormat,
+        device: &DecodeDevice,
+    ) -> Result<Box<dyn Renderer>> {
+        let token = device
+            .downcast_ref::<SharedToken>()
+            .ok_or_else(|| Error::Unsupported("unexpected device token".into()))?;
+        assert_eq!(token.0, 7);
+        Ok(Box::new(CountingRenderer {
+            presented: self.presented.clone(),
+        }))
+    }
+}
+
+#[test]
+fn shared_device_negotiates_gpu_frames_and_sets_presented() -> Result<()> {
+    let presented = Arc::new(Mutex::new(0));
+    let registry = Registry::new();
+    registry.register_reader(Arc::new(SharedDeviceInput { allow_shared: true }));
+    registry.register_renderer(Arc::new(SharedDeviceRendererFactory {
+        presented: presented.clone(),
+    }));
+
+    let clock = ManualClock::default();
+    let mut player = Player::with_clock(registry, Box::new(clock.clone()));
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    player.open(&path)?;
+    assert!(player.selected().unwrap().shared_video_device);
+
+    let first = player.poll()?;
+    assert!(first.video_presented);
+    assert!(first.video.is_none());
+    assert_eq!(*presented.lock().unwrap(), 1);
+
+    clock.set(25);
+    assert_eq!(player.poll()?.state, PlaybackState::Ended);
+    Ok(())
+}
+
+#[test]
+fn shared_device_falls_back_to_cpu_when_unsupported() -> Result<()> {
+    let presented = Arc::new(Mutex::new(0));
+    let registry = Registry::new();
+    registry.register_reader(Arc::new(SharedDeviceInput {
+        allow_shared: false,
+    }));
+    registry.register_renderer(Arc::new(SharedDeviceRendererFactory {
+        presented: presented.clone(),
+    }));
+
+    let clock = ManualClock::default();
+    let mut player = Player::with_clock(registry, Box::new(clock.clone()));
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    player.open(&path)?;
+    assert!(!player.selected().unwrap().shared_video_device);
+
+    let first = player.poll()?;
+    assert!(first.video_presented);
+    assert!(first.video.is_some());
+    assert_eq!(*presented.lock().unwrap(), 1);
+    Ok(())
+}

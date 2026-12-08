@@ -2,11 +2,17 @@
 
 A Rust playback library with an in-process plugin registry and an original C interface. Hosts select readers and outputs through the registry. The player owns the playback timeline, queue limits, and pause, seek, and end-of-stream state.
 
-## Playback today
+## Native backends
 
-- Portable Rust readers support integer PCM in RIFF/WAVE and progressive 8-bit 4:2:0 Y4M. Linux can exercise both formats with the headless Rust and C APIs.
-- The Windows reader uses Media Foundation for H.264 and AAC in MP4. D3D11 presents SDR frames in a resizable window and uses WARP when requested or when hardware initialization fails. The renderer converts video into BGRA on the CPU and uploads it to the swap chain.
-- WASAPI implements shared-mode output and supplies the audio clock. Native acceptance requires a Windows render endpoint. The hosted CI job can report a skip when its runner has no endpoint.
+| Platform | Media input | Video output | Audio output |
+| --- | --- | --- | --- |
+| Windows 10 and later | Media Foundation H.264/AAC MP4, WAV, Y4M | D3D11 with hardware-first selection and WARP fallback | WASAPI shared mode |
+| Linux | WAV, Y4M | Vulkan on X11, including an XWayland display | PipeWire |
+| macOS | AVFoundation H.264/AAC MP4, WAV, Y4M | Metal in an AppKit window | CoreAudio Audio Queue Services |
+
+On compatible Windows hardware, Media Foundation and the D3D11 video processor can share decoder NV12 surfaces. The processor reads the surface and writes to the swap chain without uploading decoded pixels from the CPU. The playback example reports `shared_video_device: true` when this path was selected. Unsupported configurations use the CPU-frame reader and renderer path.
+
+Linux desktop mode requires a Vulkan ICD and a display server. Audio requires a running PipeWire session with an output. macOS desktop video requires a Metal device and the process main thread. Use `--headless` to run a portable input without a display or audio endpoint.
 
 ## Build and verify
 

@@ -55,12 +55,12 @@
 #define MEDIA_OUTPUT_HEADLESS 0
 
 /*
- Use a resizable WARP window and system audio on Windows.
+ Use the native video output and system audio when available for this platform.
  */
 #define MEDIA_OUTPUT_PLATFORM 1
 
 /*
- Use a resizable WARP window on Windows and leave audio output disabled.
+ Use the native video output without audio. Windows selects WARP for this mode.
  */
 #define MEDIA_OUTPUT_WINDOW 2
 

@@ -1,9 +1,9 @@
 use std::{marker::PhantomData, os::windows::ffi::OsStrExt, path::Path, rc::Rc, time::Duration};
 
 use playback_core::{
-    AudioBlock, AudioFormat, ColorMatrix, ColorRange, Error, MediaFrame, MediaInfo, PixelFormat,
-    Reader, ReaderCapability, ReaderFactory, Result, VideoData, VideoFormat, VideoFrame,
-    VideoPlane,
+    AudioBlock, AudioFormat, ColorMatrix, ColorRange, DecodeDevice, Error, MediaFrame, MediaInfo,
+    PixelFormat, Reader, ReaderCapability, ReaderFactory, Result, VideoData, VideoFormat,
+    VideoFrame, VideoPlane,
 };
 use windows::Win32::Media::MediaFoundation::{
     MFNominalRange_0_255 as FULL_RANGE, MFNominalRange_16_235 as LIMITED_RANGE,
@@ -22,6 +22,7 @@ use windows::{
 };
 
 const TICKS_PER_SECOND: u128 = 10_000_000;
+const ANY_STREAM: u32 = MF_SOURCE_READER_ANY_STREAM.0 as u32;
 const CAPABILITIES: &[ReaderCapability] = &[ReaderCapability {
     extensions: &["mp4"],
     video: &[PixelFormat::Nv12],
@@ -29,7 +30,8 @@ const CAPABILITIES: &[ReaderCapability] = &[ReaderCapability {
 }];
 
 /// Opens the first supported H.264 video and AAC audio tracks in a local MP4 file.
-/// Video is returned as CPU NV12. Audio is returned as interleaved normalized f32.
+/// Uses CPU NV12 by default and native NV12 decoder surfaces with a compatible D3D11 renderer.
+/// Audio is returned as interleaved normalized f32.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MediaFoundationReaderFactory;
 
@@ -43,23 +45,53 @@ impl ReaderFactory for MediaFoundationReaderFactory {
     }
 
     fn open(&self, path: &Path) -> Result<Box<dyn Reader>> {
-        if !path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
-        {
-            return Err(Error::Unsupported(
-                "Media Foundation reader expects an MP4 path".into(),
-            ));
-        }
-        if !std::fs::metadata(path).map_err(Error::Io)?.is_file() {
-            return Err(Error::Unsupported(
-                "Media Foundation reader expects a regular file".into(),
-            ));
-        }
         Ok(Box::new(FoundationReader::open(
-            &std::path::absolute(path).map_err(Error::Io)?,
+            &local_mp4_path(path)?,
+            None,
         )?))
     }
+
+    fn supports_device_decode(&self) -> bool {
+        true
+    }
+
+    fn open_with_decode_device(
+        &self,
+        path: &Path,
+        device: &DecodeDevice,
+    ) -> Result<Box<dyn Reader>> {
+        let device = device
+            .downcast_ref::<windows_device::DecodeDevice>()
+            .ok_or_else(|| {
+                Error::Unsupported(
+                    "Media Foundation requires a compatible D3D11 decode device".into(),
+                )
+            })?;
+        let path = local_mp4_path(path)?;
+        let reader = FoundationReader::open(&path, Some(device)).map_err(|error| {
+            Error::Unsupported(format!(
+                "Media Foundation could not negotiate DXVA output ({error})"
+            ))
+        })?;
+        Ok(Box::new(reader))
+    }
+}
+
+fn local_mp4_path(path: &Path) -> Result<std::path::PathBuf> {
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
+    {
+        return Err(Error::Unsupported(
+            "Media Foundation reader expects an MP4 path".into(),
+        ));
+    }
+    if !std::fs::metadata(path).map_err(Error::Io)?.is_file() {
+        return Err(Error::Unsupported(
+            "Media Foundation reader expects a regular file".into(),
+        ));
+    }
+    std::path::absolute(path).map_err(Error::Io)
 }
 
 struct ComApartment {
@@ -117,7 +149,13 @@ struct Track<T> {
 
 struct VideoLayout {
     format: VideoFormat,
+    coded: (u32, u32),
     stride: usize,
+}
+
+struct HardwareReader {
+    device: windows_device::DecodeDevice,
+    _manager: IMFDXGIDeviceManager,
 }
 
 struct FoundationReader {
@@ -126,20 +164,35 @@ struct FoundationReader {
     audio: Option<Track<AudioFormat>>,
     info: MediaInfo,
     seek_floor: i64,
+    hardware: Option<HardwareReader>,
     _foundation: Foundation,
     _apartment: ComApartment,
 }
 
 impl FoundationReader {
-    fn open(path: &Path) -> Result<Self> {
+    fn open(path: &Path, device: Option<&windows_device::DecodeDevice>) -> Result<Self> {
         let apartment = ComApartment::enter()?;
         let foundation = Foundation::start()?;
+        let (attributes, hardware) = match device {
+            Some(device) => {
+                let (attributes, manager) = crate::hardware::source_attributes(device)?;
+                (
+                    Some(attributes),
+                    Some(HardwareReader {
+                        device: device.clone(),
+                        _manager: manager,
+                    }),
+                )
+            }
+            None => (None, None),
+        };
         let mut filename: Vec<u16> = path.as_os_str().encode_wide().collect();
         filename.push(0);
-        // SAFETY: filename owns a terminated wide path for the duration of this synchronous
-        // call. Default source reader attributes leave async callbacks and D3D surfaces disabled.
-        let reader = unsafe { MFCreateSourceReaderFromURL(PCWSTR(filename.as_ptr()), None) }
-            .map_err(backend("open Media Foundation source"))?;
+        // SAFETY: filename owns a terminated wide path for this synchronous call. The optional
+        // live attributes contain only the DXGI manager, with no asynchronous callback.
+        let reader =
+            unsafe { MFCreateSourceReaderFromURL(PCWSTR(filename.as_ptr()), attributes.as_ref()) }
+                .map_err(backend("open Media Foundation source"))?;
         // SAFETY: The reader is initialized and this is the documented all-streams selector.
         unsafe { reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false) }
             .map_err(backend("deselect source streams"))?;
@@ -164,9 +217,13 @@ impl FoundationReader {
                     &MFVideoFormat_NV12,
                     false,
                 )?;
+                let format = video_layout(&decoded, &native, hardware.is_some())?;
+                if let Some(hardware) = &hardware {
+                    crate::hardware::check_h264_nv12(&hardware.device, format.coded)?;
+                }
                 video = Some(Track {
                     index,
-                    format: video_layout(&decoded, &native)?,
+                    format,
                     ended: false,
                 });
             } else if subtype == MFAudioFormat_AAC && audio.is_none() {
@@ -196,24 +253,49 @@ impl FoundationReader {
             audio: audio.as_ref().map(|track| track.format),
             duration,
         };
-        Ok(Self {
+        let mut result = Self {
             reader,
             video,
             audio,
             info,
             seek_floor: 0,
+            hardware,
             _foundation: foundation,
             _apartment: apartment,
-        })
-    }
-}
-
-impl Reader for FoundationReader {
-    fn info(&self) -> &MediaInfo {
-        &self.info
+        };
+        if result.hardware.is_some() {
+            result.probe_hardware_output()?;
+        }
+        Ok(result)
     }
 
-    fn next(&mut self) -> Result<Option<MediaFrame>> {
+    fn probe_hardware_output(&mut self) -> Result<()> {
+        let video = self
+            .video
+            .as_ref()
+            .ok_or_else(|| Error::Unsupported("MP4 has no video track for DXVA decoding".into()))?
+            .index;
+        let audio = self.audio.as_ref().map(|track| track.index);
+        if let Some(audio) = audio {
+            // SAFETY: The audio track belongs to this synchronous reader. Temporarily deselect it
+            // so that no decoded audio accumulates while the first video surface is being probed.
+            unsafe { self.reader.SetStreamSelection(audio, false) }
+                .map_err(backend("deselect audio while probing hardware output"))?;
+        }
+        if self.read_frame(video)?.is_none() {
+            return Err(Error::Unsupported(
+                "Media Foundation produced no D3D11 video sample".into(),
+            ));
+        }
+        if let Some(audio) = audio {
+            // SAFETY: Restores the preceding selection on the live synchronous reader.
+            unsafe { self.reader.SetStreamSelection(audio, true) }
+                .map_err(backend("restore audio after probing hardware output"))?;
+        }
+        self.seek(Duration::ZERO)
+    }
+
+    fn read_frame(&mut self, stream: u32) -> Result<Option<MediaFrame>> {
         while self.video.as_ref().is_some_and(|track| !track.ended)
             || self.audio.as_ref().is_some_and(|track| !track.ended)
         {
@@ -223,7 +305,7 @@ impl Reader for FoundationReader {
             // four values. The returned sample, if present, is an owned COM reference.
             let read = unsafe {
                 self.reader.ReadSample(
-                    MF_SOURCE_READER_ANY_STREAM.0 as u32,
+                    stream,
                     0,
                     Some(&mut index),
                     Some(&mut flags),
@@ -243,6 +325,9 @@ impl Reader for FoundationReader {
                 ));
             }
             let ended = flags.contains(MF_SOURCE_READERF_ENDOFSTREAM);
+            if ended && sample.is_none() && stream != ANY_STREAM {
+                return Ok(None);
+            }
             let changed = flags.contains(MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED)
                 || flags.contains(MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED);
             if let Some(track) = self.video.as_mut().filter(|track| track.index == index) {
@@ -260,7 +345,7 @@ impl Reader for FoundationReader {
                     };
                     let decoded = decoded.map_err(backend("get changed video type"))?;
                     let native = native.map_err(backend("get changed native video type"))?;
-                    let layout = video_layout(&decoded, &native)?;
+                    let layout = video_layout(&decoded, &native, self.hardware.is_some())?;
                     if layout.format != track.format.format {
                         return Err(Error::Unsupported(
                             "video format changed during playback".into(),
@@ -269,7 +354,19 @@ impl Reader for FoundationReader {
                     track.format = layout;
                 }
                 if let Some(sample) = sample.filter(|_| timestamp >= self.seek_floor) {
-                    return decode_video(&track.format, sample, timestamp as u64).map(Some);
+                    let timestamp = ticks_to_duration(timestamp as u64);
+                    let format = track.format.format;
+                    let data = match &self.hardware {
+                        Some(hardware) => {
+                            crate::hardware::lease_sample(&hardware.device, format, sample)?
+                        }
+                        None => decode_video(&track.format, sample)?,
+                    };
+                    return Ok(Some(MediaFrame::Video(VideoFrame {
+                        timestamp,
+                        format,
+                        data,
+                    })));
                 }
             } else if let Some(track) = self.audio.as_mut().filter(|track| track.index == index) {
                 track.ended |= ended;
@@ -302,6 +399,16 @@ impl Reader for FoundationReader {
             track.ended = true;
         }
         Ok(None)
+    }
+}
+
+impl Reader for FoundationReader {
+    fn info(&self) -> &MediaInfo {
+        &self.info
+    }
+
+    fn next(&mut self) -> Result<Option<MediaFrame>> {
+        self.read_frame(ANY_STREAM)
     }
 
     fn seek(&mut self, position: Duration) -> Result<()> {
@@ -364,7 +471,11 @@ fn negotiate(
     }
 }
 
-fn video_layout(decoded: &IMFMediaType, native: &IMFMediaType) -> Result<VideoLayout> {
+fn video_layout(
+    decoded: &IMFMediaType,
+    native: &IMFMediaType,
+    hardware: bool,
+) -> Result<VideoLayout> {
     // SAFETY: Both COM references are live. The keys identify scalar/GUID attributes only.
     let (subtype, packed_size, stride, matrix, range) = unsafe {
         (
@@ -384,7 +495,12 @@ fn video_layout(decoded: &IMFMediaType, native: &IMFMediaType) -> Result<VideoLa
             "Media Foundation did not negotiate NV12".into(),
         ));
     }
-    let (width, height) = ((packed_size >> 32) as u32, packed_size as u32);
+    let coded = ((packed_size >> 32) as u32, packed_size as u32);
+    let (width, height) = if hardware {
+        crate::hardware::display_size(decoded, native, coded)?
+    } else {
+        coded
+    };
     if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
         return Err(Error::Unsupported(
             "NV12 video requires nonzero even dimensions".into(),
@@ -393,10 +509,10 @@ fn video_layout(decoded: &IMFMediaType, native: &IMFMediaType) -> Result<VideoLa
     let stride = match stride {
         Some(stride) => stride as i32,
         // SAFETY: The low 32 bits of this format GUID are the documented NV12 FOURCC.
-        None => unsafe { MFGetStrideForBitmapInfoHeader(MFVideoFormat_NV12.data1, width) }
+        None => unsafe { MFGetStrideForBitmapInfoHeader(MFVideoFormat_NV12.data1, coded.0) }
             .map_err(backend("calculate NV12 stride"))?,
     };
-    if stride <= 0 || (stride as u32) < width {
+    if stride <= 0 || (stride as u32) < coded.0 {
         return Err(Error::InvalidData(
             "invalid Media Foundation NV12 stride".into(),
         ));
@@ -430,6 +546,7 @@ fn video_layout(decoded: &IMFMediaType, native: &IMFMediaType) -> Result<VideoLa
             matrix,
             range,
         },
+        coded,
         stride: stride as usize,
     })
 }
@@ -485,7 +602,7 @@ fn audio_format(decoded: &IMFMediaType) -> Result<AudioFormat> {
     })
 }
 
-fn decode_video(layout: &VideoLayout, sample: IMFSample, ticks: u64) -> Result<MediaFrame> {
+fn decode_video(layout: &VideoLayout, sample: IMFSample) -> Result<VideoData> {
     let VideoFormat { width, height, .. } = layout.format;
     let width_bytes = width as usize;
     let height_rows = height as usize;
@@ -525,24 +642,20 @@ fn decode_video(layout: &VideoLayout, sample: IMFSample, ticks: u64) -> Result<M
     };
     let mut luma = bytes;
     let chroma = luma.split_off(stride * height_rows);
-    Ok(MediaFrame::Video(VideoFrame {
-        timestamp: ticks_to_duration(ticks),
-        format: layout.format,
-        data: VideoData::Cpu(vec![
-            VideoPlane {
-                width,
-                height,
-                stride,
-                bytes: luma,
-            },
-            VideoPlane {
-                width: width / 2,
-                height: height / 2,
-                stride,
-                bytes: chroma,
-            },
-        ]),
-    }))
+    Ok(VideoData::Cpu(vec![
+        VideoPlane {
+            width,
+            height,
+            stride,
+            bytes: luma,
+        },
+        VideoPlane {
+            width: width / 2,
+            height: height / 2,
+            stride,
+            bytes: chroma,
+        },
+    ]))
 }
 
 fn nv12_size(stride: usize, height: usize) -> Result<usize> {
@@ -632,6 +745,6 @@ fn ticks_to_duration(ticks: u64) -> Duration {
     Duration::new(ticks / per_second, (ticks % per_second) as u32 * 100)
 }
 
-fn backend(operation: &'static str) -> impl FnOnce(windows::core::Error) -> Error {
+pub(crate) fn backend(operation: &'static str) -> impl FnOnce(windows::core::Error) -> Error {
     move |error| Error::Backend(format!("{operation}: {error}"))
 }

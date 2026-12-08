@@ -40,15 +40,19 @@ pub(crate) fn run() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn build(root: &Path, debug: &Path, executable: &Path) -> Result<(), String> {
+    let mut compiler = Command::new("clang");
+    compiler.args(["-std=c11", "-Wall", "-Wextra", "-Werror"]);
+    if cfg!(target_os = "linux") {
+        compiler.arg("-fuse-ld=lld");
+    }
     run_command(
-        Command::new("clang")
-            .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-fuse-ld=lld"])
+        compiler
             .arg("-I")
             .arg(root.join("include"))
             .arg(root.join("examples/play.c"))
-            .arg(debug.join("libmedia.so"))
+            .arg(debug.join(format!("libmedia{}", std::env::consts::DLL_SUFFIX)))
             .args(["-Xlinker", "-rpath", "-Xlinker"])
             .arg(debug)
             .arg("-o")
@@ -76,9 +80,9 @@ fn build(root: &Path, debug: &Path, executable: &Path) -> Result<(), String> {
     )
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn build(_root: &Path, _debug: &Path, _executable: &Path) -> Result<(), String> {
-    Err("The C integration runner requires a Linux or native Windows host".into())
+    Err("The C integration runner requires a Linux, macOS, or Windows host".into())
 }
 
 fn play(executable: &Path, mode: &str, stream: &str, fixture: &str) -> Result<(), String> {
