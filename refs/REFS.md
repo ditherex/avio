@@ -10,3 +10,16 @@ These upstream trees are read-only local study material. Only this manifest belo
 | anomalyco/rune | d0c63fe0c1cc113fa5f2d42e98ffd751a62c241b | crates/rune-headless/src/lib.rs, public headless entry points |
 
 When refreshing, inspect the implementation and license at the new commit. Record any adapted source separately in THIRD_PARTY.md.
+
+## Recreate an ignored reference checkout
+
+Use the repository and revision from the table. For example, restore the pinned Makepad tree from the playback repository root.
+
+```sh
+git init refs/makepad
+git -C refs/makepad remote add origin https://github.com/makepad/makepad.git
+git -C refs/makepad fetch --depth 1 origin 15cf31c3a0f67f762acf7c382b8322554b6415d3
+git -C refs/makepad switch --detach FETCH_HEAD
+```
+
+Check the package and file licenses at the pinned revision before adapting code. Record the upstream path, revision, copyright, and license in THIRD_PARTY.md and preserve any required notices. Use the existing playback registry and frame types when integrating a backend. Review the reference's assumptions about device ownership, swap-chain lifetime, synchronization, resize, and error handling before adapting it.
