@@ -12,13 +12,15 @@ The development baseline uses original checksummed media fixtures, a cbindgen-ge
 
 ## 2. Windows hardware video
 
-Negotiate hardware decode and rendering against the same D3D11 device. Hold the decoder's texture and subresource until the renderer finishes using them. Use the existing CPU-frame path when negotiation fails. Confirm the decoded surface reaches presentation without CPU readback or upload. Verify supported formats, seek and resize, and record physical-GPU results separately from WARP. Evaluate HDR after the SDR texture path is established.
+The Windows reader and renderer can negotiate hardware decoding on a shared D3D11 device. An adapter with H.264/NV12 decoding and the required video-processor conversion is required to exercise direct presentation. Hold the decoder's texture and subresource until the renderer finishes using them. Use the existing CPU-frame path when negotiation fails. The direct route uses the decoder surface as the input to VideoProcessorBlt. Confirm this on a physical adapter and collect video-decode engine activity. Verify supported formats, seek and resize, and record physical-GPU results separately from WARP. Evaluate HDR after the SDR texture path is established.
 
 The [Windows hardware video proposal](decisions/0003-windows-hardware-video.md) records negotiation, surface lifetime and acceptance criteria.
 
 ## 3. Linux Vulkan and macOS Metal
 
-Add platform adapters in that order. Reuse the registry, timing model and media contracts. Document native device and surface capabilities for each adapter and record runtime results on its target platform.
+The Linux Vulkan adapter presented the portable Y4M fixture on Xvfb with Mesa Lavapipe. Pixel readback before and after resize verified the presented image. The PipeWire sink drained the WAV fixture through a private virtual audio route. The next acceptance run uses physical GPU and audio devices.
+
+The macOS plugins render video in an AppKit Metal window and send PCM to CoreAudio. Rust cross-checks cover both Apple silicon and Intel. Native device playback remains to be verified.
 
 ## 4. API and release
 
