@@ -807,3 +807,62 @@ fn shared_device_falls_back_to_cpu_when_unsupported() -> Result<()> {
     assert_eq!(*presented.lock().unwrap(), 1);
     Ok(())
 }
+
+#[test]
+fn audio_device_plays_frames_after_backward_seek() -> Result<()> {
+    let registry = Registry::new();
+    let samples = Arc::new(Mutex::new(Samples::default()));
+    let screen = Arc::new(Mutex::new(ScreenState::default()));
+    registry.register_audio_sink(Arc::new(Sound(samples.clone())));
+    registry.register_renderer(Arc::new(Screen(screen.clone())));
+    registry.register_reader(Arc::new(Input {
+        id: "av-backward",
+        priority: 0,
+        info: MediaInfo {
+            audio: Some(AUDIO),
+            video: Some(VIDEO),
+            duration: Some(ms(300)),
+        },
+        frames: vec![video(0), audio(0, [0.25; 30]), video(200)],
+        seek_frames: vec![
+            video(40),
+            audio(40, (0..10).map(|i| (i + 1) as f32 / 10.0)),
+            video(100),
+        ],
+    }));
+
+    let clock = ManualClock::default();
+    let mut player = Player::with_clock(registry, Box::new(clock.clone()));
+    player.open("fake.timeline")?;
+    assert_eq!(player.poll()?.video.unwrap().timestamp, ms(0));
+
+    // Advance forward to 200ms before seeking backward to 50ms.
+    samples.lock().unwrap().advance(20);
+    let poll = player.poll()?;
+    assert_eq!(poll.position, ms(200));
+    assert_eq!(poll.video.unwrap().timestamp, ms(200));
+
+    player.seek(ms(50))?;
+    assert_eq!(player.position(), ms(50));
+    assert_eq!(samples.lock().unwrap().flushes, 1);
+    assert!(samples.lock().unwrap().submitted.is_empty());
+
+    // Post-seek audio and video at timestamps earlier than 200ms must play, not be dropped.
+    let poll = player.poll()?;
+    assert_eq!(poll.position, ms(50));
+    assert_eq!(poll.video.unwrap().timestamp, ms(40));
+    assert_eq!(
+        samples.lock().unwrap().submitted,
+        [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
+    );
+
+    samples.lock().unwrap().advance(9);
+    let poll = player.poll()?;
+    assert_eq!(poll.position, ms(140));
+    assert_eq!(poll.video.unwrap().timestamp, ms(100));
+    assert_eq!(poll.state, PlaybackState::Playing);
+
+    clock.set(160);
+    assert_eq!(player.poll()?.state, PlaybackState::Ended);
+    Ok(())
+}
