@@ -25,6 +25,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut player = builder.build();
     player.open(PathBuf::from(path))?;
+    if let Some(selected) = player.selected() {
+        eprintln!("Selected components: {selected:?}");
+    }
     let (commands, input) = mpsc::channel();
     if io::stdin().is_terminal() {
         thread::spawn(move || {

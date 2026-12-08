@@ -312,6 +312,8 @@ pub struct SelectedComponents {
     pub video_decoder: Option<String>,
     /// Video output.
     pub renderer: Option<String>,
+    /// Whether the reader and renderer share a native decode device.
+    pub shared_video_device: bool,
     /// Audio output.
     pub audio_sink: Option<String>,
 }
@@ -665,6 +667,7 @@ impl Factories {
         let info = *input.info();
         info.validate()?;
         let renderer_owns_surfaces = prepared_renderer.is_some();
+        selected.shared_video_device = renderer_owns_surfaces;
         let renderer = match (prepared_renderer, info.video) {
             (Some(output), _) => Some(output),
             (None, Some(format)) if !self.renderers.is_empty() => Some(
