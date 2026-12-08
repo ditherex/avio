@@ -1,8 +1,8 @@
 //! Windows 10 Media Foundation reader for local MP4 files with H.264 and/or AAC tracks.
 //!
 //! The factory can cross threads. Each opened reader stays on its creating thread,
-//! owns a COM and Media Foundation lifetime, and copies decoded buffers into Rust
-//! allocations before returning samples. The platform bridge releases all COM
+//! owns a COM and Media Foundation lifetime, and returns owned CPU buffers or
+//! decoder surface leases paired with a D3D11 renderer. The platform bridge releases COM
 //! objects before shutting down Media Foundation and its owned COM initialization.
 
 #![cfg_attr(not(windows), forbid(unsafe_code))]
@@ -10,6 +10,8 @@
 
 #[cfg(windows)]
 mod foundation;
+#[cfg(windows)]
+mod hardware;
 
 #[cfg(windows)]
 pub use foundation::MediaFoundationReaderFactory;
