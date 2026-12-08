@@ -1,0 +1,30 @@
+[package]
+name = "playback-fuzz"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+playback-core = { path = "../crates/playback-core" }
+raw-media = { path = "../crates/raw-media" }
+
+[features]
+llvm = []
+
+[[bin]]
+name = "portable"
+path = "fuzz_targets/portable.rs"
+required-features = ["llvm"]
+test = false
+doc = false
+bench = false
