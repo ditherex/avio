@@ -27,9 +27,9 @@ pub const MEDIA_ERROR_INTERNAL: i32 = 7;
 
 /// Use the reader and advance playback without platform output devices.
 pub const MEDIA_OUTPUT_HEADLESS: i32 = 0;
-/// Use a resizable WARP window and system audio on Windows.
+/// Use the native video output and system audio when available for this platform.
 pub const MEDIA_OUTPUT_PLATFORM: i32 = 1;
-/// Use a resizable WARP window on Windows and leave audio output disabled.
+/// Use the native video output without audio. Windows selects WARP for this mode.
 pub const MEDIA_OUTPUT_WINDOW: i32 = 2;
 
 /// No open session.
