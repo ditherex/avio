@@ -105,6 +105,7 @@ impl Output {
                     false,
                     &matrix,
                 );
+                gl.clear_color(0.0, 0.0, 0.0, 1.0);
                 gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
 
                 let mut planes = Vec::with_capacity(layouts.len());
@@ -225,10 +226,19 @@ impl Output {
         if width <= 0 || height <= 0 {
             return Ok(());
         }
+        let (video_width, video_height) = fitted_size(self.format, width, height);
         // SAFETY: The EGL surface and its owned context are current, and the
         // initialized program, vertex array, and textures remain bound.
         unsafe {
-            self.gl.viewport(0, 0, width, height);
+            if (video_width, video_height) != (width, height) {
+                self.gl.clear(glow::COLOR_BUFFER_BIT);
+            }
+            self.gl.viewport(
+                (width - video_width) / 2,
+                (height - video_height) / 2,
+                video_width,
+                video_height,
+            );
             self.gl.draw_arrays(glow::TRIANGLES, 0, 3);
         }
         self.check_gl("draw GLES video")?;
@@ -303,6 +313,18 @@ unsafe fn program(gl: &glow::Context) -> Result<glow::Program> {
             ));
         }
         Ok(program)
+    }
+}
+
+fn fitted_size(format: VideoFormat, width: i32, height: i32) -> (i32, i32) {
+    let source_width = i64::from(format.width);
+    let source_height = i64::from(format.height);
+    let scaled_width = i64::from(height) * source_width;
+    let scaled_height = i64::from(width) * source_height;
+    if scaled_width < scaled_height {
+        ((scaled_width / source_height).max(1) as i32, height)
+    } else {
+        (width, (scaled_height / source_width).max(1) as i32)
     }
 }
 
