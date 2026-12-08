@@ -1,0 +1,49 @@
+# wgpu video presentation
+
+This optional Rust adapter uses wgpu's Vulkan backend on Linux. Enable the
+`vulkan` feature and register `wgpu_video::VideoFactory::new(window, width,
+height)` with the playback registry. Supply an `Arc` to a window that
+implements the raw display and window handle traits. The dimensions are in
+physical pixels. Keep the host window and display valid during playback and
+forward nonzero size changes to `Player::resize`. This lets the renderer redraw
+its last frame while paused. The factory creates a device and surface for each
+session. A lost device or surface returns an error and requires reopening
+playback.
+
+The renderer uploads CPU-visible YUV420p, NV12, RGBA8, and BGRA8 planes
+using their row strides. A WGSL shader applies the BT.601, BT.709, or BT.2020 SDR
+matrix and full or limited range for YUV. The renderer scales the frame to fit
+the window with black bars and uses FIFO presentation. This backend has no GPU
+frame import or HDR support.
+
+## Run the X11 example
+
+A working X11 display and a Vulkan driver with window presentation support are
+required. The example uses the portable reader and custom video renderer, with
+audio output disabled.
+
+```sh
+cargo run --locked -p wgpu-video --features vulkan --example play_wgpu -- tests/fixtures/planar.y4m
+```
+
+Press Space to pause or resume. Press Escape or close the window to exit. You
+can resize the window while paused.
+
+## Validation
+
+On Debian 13 x86-64, the example presented all four frames of the checked-in
+Y4M fixture and reached EOF using Xvfb 21.1.16, Mesa Lavapipe 25.0.7, and the
+Khronos Vulkan validation layer 1.4.309 with synchronization validation. X11
+readback of an odd-sized BT.601 limited-range frame measured RGB `(254, 0, 0)`
+in the image and `(0, 0, 0)` in the bars at 640×360, 320×180, and 230×390
+while paused. Playback resumed and reached EOF. Additional window readback
+verified red pixels in padded NV12, RGBA8, and BGRA8 uploads. The runs emitted
+no validation diagnostics. Physical GPUs and native Wayland remain unverified.
+
+## References and licenses
+
+The [pinned wgpu DXGI helper](../../refs/REFS.md) informed the separation
+between window ownership and presentation configuration. The adapter and WGSL
+shader are original, with no upstream source copied. The direct dependencies
+are wgpu 31.0 and pollster 1.0 under MIT or Apache-2.0. The example uses winit
+0.30 under Apache-2.0.

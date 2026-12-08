@@ -1,0 +1,229 @@
+use std::sync::{Arc, mpsc};
+
+use playback_core::{Error, Renderer, Result, VideoData, VideoFormat, VideoFrame};
+use wgpu::{CurrentSurfaceTexture, TextureFormat};
+
+use crate::{backend, picture::Picture};
+
+pub(crate) struct Presenter {
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    errors: mpsc::Receiver<String>,
+    picture: Picture,
+    format: VideoFormat,
+    reconfigure: bool,
+    redraw: bool,
+    have_frame: bool,
+}
+
+impl Presenter {
+    pub fn new(
+        surface: wgpu::Surface<'static>,
+        instance: &wgpu::Instance,
+        format: VideoFormat,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            compatible_surface: Some(&surface),
+            ..Default::default()
+        }))
+        .map_err(|error| backend("find wgpu Vulkan adapter for the window", error))?;
+        let mut config = surface
+            .get_default_config(&adapter, width, height)
+            .ok_or_else(|| Error::Unsupported("wgpu surface configuration".into()))?;
+        let capabilities = surface.get_capabilities(&adapter);
+        config.format = [
+            TextureFormat::Bgra8Unorm,
+            TextureFormat::Rgba8Unorm,
+            TextureFormat::Bgra8UnormSrgb,
+            TextureFormat::Rgba8UnormSrgb,
+        ]
+        .into_iter()
+        .find(|format| capabilities.formats.contains(format))
+        .ok_or_else(|| Error::Unsupported("wgpu surface has no 8-bit SDR format".into()))?;
+        config.present_mode = wgpu::PresentMode::Fifo;
+
+        let limits = wgpu::Limits::default().using_resolution(adapter.limits());
+        check_size(format.width, format.height, limits.max_texture_dimension_2d)?;
+        check_size(width, height, limits.max_texture_dimension_2d)?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("Video device"),
+            required_limits: limits,
+            ..Default::default()
+        }))
+        .map_err(|error| backend("open wgpu Vulkan device", error))?;
+        let (send_error, errors) = mpsc::channel();
+        let device_lost = send_error.clone();
+        device.set_device_lost_callback(move |reason, message| {
+            let _ = device_lost.send(format!("device lost ({reason:?}): {message}"));
+        });
+        device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
+            let _ = send_error.send(error.to_string());
+        }));
+        let picture = Picture::new(&device, format, config.format);
+        let mut presenter = Self {
+            surface,
+            device,
+            queue,
+            config,
+            errors,
+            picture,
+            format,
+            reconfigure: true,
+            redraw: false,
+            have_frame: false,
+        };
+        presenter.configure()?;
+        Ok(presenter)
+    }
+
+    fn check_device(&self) -> Result<()> {
+        if let Ok(error) = self.errors.try_recv() {
+            return Err(backend("wgpu video", error));
+        }
+        Ok(())
+    }
+
+    fn configure(&mut self) -> Result<()> {
+        if self.config.width != 0 && self.config.height != 0 {
+            self.surface.configure(&self.device, &self.config);
+            self.reconfigure = false;
+        }
+        self.check_device()
+    }
+
+    fn draw(&mut self) -> Result<()> {
+        if self.config.width == 0 || self.config.height == 0 {
+            return Ok(());
+        }
+        if self.reconfigure {
+            self.configure()?;
+        }
+        let output = match self.surface.get_current_texture() {
+            CurrentSurfaceTexture::Success(texture) => texture,
+            CurrentSurfaceTexture::Suboptimal(texture) => {
+                self.reconfigure = true;
+                texture
+            }
+            CurrentSurfaceTexture::Outdated => {
+                self.reconfigure = true;
+                return Ok(());
+            }
+            CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => return Ok(()),
+            CurrentSurfaceTexture::Lost => {
+                return Err(Error::Backend("wgpu presentation surface was lost".into()));
+            }
+            CurrentSurfaceTexture::Validation => {
+                self.check_device()?;
+                return Err(Error::Backend(
+                    "wgpu surface texture acquisition failed validation".into(),
+                ));
+            }
+        };
+        let view = output.texture.create_view(&Default::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Video presentation"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            if self.have_frame {
+                let size = output.texture.size();
+                let (x, y, width, height) = aspect_fit(self.format, size.width, size.height);
+                pass.set_viewport(x as f32, y as f32, width as f32, height as f32, 0.0, 1.0);
+                pass.set_scissor_rect(x, y, width, height);
+                self.picture.draw(&mut pass);
+            }
+        }
+        self.queue.submit([encoder.finish()]);
+        self.queue.present(output);
+        self.redraw = false;
+        self.check_device()
+    }
+}
+
+impl Renderer for Presenter {
+    fn present(&mut self, frame: &VideoFrame) -> Result<()> {
+        if frame.format != self.format {
+            return Err(Error::InvalidData("wgpu video format changed".into()));
+        }
+        frame.validate()?;
+        let VideoData::Cpu(planes) = &frame.data else {
+            return Err(Error::Unsupported(
+                "wgpu presentation requires CPU-visible frames".into(),
+            ));
+        };
+        self.picture.upload(&self.queue, planes)?;
+        self.have_frame = true;
+        self.redraw = true;
+        self.draw()
+    }
+
+    fn resize(&mut self, width: u32, height: u32) -> Result<()> {
+        check_size(width, height, self.device.limits().max_texture_dimension_2d)?;
+        if (width, height) != (self.config.width, self.config.height) {
+            (self.config.width, self.config.height) = (width, height);
+            self.reconfigure = true;
+        }
+        self.redraw = true;
+        self.draw()
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.have_frame = false;
+        self.redraw = true;
+        self.draw()
+    }
+
+    fn pump(&mut self) -> Result<()> {
+        self.device
+            .poll(wgpu::PollType::Poll)
+            .map_err(|error| backend("poll wgpu video device", error))?;
+        self.check_device()?;
+        if self.redraw {
+            self.draw()?;
+        }
+        Ok(())
+    }
+}
+
+fn check_size(width: u32, height: u32, maximum: u32) -> Result<()> {
+    if width.max(height) > maximum {
+        return Err(Error::Unsupported(format!(
+            "wgpu video dimensions exceed the device limit of {maximum}"
+        )));
+    }
+    Ok(())
+}
+
+fn aspect_fit(format: VideoFormat, width: u32, height: u32) -> (u32, u32, u32, u32) {
+    let width_for_height = u64::from(height) * u64::from(format.width) / u64::from(format.height);
+    let (image_width, image_height) = if width_for_height <= u64::from(width) {
+        ((width_for_height as u32).max(1), height)
+    } else {
+        let height_for_width =
+            u64::from(width) * u64::from(format.height) / u64::from(format.width);
+        (width, (height_for_width as u32).max(1))
+    };
+    (
+        (width - image_width) / 2,
+        (height - image_height) / 2,
+        image_width,
+        image_height,
+    )
+}
