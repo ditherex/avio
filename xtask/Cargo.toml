@@ -1,0 +1,15 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "xtask"
+path = "src/main.rs"
+test = false
+bench = false
+
+[target.'cfg(windows)'.dependencies]
+windows-output = { path = "../crates/windows-output" }

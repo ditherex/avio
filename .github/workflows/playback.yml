@@ -1,0 +1,88 @@
+name: Playback
+on:
+  push:
+    branches: [feat/playback, rewrite/v2]
+  pull_request:
+    branches: [rewrite/v2, master]
+  workflow_dispatch:
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: pwsh
+env:
+  CARGO_TERM_COLOR: never
+  RUSTDOCFLAGS: -D warnings
+jobs:
+  integration:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Extract the event commit using the GitHub archive API
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $archive = Join-Path $env:RUNNER_TEMP 'sources.zip'
+          $stage = Join-Path $env:RUNNER_TEMP 'sources'
+          Invoke-WebRequest -Uri "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/zipball/$env:GITHUB_SHA" -Headers @{ Authorization = "Bearer $env:GH_TOKEN" } -OutFile $archive
+          [IO.Compression.ZipFile]::ExtractToDirectory($archive, $stage)
+          $root = Get-ChildItem -Directory $stage | Select-Object -First 1
+          Get-ChildItem -Force $root.FullName | Move-Item -Destination $env:GITHUB_WORKSPACE
+      - name: Select native toolchain
+        run: |
+          if ($IsWindows) {
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            $install = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            Import-Module "$install\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+            Enter-VsDevShell -VsInstallPath $install -SkipAutomaticLocation -DevCmdArguments "-arch=x64 -host_arch=x64"
+            foreach ($key in 'PATH','LIB','INCLUDE','LIBPATH','VCINSTALLDIR','VCToolsInstallDir','WindowsSdkDir','WindowsSDKVersion') {
+              "$key=$([Environment]::GetEnvironmentVariable($key))" >> $env:GITHUB_ENV
+            }
+          } else {
+            'CC=clang' >> $env:GITHUB_ENV
+            'CXX=clang++' >> $env:GITHUB_ENV
+            'AR=llvm-ar' >> $env:GITHUB_ENV
+            'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang' >> $env:GITHUB_ENV
+            'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld' >> $env:GITHUB_ENV
+          }
+          rustup update stable --no-self-update
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup default stable
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup component add rustfmt clippy
+      - name: Verify the committed media
+        run: |
+          $rows = Select-String -Path tests/fixtures/README.md -Pattern '^\| `([\w.-]+)` \| `([a-f0-9]{64})`'
+          if ($rows.Count -ne 3) { throw 'Expected the three documented playback fixtures' }
+          foreach ($row in $rows) {
+            $groups = $row.Matches[0].Groups
+            $path = Join-Path tests/fixtures $groups[1].Value
+            if ((Get-FileHash $path -Algorithm SHA256).Hash -ne $groups[2].Value) { throw "Fixture checksum failed for $path" }
+          }
+      - name: Start Windows audio services
+        if: runner.os == 'Windows'
+        run: |
+          Start-Service AudioEndpointBuilder
+          Start-Service Audiosrv
+      - name: Verify the C header
+        if: runner.os == 'Linux'
+        run: |
+          $generator = Join-Path $env:RUNNER_TEMP 'cbindgen'
+          Invoke-WebRequest 'https://github.com/mozilla/cbindgen/releases/download/0.29.4/cbindgen-ubuntu22.04' -OutFile $generator
+          if ((Get-FileHash $generator).Hash -ne '27ac237e2ad3ffaffc8ecce0c03e3caa1d1b09e691906c3cb0967367ff6d783d') { throw 'Unexpected cbindgen digest' }
+          [IO.File]::SetUnixFileMode($generator, [IO.UnixFileMode]'UserRead, UserExecute')
+          & $generator --verify --config crates/media-capi/cbindgen.toml --output include/media.h crates/media-capi/src/lib.rs
+      - name: Lints and documentation
+        run: cargo xtask check
+      - name: Public API integration tests
+        run: cargo xtask test
+      - name: Check Windows from Linux
+        if: runner.os == 'Linux'
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo xtask windows-check

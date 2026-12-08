@@ -1,0 +1,12 @@
+[package]
+name = "raw-media"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+playback-core = { path = "../playback-core" }

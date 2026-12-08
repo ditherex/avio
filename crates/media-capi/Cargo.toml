@@ -1,0 +1,20 @@
+[package]
+name = "media-capi"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Original C interface to the media playback engine"
+
+[lib]
+name = "media"
+crate-type = ["cdylib", "staticlib"]
+doctest = false
+test = false
+
+[dependencies]
+playback-core = { path = "../playback-core" }
+raw-media = { path = "../raw-media" }
+
+[target.'cfg(windows)'.dependencies]
+system-reader = { path = "../system-reader" }
+windows-output = { path = "../windows-output" }

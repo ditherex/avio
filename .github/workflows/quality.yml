@@ -1,0 +1,185 @@
+name: Dependency policy and public API
+
+on:
+  push:
+    branches: [feat/playback, rewrite/v2]
+  pull_request:
+    branches: [rewrite/v2, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: pwsh
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_NET_GIT_FETCH_WITH_CLI: 'false'
+  CC: clang
+  CXX: clang++
+  AR: llvm-ar
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld
+
+jobs:
+  quality:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Extract event source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN" }
+          $archive = Join-Path $env:RUNNER_TEMP 'quality-source.zip'
+          $stage = Join-Path $env:RUNNER_TEMP 'quality-source'
+          Invoke-WebRequest "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/zipball/$env:GITHUB_SHA" -Headers $headers -OutFile $archive
+          [IO.Compression.ZipFile]::ExtractToDirectory($archive, $stage)
+          $root = Get-ChildItem -Directory $stage | Select-Object -First 1
+          Get-ChildItem -Force $root.FullName | Move-Item -Destination $env:GITHUB_WORKSPACE
+
+      - name: Install verified release tools
+        run: |
+          function Install-ReleaseTool($Name, $Url, $Sha256) {
+            $archive = Join-Path $env:RUNNER_TEMP "$Name.tar.gz"
+            $stage = Join-Path $env:RUNNER_TEMP "$Name-extract"
+            Invoke-WebRequest $Url -OutFile $archive
+            if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $Sha256) {
+              throw "Release checksum mismatch for $Name"
+            }
+            New-Item -Type Directory -Path $stage | Out-Null
+            $file = [IO.File]::OpenRead($archive)
+            try {
+              $stream = [IO.Compression.GZipStream]::new($file, [IO.Compression.CompressionMode]::Decompress)
+              try {
+                [System.Formats.Tar.TarFile]::ExtractToDirectory($stream, $stage, $false)
+              } finally {
+                $stream.Dispose()
+              }
+            } finally {
+              $file.Dispose()
+            }
+            $executable = Get-ChildItem $stage -Recurse -File -Filter $Name
+            if (@($executable).Count -ne 1) {
+              throw "Expected one executable for $Name"
+            }
+            $destination = Join-Path $bin $Name
+            Move-Item $executable.FullName $destination
+            [IO.File]::SetUnixFileMode($destination, [IO.UnixFileMode]'UserRead, UserWrite, UserExecute')
+          }
+          $bin = Join-Path $env:RUNNER_TEMP 'quality-bin'
+          New-Item -Type Directory -Path $bin | Out-Null
+          # SHA-256 digests from the pinned upstream GitHub release assets.
+          Install-ReleaseTool 'cargo-deny' 'https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz' 'f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c'
+          Install-ReleaseTool 'cargo-audit' 'https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv0.23.0/cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz' '4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811'
+          Install-ReleaseTool 'cargo-semver-checks' 'https://github.com/obi1kenobi/cargo-semver-checks/releases/download/v0.52.0/cargo-semver-checks-x86_64-unknown-linux-musl.tar.gz' '4fc67b86b97db25d0bb8b0b0b90210cdf59289c19af5b2ab75e1f6b6c2afc771'
+          $bin >> $env:GITHUB_PATH
+
+      - name: Fetch RustSec advisories
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'advisory-db.zip'
+          $stage = Join-Path $env:RUNNER_TEMP 'advisory-db'
+          Invoke-WebRequest 'https://codeload.github.com/rustsec/advisory-db/zip/refs/heads/main' -OutFile $archive
+          [IO.Compression.ZipFile]::ExtractToDirectory($archive, $stage)
+          $database = Join-Path $stage 'advisory-db-main'
+          if (-not (Test-Path (Join-Path $database 'crates'))) {
+            throw 'RustSec advisory archive is missing its crates directory'
+          }
+          "RUSTSEC_DB=$database" >> $env:GITHUB_ENV
+
+      - name: Audit licenses, sources, and locked dependencies
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo +stable deny --locked check licenses bans sources
+          cargo +stable audit --no-fetch --db $env:RUSTSEC_DB --deny warnings
+
+      - name: Report unsafe Rust counts
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          # cargo-geiger links libgit2. Its standalone scanner also requires Unicode-3.0 dependencies.
+          # Use rustc's unsafe_code diagnostics on both compiled target configurations.
+          function Get-UnsafeDiagnostics($Target, $CompilerFlags) {
+            $env:RUSTFLAGS = "$CompilerFlags --force-warn=unsafe_code".Trim()
+            cargo +stable check --workspace --locked --all-targets --target $Target --message-format=json |
+              ForEach-Object {
+                $record = ConvertFrom-Json -InputObject $_
+                if ($record.reason -eq 'compiler-message' -and $record.message.code.code -eq 'unsafe_code') {
+                  foreach ($span in $record.message.spans | Where-Object is_primary) {
+                    [PSCustomObject]@{
+                      Package = $record.package_id
+                      File = $span.file_name
+                      Line = $span.line_start
+                      Column = $span.column_start
+                      Diagnostic = $record.message.message
+                    }
+                  }
+                }
+              } | Sort-Object -Property Package,File,Line,Column,Diagnostic -Unique
+          }
+          rustup target add --toolchain stable x86_64-pc-windows-msvc
+          '### Rust unsafe diagnostics' >> $env:GITHUB_STEP_SUMMARY
+          'Counts cover compiled targets and default features.' >> $env:GITHUB_STEP_SUMMARY
+          '' >> $env:GITHUB_STEP_SUMMARY
+          '| Target | Distinct diagnostics |' >> $env:GITHUB_STEP_SUMMARY
+          '| --- | ---: |' >> $env:GITHUB_STEP_SUMMARY
+          $linux = @(Get-UnsafeDiagnostics 'x86_64-unknown-linux-gnu' $env:CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS)
+          $windows = @(Get-UnsafeDiagnostics 'x86_64-pc-windows-msvc' '')
+          "| x86_64-unknown-linux-gnu | $($linux.Count) |" >> $env:GITHUB_STEP_SUMMARY
+          "| x86_64-pc-windows-msvc | $($windows.Count) |" >> $env:GITHUB_STEP_SUMMARY
+          foreach ($diagnostic in ($linux + $windows)) {
+            "$($diagnostic.File):$($diagnostic.Line):$($diagnostic.Column) $($diagnostic.Diagnostic)"
+          }
+
+      - name: Download the latest stable release as the API baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN" }
+          $repo = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY"
+          $release = Invoke-RestMethod "$repo/releases/latest" -Headers $headers -SkipHttpErrorCheck -StatusCodeVariable status
+          if ($status -eq 404) {
+            'No stable GitHub release exists for Rust API comparison.' >> $env:GITHUB_STEP_SUMMARY
+            exit 0
+          }
+          if ($status -ne 200) {
+            throw "Could not look up baseline release (HTTP $status)"
+          }
+          $tag = [Uri]::EscapeDataString($release.tag_name)
+          $archive = Join-Path $env:RUNNER_TEMP 'quality-baseline.zip'
+          $stage = Join-Path $env:RUNNER_TEMP 'quality-baseline'
+          Invoke-WebRequest "$repo/zipball/refs/tags/$tag" -Headers $headers -OutFile $archive
+          [IO.Compression.ZipFile]::ExtractToDirectory($archive, $stage)
+          $root = Get-ChildItem -Directory $stage | Select-Object -First 1
+          "API_BASELINE=$($root.FullName)" >> $env:GITHUB_ENV
+          "Checking Rust API compatibility against GitHub release $($release.tag_name)." >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Check Rust API compatibility with the release
+        if: env.API_BASELINE != ''
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          function Get-PublicLibraries($Manifest) {
+            $metadata = cargo +stable metadata --no-deps --format-version 1 --manifest-path $Manifest | ConvertFrom-Json
+            $metadata.packages | Where-Object {
+              $_.id -in $metadata.workspace_members -and
+              ($null -eq $_.publish -or $_.publish.Count -gt 0) -and
+              @($_.targets | Where-Object { 'lib' -in $_.kind -or 'rlib' -in $_.kind }).Count -gt 0
+            }
+          }
+          $baselineManifest = Join-Path $env:API_BASELINE 'Cargo.toml'
+          if (-not (Test-Path $baselineManifest)) {
+            'The latest release has no Rust manifest to use as an API baseline.' >> $env:GITHUB_STEP_SUMMARY
+            exit 0
+          }
+          $baselineNames = @(Get-PublicLibraries $baselineManifest | ForEach-Object name)
+          $comparable = @(Get-PublicLibraries 'Cargo.toml' | Where-Object { $_.name -in $baselineNames })
+          if ($comparable.Count -eq 0) {
+            'No public Rust libraries are shared with the latest release.' >> $env:GITHUB_STEP_SUMMARY
+            exit 0
+          }
+          foreach ($package in $comparable) {
+            foreach ($target in 'x86_64-unknown-linux-gnu', 'x86_64-pc-windows-msvc') {
+              cargo +stable semver-checks check-release --package $package.name --baseline-root $env:API_BASELINE --target $target
+            }
+          }

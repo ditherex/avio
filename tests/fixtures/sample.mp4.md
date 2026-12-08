@@ -1,0 +1,9 @@
+# `sample.mp4` provenance
+
+This original MIT-licensed fixture is 8,635 bytes. Its SHA-256 is `94608d36fa7444508101a7cf62365caa630ff82ac319913c161b80a9ef61f377`.
+
+- A local wrapper generated 12 I420 frames, each 64×64. Each frame has luma 32 with a 24×32 rectangle of luma 196 starting at column `frame × 3`, row 16 (zero-based). The chroma planes are constant U=96 and V=160. Cisco OpenH264 2.6.0 from Debian `libopenh264-8` `2.6.0+dfsg-2` (BSD-2-Clause) encoded these at 10 fps using Constrained Baseline, 24 kbps target in quality mode, one thread, constant parameter-set IDs, and IDR frames every five frames. The H.264 VUI marks SMPTE 170M matrix, primaries and transfer (code 6) and limited range.
+- The wrapper generated 56 stereo blocks of signed 16-bit PCM at 48 kHz, with 1,024 frames per block. For each channel, `phase = sample_index % 128`, `ramp = phase < 64 ? phase : 127 - phase`, and `sample = ramp × 128 - 4032`. VisualOn `vo-aacenc` 0.1.3 from Debian `libvo-aacenc0` `0.1.3-3` (Apache-2.0) generated raw AAC-LC access units with a 40 kbps target.
+- A local wrapper used the `mp4` crate 0.14.0 (MIT) to mux these tracks. The `isom` file declares `isom`, `iso2`, `avc1` and `mp41` compatibility. Movie and video timescales are 1,000. The audio timescale is 48,000. The first H.264 SPS and PPS went into `avcC`. Video samples use four-byte length-prefixed NAL units. Their timestamps advance by 100 units, with sync samples at zero-based frame indexes 0, 5 and 10. Audio timestamps advance by 1,024 units. Both tracks begin at zero, with decode and presentation timestamps equal. The resulting file was parsed back to verify both tracks and their sample counts.
+
+The generation tools are external to the playback implementation, distribution and CI. Playback tests use the checked-in file and Windows Media Foundation.
