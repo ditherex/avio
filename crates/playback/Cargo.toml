@@ -24,3 +24,4 @@ apple-video = { path = "../apple-video" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 linux-audio = { path = "../linux-audio" }
+linux-video = { path = "../linux-video" }

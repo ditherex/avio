@@ -30,7 +30,12 @@ impl PlayerBuilder {
             registry.register_audio_sink(std::sync::Arc::new(apple_audio::AudioFactory));
         }
         #[cfg(target_os = "linux")]
-        linux_audio::register(registry);
+        {
+            registry.register_renderer(std::sync::Arc::new(linux_video::VideoFactory::new(
+                640, 360, "Playback",
+            )));
+            linux_audio::register(registry);
+        }
         builder
     }
 
