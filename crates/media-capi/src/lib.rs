@@ -132,16 +132,19 @@ fn run(
     }
 }
 
-fn register_outputs(registry: &mut Registry, output: i32) -> i32 {
+fn register_outputs(registry: &Registry, output: i32) -> i32 {
     match output {
         MEDIA_OUTPUT_HEADLESS => MEDIA_OK,
         MEDIA_OUTPUT_PLATFORM | MEDIA_OUTPUT_WINDOW => {
             #[cfg(windows)]
             {
                 use std::sync::Arc;
-                registry.register_renderer(Arc::new(windows_output::VideoFactory::new(
-                    640, 360, "Media",
-                )));
+                let renderer = if output == MEDIA_OUTPUT_WINDOW {
+                    windows_output::VideoFactory::warp(640, 360, "Media")
+                } else {
+                    windows_output::VideoFactory::new(640, 360, "Media")
+                };
+                registry.register_renderer(Arc::new(renderer));
                 if output == MEDIA_OUTPUT_PLATFORM {
                     registry.register_audio_sink(Arc::new(windows_output::AudioFactory));
                 }
@@ -173,13 +176,11 @@ pub unsafe extern "C" fn media_create(output: i32, out_player: *mut *mut MediaPl
     // SAFETY: The caller provides writable handle storage.
     unsafe { out_player.write(ptr::null_mut()) };
     match boundary(|| {
-        let mut registry = Registry::new();
-        raw_media::register(&mut registry);
+        let registry = Registry::new();
+        raw_media::register(&registry);
         #[cfg(windows)]
-        registry.register_reader(std::sync::Arc::new(
-            system_reader::MediaFoundationReaderFactory,
-        ));
-        let status = register_outputs(&mut registry, output);
+        system_reader::register(&registry);
+        let status = register_outputs(&registry, output);
         if status != MEDIA_OK {
             return Err(status);
         }

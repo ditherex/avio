@@ -1,5 +1,6 @@
 [workspace]
-members = ["xtask"]
+members = ["crates/*", "xtask"]
+exclude = ["fuzz", "benchmarks"]
 resolver = "3"
 
 [workspace.package]

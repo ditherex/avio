@@ -1,6 +1,8 @@
 //! Developer entry points for checks that operate on the entire workspace.
 #![forbid(unsafe_code)]
 
+mod c_test;
+
 use std::{
     env,
     path::Path,
@@ -52,7 +54,18 @@ fn task() -> Result<(), String> {
         Some("test") => {
             run(&cargo, &["build", "--locked", "--workspace", "--examples"])?;
             run(&cargo, &["build", "--locked", "--workspace"])?;
-            run(&cargo, &["test", "--locked", "--workspace", "--tests"])
+            run(
+                &cargo,
+                &[
+                    "test",
+                    "--locked",
+                    "--workspace",
+                    "--tests",
+                    "--",
+                    "--nocapture",
+                ],
+            )?;
+            c_test::run()
         }
         Some("windows-check") => run(
             &cargo,

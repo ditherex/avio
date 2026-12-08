@@ -54,6 +54,28 @@ jobs:
           rustup default stable
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           rustup component add rustfmt clippy
+      - name: Verify the committed media
+        run: |
+          $rows = Select-String -Path tests/fixtures/README.md -Pattern '^\| `([\w.-]+)` \| `([a-f0-9]{64})`'
+          if ($rows.Count -ne 3) { throw 'Expected the three documented playback fixtures' }
+          foreach ($row in $rows) {
+            $groups = $row.Matches[0].Groups
+            $path = Join-Path tests/fixtures $groups[1].Value
+            if ((Get-FileHash $path -Algorithm SHA256).Hash -ne $groups[2].Value) { throw "Fixture checksum failed for $path" }
+          }
+      - name: Start Windows audio services
+        if: runner.os == 'Windows'
+        run: |
+          Start-Service AudioEndpointBuilder
+          Start-Service Audiosrv
+      - name: Verify the C header
+        if: runner.os == 'Linux'
+        run: |
+          $generator = Join-Path $env:RUNNER_TEMP 'cbindgen'
+          Invoke-WebRequest 'https://github.com/mozilla/cbindgen/releases/download/0.29.4/cbindgen-ubuntu22.04' -OutFile $generator
+          if ((Get-FileHash $generator).Hash -ne '27ac237e2ad3ffaffc8ecce0c03e3caa1d1b09e691906c3cb0967367ff6d783d') { throw 'Unexpected cbindgen digest' }
+          [IO.File]::SetUnixFileMode($generator, [IO.UnixFileMode]'UserRead, UserExecute')
+          & $generator --verify --config crates/media-capi/cbindgen.toml --output include/media.h crates/media-capi/src/lib.rs
       - name: Lints and documentation
         run: cargo xtask check
       - name: Public API integration tests
