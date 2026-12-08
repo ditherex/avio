@@ -334,6 +334,7 @@ dependencies = [
  "linux-video",
  "playback-core",
  "raw-media",
+ "software-video",
  "system-reader",
  "windows-output",
 ]
@@ -360,6 +361,15 @@ dependencies = [
  "libc",
  "linux-raw-sys",
  "windows-sys",
+]
+
+[[package]]
+name = "software-video"
+version = "0.1.0"
+dependencies = [
+ "playback-core",
+ "windows",
+ "x11rb",
 ]
 
 [[package]]
