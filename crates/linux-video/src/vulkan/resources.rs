@@ -56,7 +56,7 @@ impl Swapchain {
             .contains(vk::ImageUsageFlags::TRANSFER_DST)
         {
             return Err(Error::Unsupported(
-                "Vulkan X11 surface cannot receive transfers".into(),
+                "Vulkan window surface cannot receive transfers".into(),
             ));
         }
         let composite = [
@@ -68,7 +68,7 @@ impl Swapchain {
         .into_iter()
         .find(|mode| caps.supported_composite_alpha.contains(*mode))
         .ok_or_else(|| {
-            Error::Unsupported("Vulkan X11 surface has no compositor alpha mode".into())
+            Error::Unsupported("Vulkan window surface has no compositor alpha mode".into())
         })?;
         let mut count = caps.min_image_count.saturating_add(1);
         if caps.max_image_count != 0 {
@@ -91,7 +91,7 @@ impl Swapchain {
         // SAFETY: Parameters are within the surface capabilities and any
         // predecessor belongs to the same device/surface and has been idled.
         let handle = unsafe { device.swaps.create_swapchain(&create, None) }
-            .map_err(|error| backend("create Vulkan X11 swapchain", error))?;
+            .map_err(|error| backend("create Vulkan window swapchain", error))?;
         let mut chain = Self {
             device: device.raw.clone(),
             loader: device.swaps.clone(),

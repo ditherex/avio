@@ -14,7 +14,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     builder
         .registry()
         .register_audio_sink(std::sync::Arc::new(windows_output::AudioFactory));
-    windows::run(builder, path, "pcm.wav", |info| info.audio.is_some())
+    windows::run(builder, path, "pcm.wav", |info| info.audio.is_some())?;
+    Ok(())
 }
 
 #[cfg(not(windows))]
