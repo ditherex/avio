@@ -27,3 +27,6 @@ apple-reader = { path = "../apple-reader" }
 [target.'cfg(target_os = "linux")'.dependencies]
 linux-audio = { path = "../linux-audio" }
 linux-video = { path = "../linux-video" }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+linux-gl = { path = "../linux-gl" }
