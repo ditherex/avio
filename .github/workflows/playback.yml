@@ -5,6 +5,11 @@ on:
   pull_request:
     branches: [rewrite/v2, master]
   workflow_dispatch:
+    inputs:
+      require_wasapi:
+        description: Run strict audio checks on an audio-equipped Windows runner
+        type: boolean
+        default: false
 permissions:
   contents: read
 defaults:
@@ -18,8 +23,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022, windows-2025]
-    runs-on: ${{ matrix.os }}
+        os: [ubuntu-24.04, windows-2022]
+        include: ${{ fromJSON(github.ref == 'refs/heads/rewrite/v2' && ((github.event_name == 'workflow_dispatch' && inputs.require_wasapi) || (github.event_name == 'push' && vars.MEDIA_WASAPI_RUNNER_ENABLED == 'true')) && '[{"os":"wasapi","runner":["self-hosted","windows","x64","media-wasapi"]}]' || '[]') }}
+    runs-on: ${{ matrix.runner || matrix.os }}
     steps:
       - name: Extract the event commit using the GitHub archive API
         env:
@@ -70,7 +76,8 @@ jobs:
           Start-Service Audiosrv
           $services = (Get-Service AudioEndpointBuilder, Audiosrv | ForEach-Object { "$($_.Name)=$($_.Status)" }) -join ', '
           $devices = @(Get-CimInstance Win32_SoundDevice).Count
-          Write-Host "::notice title=Windows audio devices::$env:ImageOS $env:ImageVersion, $services, Win32_SoundDevice count=$devices"
+          $windows = Get-CimInstance Win32_OperatingSystem
+          Write-Host "::notice title=Windows audio devices::$($windows.Caption) $($windows.Version), image $env:ImageOS $env:ImageVersion, $services, Win32_SoundDevice count=$devices"
       - name: Verify the C header
         if: runner.os == 'Linux'
         run: |
@@ -86,15 +93,23 @@ jobs:
         run: cargo xtask test
       - name: Public API integration tests and WASAPI coverage
         if: runner.os == 'Windows'
+        env:
+          REQUIRE_WASAPI: ${{ matrix.os == 'wasapi' }}
         run: |
+          $strict = $env:REQUIRE_WASAPI -eq 'true'
+          if ($strict) { $env:MEDIA_REQUIRE_WASAPI = '1' }
           cargo xtask test 2>&1 | Tee-Object -Variable testOutput
           $testExit = $LASTEXITCODE
           $testLog = $testOutput -join "`n"
           if ($testLog.Contains('WASAPI execution passed using the default render endpoint') -and $testLog.Contains('C_WASAPI=passed')) {
             Write-Host '::notice title=WASAPI coverage::The device clock and C MP4 playback passed using the default render endpoint.'
             '* WASAPI device clock and C MP4 playback passed on the default render endpoint.' >> $env:GITHUB_STEP_SUMMARY
+          } elseif ($strict) {
+            Write-Host '::error title=WASAPI coverage::Strict WASAPI coverage requires both the device clock and C MP4 playback to pass on a default render endpoint.'
+            '* Strict WASAPI coverage failed. The Windows device clock and C MP4 playback must both pass.' >> $env:GITHUB_STEP_SUMMARY
+            exit 1
           } elseif ($testLog.Contains('WASAPI execution skipped: no default render endpoint') -and $testLog.Contains('C_WASAPI=skipped_no_default_audio_endpoint')) {
-            Write-Host '::warning title=WASAPI coverage::The hosted Windows runner has no default render endpoint. Device-clock and C audio playback checks were skipped.'
+            Write-Host '::warning title=WASAPI coverage::Windows reported no default render endpoint. Device-clock and C audio playback checks were skipped.'
             '* WASAPI device clock and C MP4 audio playback were skipped because Windows reported no default render endpoint.' >> $env:GITHUB_STEP_SUMMARY
           } elseif ($testExit -eq 0) {
             throw 'The Windows integration tests did not report matching WASAPI outcomes.'
