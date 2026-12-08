@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "apple-audio"
+version = "0.1.0"
+dependencies = [
+ "playback-core",
+]
+
+[[package]]
 name = "media-capi"
 version = "0.1.0"
 dependencies = [
@@ -16,6 +23,7 @@ dependencies = [
 name = "playback"
 version = "0.1.0"
 dependencies = [
+ "apple-audio",
  "playback-core",
  "raw-media",
  "system-reader",
@@ -39,6 +47,7 @@ version = "0.1.0"
 dependencies = [
  "playback-core",
  "windows",
+ "windows-device",
 ]
 
 [[package]]
@@ -73,6 +82,14 @@ dependencies = [
  "windows-link",
  "windows-result",
  "windows-strings",
+]
+
+[[package]]
+name = "windows-device"
+version = "0.1.0"
+dependencies = [
+ "playback-core",
+ "windows",
 ]
 
 [[package]]

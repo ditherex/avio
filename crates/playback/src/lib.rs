@@ -12,17 +12,19 @@ pub struct PlayerBuilder {
 impl PlayerBuilder {
     /// Registers the portable raw reader and available platform readers and outputs.
     pub fn new() -> Self {
-        let registry = Registry::new();
-        raw_media::register(&registry);
+        let builder = Self::headless();
+        #[cfg(any(windows, target_os = "macos"))]
+        let registry = &builder.registry;
         #[cfg(windows)]
         {
-            system_reader::register(&registry);
             registry.register_renderer(std::sync::Arc::new(windows_output::VideoFactory::new(
                 640, 360, "Playback",
             )));
             registry.register_audio_sink(std::sync::Arc::new(windows_output::AudioFactory));
         }
-        Self { registry }
+        #[cfg(target_os = "macos")]
+        registry.register_audio_sink(std::sync::Arc::new(apple_audio::AudioFactory));
+        builder
     }
 
     /// Builds a reader registry for hosts that consume decoded frames themselves.

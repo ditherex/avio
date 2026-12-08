@@ -17,3 +17,6 @@ raw-media = { path = "../raw-media" }
 [target.'cfg(windows)'.dependencies]
 system-reader = { path = "../system-reader" }
 windows-output = { path = "../windows-output" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-audio = { path = "../apple-audio" }
