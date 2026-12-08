@@ -1,0 +1,3 @@
+# Code, dependencies and fixtures
+
+License original code under MIT. Admit MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC and Zlib dependencies and tools. Audit transitive dependencies and copied assets. Document source revision, attribution and selected license for vendored material. Use OS decoder APIs on Windows. Ship original small test files with provenance and SHA-256 digests. Require an explicit decision before expanding the license allowlist. Apply the exclusion of copyleft tools to CI, including fixture production. Keep signing and distribution separate from ordinary builds.
