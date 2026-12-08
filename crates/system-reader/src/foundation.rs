@@ -1,4 +1,4 @@
-use std::{marker::PhantomData, path::Path, rc::Rc, time::Duration};
+use std::{marker::PhantomData, os::windows::ffi::OsStrExt, path::Path, rc::Rc, time::Duration};
 
 use playback_core::{
     AudioBlock, AudioFormat, ColorMatrix, ColorRange, Error, MediaFrame, MediaInfo, PixelFormat,
@@ -18,7 +18,7 @@ use windows::{
             COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize, StructuredStorage::PROPVARIANT,
         },
     },
-    core::{GUID, HSTRING, Interface},
+    core::{GUID, Interface, PCWSTR},
 };
 
 const TICKS_PER_SECOND: u128 = 10_000_000;
@@ -134,10 +134,11 @@ impl FoundationReader {
     fn open(path: &Path) -> Result<Self> {
         let apartment = ComApartment::enter()?;
         let foundation = Foundation::start()?;
-        let filename = HSTRING::from(path.as_os_str());
+        let mut filename: Vec<u16> = path.as_os_str().encode_wide().collect();
+        filename.push(0);
         // SAFETY: filename owns a terminated wide path for the duration of this synchronous
         // call. Default source reader attributes leave async callbacks and D3D surfaces disabled.
-        let reader = unsafe { MFCreateSourceReaderFromURL(&filename, None) }
+        let reader = unsafe { MFCreateSourceReaderFromURL(PCWSTR(filename.as_ptr()), None) }
             .map_err(backend("open Media Foundation source"))?;
         // SAFETY: The reader is initialized and this is the documented all-streams selector.
         unsafe { reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false) }

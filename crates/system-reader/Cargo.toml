@@ -10,7 +10,7 @@ test = false
 
 [target.'cfg(windows)'.dependencies]
 playback-core = { path = "../playback-core" }
-windows = { version = "0.62.2", features = [
+windows = { version = "0.101.0", default-features = false, features = [
     "Win32_Foundation",
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",

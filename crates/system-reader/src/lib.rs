@@ -6,7 +6,7 @@
 //! objects before shutting down Media Foundation and its owned COM initialization.
 
 #![cfg_attr(not(windows), forbid(unsafe_code))]
-#![deny(unsafe_op_in_unsafe_fn)]
+#![deny(missing_docs, unsafe_op_in_unsafe_fn)]
 
 #[cfg(windows)]
 mod foundation;
