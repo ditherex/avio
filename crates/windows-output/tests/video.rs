@@ -9,7 +9,7 @@ use windows_output::{Readback, VideoOutput};
 
 #[test]
 fn warp_reads_all_sdr_matrix_range_combinations_and_resizes() {
-    let mut output = VideoOutput::new(320, 240, "Video readback").unwrap();
+    let mut output = VideoOutput::warp(320, 240, "Video readback").unwrap();
     let cases = [
         (ColorMatrix::Bt601, ColorRange::Limited, [19, 54, 198, 255]),
         (ColorMatrix::Bt601, ColorRange::Full, [30, 62, 189, 255]),
@@ -43,7 +43,7 @@ fn warp_reads_all_sdr_matrix_range_combinations_and_resizes() {
 
 #[test]
 fn warp_reads_odd_nv12_with_padding_and_rgba_with_swapped_channels() {
-    let mut output = VideoOutput::new(320, 240, "Video planes").unwrap();
+    let mut output = VideoOutput::warp(320, 240, "Video planes").unwrap();
     let frame = VideoFrame {
         timestamp: Duration::ZERO,
         format: VideoFormat {

@@ -1,7 +1,9 @@
 use playback_core::{
     Error, PixelFormat, Renderer, RendererFactory, Result, VideoFormat, VideoFrame,
 };
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
+};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
     D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
@@ -20,20 +22,36 @@ use crate::backend;
 use crate::pixels::{Image, blank, supported_size};
 use crate::window::Window;
 
-/// Creates a resizable Win32 video renderer using D3D11 WARP at feature level 11_0.
+#[derive(Clone, Copy)]
+enum Driver {
+    HardwareOrWarp,
+    Warp,
+}
+
+/// Creates a resizable Win32 video renderer using D3D11 feature level 11_0.
 pub struct VideoFactory {
     width: u32,
     height: u32,
     title: String,
+    driver: Driver,
 }
 
 impl VideoFactory {
-    /// Configure the initial client dimensions and title of each video window.
+    /// Configure each window to use hardware D3D11 with WARP as a fallback.
     pub fn new(width: u32, height: u32, title: impl Into<String>) -> Self {
         Self {
             width,
             height,
             title: title.into(),
+            driver: Driver::HardwareOrWarp,
+        }
+    }
+
+    /// Configure each window to use WARP software rendering.
+    pub fn warp(width: u32, height: u32, title: impl Into<String>) -> Self {
+        Self {
+            driver: Driver::Warp,
+            ..Self::new(width, height, title)
         }
     }
 }
@@ -55,10 +73,11 @@ impl RendererFactory for VideoFactory {
         if !self.supports(format) {
             return Err(Error::Unsupported("D3D11 video format".into()));
         }
-        Ok(Box::new(VideoOutput::new(
+        Ok(Box::new(VideoOutput::open(
             self.width,
             self.height,
             &self.title,
+            self.driver,
         )?))
     }
 }
@@ -86,8 +105,17 @@ pub struct VideoOutput {
 }
 
 impl VideoOutput {
-    /// Open and show a WARP window with the requested client size.
+    /// Show a video window using hardware D3D11 with WARP as a fallback.
     pub fn new(width: u32, height: u32, title: &str) -> Result<Self> {
+        Self::open(width, height, title, Driver::HardwareOrWarp)
+    }
+
+    /// Show a video window using WARP software rendering.
+    pub fn warp(width: u32, height: u32, title: &str) -> Result<Self> {
+        Self::open(width, height, title, Driver::Warp)
+    }
+
+    fn open(width: u32, height: u32, title: &str, driver: Driver) -> Result<Self> {
         let window = Window::new(width, height, title)?;
         let (width, height) = window
             .client_size()?
@@ -110,29 +138,15 @@ impl VideoOutput {
             SwapEffect: DXGI_SWAP_EFFECT_DISCARD,
             Flags: 0,
         };
-        let mut chain = None;
-        let mut device = None;
-        let mut context = None;
-        // SAFETY: The initialized descriptor names our live window. The level
-        // slice and output slots are valid through the call; outputs are owned
-        // COM references. WARP requires no adapter or module handle.
-        unsafe {
-            D3D11CreateDeviceAndSwapChain(
-                None::<&IDXGIAdapter>,
-                D3D_DRIVER_TYPE_WARP,
-                Default::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&[D3D_FEATURE_LEVEL_11_0]),
-                D3D11_SDK_VERSION,
-                Some(&description),
-                Some(&mut chain),
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )
-        }
-        .map_err(|error| backend("create D3D11 WARP device and swap chain", error))?;
-        let chain = chain.ok_or_else(|| Error::Backend("missing D3D11 swap chain".into()))?;
+        let (chain, device, context) = match driver {
+            Driver::Warp => create_device(&description, D3D_DRIVER_TYPE_WARP),
+            Driver::HardwareOrWarp => create_device(&description, D3D_DRIVER_TYPE_HARDWARE)
+                .or_else(|hardware| {
+                    create_device(&description, D3D_DRIVER_TYPE_WARP).map_err(|warp| {
+                        Error::Backend(format!("D3D11 hardware: {hardware}, WARP: {warp}"))
+                    })
+                }),
+        }?;
         // SAFETY: The swap chain is live and belongs to window; its DXGI parent
         // controls keyboard mode changes for this window.
         unsafe {
@@ -145,8 +159,8 @@ impl VideoOutput {
         }
         let mut output = Self {
             chain,
-            context: context.ok_or_else(|| Error::Backend("missing D3D11 context".into()))?,
-            device: device.ok_or_else(|| Error::Backend("missing D3D11 device".into()))?,
+            context,
+            device,
             window,
             surface: (width, height),
             last: None,
@@ -291,6 +305,39 @@ impl VideoOutput {
             height,
             bgra,
         })
+    }
+}
+
+fn create_device(
+    description: &DXGI_SWAP_CHAIN_DESC,
+    driver: D3D_DRIVER_TYPE,
+) -> Result<(IDXGISwapChain, ID3D11Device, ID3D11DeviceContext)> {
+    let mut chain = None;
+    let mut device = None;
+    let mut context = None;
+    // SAFETY: The initialized descriptor names our live window. The level
+    // slice and output slots are valid through the call; outputs are owned
+    // COM references. Hardware auto-selection and WARP use null adapter and
+    // software module handles.
+    unsafe {
+        D3D11CreateDeviceAndSwapChain(
+            None::<&IDXGIAdapter>,
+            driver,
+            Default::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            Some(&[D3D_FEATURE_LEVEL_11_0]),
+            D3D11_SDK_VERSION,
+            Some(description),
+            Some(&mut chain),
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )
+    }
+    .map_err(|error| backend("create D3D11 device and swap chain", error))?;
+    match (chain, device, context) {
+        (Some(chain), Some(device), Some(context)) => Ok((chain, device, context)),
+        _ => Err(Error::Backend("D3D11 returned incomplete resources".into())),
     }
 }
 
