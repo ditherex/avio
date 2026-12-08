@@ -1,0 +1,23 @@
+# Playback milestones
+
+The implementation PR merged the initial Rust and C playback paths into `rewrite/v2`. The architecture proposal is retained on that branch. The prototype is retained on `main`.
+
+## 1. Windows SDR playback and portable readers
+
+The merged implementation's [Playback workflow](https://github.com/ditherex/avio/actions/runs/47998516062) passed on Ubuntu and Windows Server 2022. The Ubuntu job also checked the Windows MSVC target. The Windows job exercised the Media Foundation fixture and WARP rendering, including BT.601, BT.709 and BT.2020 in limited and full range. The [dependency workflow](https://github.com/ditherex/avio/actions/runs/47998515947) passed on the same commit.
+
+WASAPI acceptance requires a default Windows render endpoint. On that host, set `MEDIA_REQUIRE_WASAPI=1` and run `cargo xtask test` from the developer shell. Verify the device-clock test and the C host's MP4 playback with audio, including pause, seek and drain. Record actual endpoint execution alongside the run result.
+
+The development baseline uses original checksummed media fixtures, a cbindgen-generated header, separate fuzz and benchmark projects, and integration tests through the public entry points.
+
+## 2. Windows hardware video
+
+Negotiate hardware decode and rendering against the same D3D11 device. Hold the decoder's texture and subresource until the renderer finishes using them. Use the existing CPU-frame path when negotiation fails. Confirm the decoded surface reaches presentation without CPU readback or upload. Verify supported formats, seek and resize, and record physical-GPU results separately from WARP. Evaluate HDR after the SDR texture path is established.
+
+## 3. Linux Vulkan and macOS Metal
+
+Add platform adapters in that order. Reuse the registry, timing model and media contracts. Document native device and surface capabilities for each adapter and record runtime results on its target platform.
+
+## 4. API and release
+
+Set the published Rust facade name, version and document the public Rust and C interfaces, and establish a compatibility baseline. Design a versioned C interface for dynamically loaded plugins. Keep in-process Rust traits within the host build.
