@@ -21,3 +21,9 @@ Add platform adapters in that order. Reuse the registry, timing model and media 
 ## 4. API and release
 
 Set the published Rust facade name, version and document the public Rust and C interfaces, and establish a compatibility baseline. Design a versioned C interface for dynamically loaded plugins. Keep in-process Rust traits within the host build.
+
+## Development tooling evidence
+
+The portable reader harness completed a coverage-guided smoke run on Linux x86-64 using cargo-fuzz 0.13.2, stable Rust 1.100.1, and Clang compiler-rt 19.1.7. It ran 4,096 iterations without a crash. Both committed portable fixtures seeded the run. The separate benchmark smoke run completed its four cases.
+
+The benchmark workspace uses a standard-library harness under the project's license allowlist. The upstream Criterion dependency graph includes Unicode-3.0 terms. The compiler-based unsafe diagnostics and RustSec checks run in the dependency workflow.
