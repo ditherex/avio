@@ -150,7 +150,17 @@ fn register_outputs(registry: &Registry, output: i32) -> i32 {
                 }
                 MEDIA_OK
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            {
+                use std::sync::Arc;
+                registry
+                    .register_renderer(Arc::new(apple_video::VideoFactory::new(640, 360, "Media")));
+                if output == MEDIA_OUTPUT_PLATFORM {
+                    registry.register_audio_sink(Arc::new(apple_audio::AudioFactory));
+                }
+                MEDIA_OK
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
             {
                 let _ = registry;
                 MEDIA_ERROR_UNSUPPORTED

@@ -20,3 +20,7 @@ windows-output = { path = "../windows-output" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-audio = { path = "../apple-audio" }
+apple-video = { path = "../apple-video" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+linux-audio = { path = "../linux-audio" }
