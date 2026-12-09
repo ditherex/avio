@@ -20,9 +20,11 @@ The 15-minute `pr-maintainer` routine watches ready PRs, checks CI and repositor
 
 The transcript records two simultaneous deletions of multiple GitHub refs under actor `ditherex`, at 04:59:59 UTC and 13:10:00 UTC. Both included `rewrite/v2`. Only `main`, `agent/aspect-sar`, and `agent/d3d11-t3` were reported to survive both. Viktor reported restoring `rewrite/v2` twice, most recently at `58a9e1e` after #7. An automated Gitea push mirror from `git.bangersys.xyz/bangersys/avio` is a plausible explanation. The timing, old Gitea remote, and deletion pattern support the hypothesis. The GitHub actor field alone does not identify the process, and this handoff has no VM configuration evidence or verified remediation. The VM operator was asked to inspect push mirrors, cron, timers, and hooks for pushes using `--mirror` or `--prune`, disable a confirmed destructive automation, and preserve the Gitea repository and history. A GitHub ruleset blocking deletion and force-pushes on `rewrite/v2` was proposed. Its installation remains unverified.
 
-From an existing checkout with a clean worktree, check the GitHub ref, fetch it explicitly, and advance an existing local branch only by fast-forward.
+From an existing checkout with a clean worktree, check the GitHub ref, fetch it explicitly, and advance an existing local branch only by fast-forward. Run this as one block; the subshell stops on any failure before using a stale tracking ref and does not change the caller's shell options.
 
 ```sh
+(
+set -eu
 git remote get-url origin
 git status --short
 git ls-remote --exit-code origin refs/heads/rewrite/v2
@@ -30,6 +32,7 @@ git fetch origin refs/heads/rewrite/v2:refs/remotes/origin/rewrite/v2
 git switch rewrite/v2
 git merge --ff-only refs/remotes/origin/rewrite/v2
 git log -1 --oneline
+)
 ```
 
 If the local branch is absent, use `git switch --track -c rewrite/v2 origin/rewrite/v2` after the fetch. If the remote ref is absent or the history diverges, preserve the worktree and local refs, record the observed state, and coordinate recovery. For an expected developer push, use the feature branch explicitly, such as `git push -u origin HEAD:refs/heads/feat/my-backend`.
