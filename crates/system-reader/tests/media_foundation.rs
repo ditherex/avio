@@ -170,43 +170,100 @@ fn probes_container_even_with_an_unrelated_or_missing_extension() {
     }
 }
 
-#[test]
-fn decodes_non_aac_audio_and_preserves_samples_through_seek() {
+fn check_non_aac_audio_seek(path: &Path) {
     let factory = MediaFoundationReaderFactory;
-    for path in [
-        fixture("pcm.wav"),
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tone.flac"),
-    ] {
-        let mut expected = raw_media::RawReaderFactory
-            .open(&fixture("pcm.wav"))
-            .unwrap();
-        let mut actual = factory
-            .open(&path)
-            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-        assert_eq!(actual.info().audio, expected.info().audio);
-        assert!(actual.info().video.is_none());
-        let mut expected_samples = Vec::new();
-        while let Some(frame) = expected.next().unwrap() {
-            if let MediaFrame::Audio(block) = frame {
-                expected_samples.extend(block.samples);
-            }
+    let mut expected = raw_media::RawReaderFactory
+        .open(&fixture("pcm.wav"))
+        .unwrap();
+    let mut actual = factory
+        .open(path)
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    assert_eq!(actual.info().audio, expected.info().audio);
+    assert!(actual.info().video.is_none());
+    let format = actual.info().audio.unwrap();
+    let mut expected_samples = Vec::new();
+    while let Some(frame) = expected.next().unwrap() {
+        if let MediaFrame::Audio(block) = frame {
+            expected_samples.extend(block.samples);
         }
-        let mut actual_samples = Vec::new();
+    }
+    // Decode to EOF before every seek, including repeated zero and nonzero seeks.
+    for position in [
+        None,
+        Some(Duration::ZERO),
+        Some(Duration::from_millis(100)),
+        Some(Duration::ZERO),
+        Some(Duration::from_millis(200)),
+    ] {
+        if let Some(position) = position {
+            actual
+                .seek(position)
+                .unwrap_or_else(|error| panic!("{} seek {position:?}: {error}", path.display()));
+        }
+        let floor = position.unwrap_or_default();
+        let mut samples = Vec::new();
+        let mut first_timestamp = None;
         while let Some(frame) = actual.next().unwrap() {
             let MediaFrame::Audio(block) = frame else {
                 panic!("audio-only file produced video")
             };
             block.validate().unwrap();
-            actual_samples.extend(block.samples);
+            assert_eq!(block.format, format);
+            assert!(block.timestamp >= floor);
+            first_timestamp.get_or_insert(block.timestamp);
+            samples.extend(block.samples);
+            assert!(
+                samples.len() <= expected_samples.len(),
+                "{}: too much audio",
+                path.display()
+            );
         }
-        assert_eq!(actual_samples, expected_samples, "{}", path.display());
+        assert_eq!(
+            first_timestamp,
+            Some(floor),
+            "{}: no audio at {floor:?} after EOF seek",
+            path.display()
+        );
+        let offset = (floor.as_nanos() * u128::from(format.sample_rate) / 1_000_000_000) as usize
+            * usize::from(format.channels);
+        assert_eq!(
+            samples,
+            expected_samples[offset..],
+            "{} at {floor:?}",
+            path.display()
+        );
         assert!(actual.next().unwrap().is_none());
-        actual.seek(Duration::ZERO).unwrap();
-        let Some(MediaFrame::Audio(first)) = actual.next().unwrap() else {
-            panic!("rewind did not restore audio")
-        };
-        assert_eq!(first.timestamp, Duration::ZERO);
-        assert_eq!(first.samples, expected_samples[..first.samples.len()]);
+    }
+}
+
+#[test]
+fn decodes_pcm_wave_and_replays_after_eof_seeks() {
+    check_non_aac_audio_seek(&fixture("pcm.wav"));
+}
+
+#[test]
+fn decodes_flac_and_replays_after_eof_seeks() {
+    check_non_aac_audio_seek(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tone.flac"),
+    );
+}
+
+#[test]
+fn rejects_network_and_device_paths_before_input_metadata() {
+    use playback_core::Error;
+    for path in [
+        r"\\media-probe.invalid\share\clip.mkv",
+        r"\\?\UNC\media-probe.invalid\share\clip.mp4",
+        r"\\.\PhysicalDrive0",
+        r"\\?\GLOBALROOT\Device\HarddiskVolume1\clip.mp4",
+    ] {
+        assert!(
+            matches!(
+                MediaFoundationReaderFactory.open(Path::new(path)),
+                Err(Error::Unsupported(_))
+            ),
+            "{path}"
+        );
     }
 }
 

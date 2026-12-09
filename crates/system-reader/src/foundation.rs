@@ -1,4 +1,10 @@
-use std::{marker::PhantomData, os::windows::ffi::OsStrExt, path::Path, rc::Rc, time::Duration};
+use std::{
+    marker::PhantomData,
+    os::windows::ffi::OsStrExt,
+    path::{Component, Path, Prefix},
+    rc::Rc,
+    time::Duration,
+};
 
 use playback_core::{
     AudioBlock, AudioFormat, ColorMatrix, ColorRange, DecodeDevice, Error, MediaFrame, MediaInfo,
@@ -14,9 +20,11 @@ use windows::{
     Win32::{
         Foundation::RPC_E_CHANGED_MODE,
         Media::MediaFoundation::*,
+        Storage::FileSystem::GetDriveTypeW,
         System::Com::{
             COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize, StructuredStorage::PROPVARIANT,
         },
+        System::WindowsProgramming::{DRIVE_CDROM, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE},
     },
     core::{GUID, Interface, PCWSTR},
 };
@@ -51,10 +59,16 @@ impl ReaderFactory for MediaFoundationReaderFactory {
     }
 
     fn open(&self, path: &Path) -> Result<Box<dyn Reader>> {
-        Ok(Box::new(FoundationReader::open(
-            &local_media_path(path)?,
-            None,
-        )?))
+        Ok(Box::new(
+            FoundationReader::open(&local_media_path(path)?, None).map_err(
+                |error| match error {
+                    // Until a source is opened, unavailable MF/converter infrastructure is a
+                    // failed probe, not a reason to prevent lower-priority readers from trying.
+                    Error::Backend(reason) => Error::Unsupported(reason),
+                    other => other,
+                },
+            )?,
+        ))
     }
 
     fn supports_device_decode(&self) -> bool {
@@ -84,14 +98,39 @@ impl ReaderFactory for MediaFoundationReaderFactory {
 }
 
 fn local_media_path(path: &Path) -> Result<std::path::PathBuf> {
-    if !std::fs::metadata(path).map_err(Error::Io)?.is_file() {
-        return Err(Error::Unsupported(
-            "Media Foundation reader expects a regular file".into(),
-        ));
-    }
+    // Resolve the path lexically before touching the input. In particular, reject UNC
+    // and device namespaces before metadata can initiate access to a network share.
     let path = std::path::absolute(path).map_err(Error::Io)?;
     if path.as_os_str().encode_wide().any(|unit| unit == 0) {
         return Err(Error::Unsupported("media path contains a NUL".into()));
+    }
+    let drive = match path.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => drive,
+            _ => {
+                return Err(Error::Unsupported(
+                    "network and device media paths are not supported".into(),
+                ));
+            }
+        },
+        _ => return Err(Error::Unsupported("media path has no local drive".into())),
+    };
+    let root = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
+    // SAFETY: root is an owned, NUL-terminated drive root, not the input filename.
+    // Reject mapped network drives as well as explicit UNC paths before input metadata.
+    let kind = unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) };
+    if !matches!(
+        kind,
+        DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_CDROM | DRIVE_RAMDISK
+    ) {
+        return Err(Error::Unsupported(
+            "media input requires a local drive".into(),
+        ));
+    }
+    if !std::fs::metadata(&path).map_err(Error::Io)?.is_file() {
+        return Err(Error::Unsupported(
+            "Media Foundation reader expects a regular file".into(),
+        ));
     }
     Ok(path)
 }
@@ -161,6 +200,7 @@ struct HardwareReader {
 }
 
 struct FoundationReader {
+    path: std::path::PathBuf,
     reader: IMFSourceReader,
     video: Option<Track<VideoLayout>>,
     audio: Option<Track<AudioFormat>>,
@@ -304,6 +344,7 @@ impl FoundationReader {
             duration,
         };
         let mut result = Self {
+            path: path.to_owned(),
             reader,
             video,
             audio,
@@ -467,6 +508,25 @@ impl Reader for FoundationReader {
         let ticks = i64::try_from(position.as_nanos().div_ceil(100)).map_err(|_| {
             Error::InvalidData("seek position exceeds Media Foundation time range".into())
         })?;
+        if self.video.is_none() && self.audio.as_ref().is_some_and(|track| track.ended) {
+            // Some audio-only MF sources retain native EOF state after a successful
+            // Flush/SetCurrentPosition. Reset the source, not just our track flags.
+            // A freshly opened source is already at zero; seeking it to zero again
+            // would unnecessarily re-enter the source-specific seek path.
+            let mut replacement = Self::open(&self.path, None)?;
+            if replacement.info.audio != self.info.audio
+                || replacement.info.video != self.info.video
+            {
+                return Err(Error::Unsupported(
+                    "media format changed while reopening after EOF".into(),
+                ));
+            }
+            if !position.is_zero() {
+                replacement.seek(position)?;
+            }
+            *self = replacement;
+            return Ok(());
+        }
         let variant = PROPVARIANT::from(ticks);
         // SAFETY: The initialized synchronous reader has no in-flight ReadSample on this
         // thread. GUID_NULL selects 100 ns units and variant holds a signed 64-bit position.

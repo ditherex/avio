@@ -26,7 +26,9 @@ leaves the window open; use Open or drag a file from Explorer to try again.
 The dialog accepts any file path, but **decoding is limited to the installed
 readers**. The portable `raw-media` reader retains priority for PCM WAV and
 Y4M. Media Foundation probes all other local files by container and stream,
-without a filename-extension or encoded-codec allowlist. Unsupported/corrupt
+without a filename-extension or encoded-codec allowlist. Explicit UNC/device
+paths and mapped network drives are rejected before input metadata is queried.
+This is not a filesystem sandbox: local junctions/symlinks follow host policy. Unsupported/corrupt
 files produce an error in the title and terminal; Open remains available. Missing audio endpoints
 are errors, not a silent switch to video-only playback.
 
@@ -129,7 +131,8 @@ Windows runner may lack an audio endpoint; that is not audible WASAPI proof.
 MP4 decode/seek/EOF path; renamed and extensionless MP4 through the registry;
 PCM WAV and original FLAC sample equivalence/rewind; original MJPEG AVI video;
 raw-media priority for WAV/Y4M; non-media, truncated and missing inputs; and
-registry fallback after an unsupported probe. Fixture provenance and SHA-256
+registry fallback after an unsupported probe. Audio-only readers reopen their
+source after EOF before seeking, avoiding stale native end-of-stream state. Fixture provenance and SHA-256
 are in `crates/system-reader/tests/fixtures/README.md`. The Linux worker can
 cross-compile these Windows tests but cannot execute Media Foundation. Native
 Windows CI and its exact result are recorded in the pull request, separately
