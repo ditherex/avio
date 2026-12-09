@@ -1,5 +1,5 @@
 # yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
-# CodeRabbit reviews the rewrite branch as well as the default branch.
+# Review master and the transitional rewrite branch, regardless of GitHub's default.
 language: en-US
 reviews:
   profile: chill
@@ -12,6 +12,7 @@ reviews:
     auto_incremental_review: true
     drafts: false
     base_branches:
+      - "^master$"
       - "^rewrite/v2$"
   path_filters:
     - "!refs/**"
