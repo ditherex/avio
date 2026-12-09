@@ -252,11 +252,27 @@ pub trait RendererFactory: Send + Sync {
 
 /// A thread-affine video presentation surface.
 pub trait Renderer {
-    /// Presents a picture due on the media timeline.
+    /// Submits the newest picture due on the media timeline.
+    ///
+    /// Success means submitted unless [Renderer::presentation_pending] is true.
+    /// A deferred backend retains at most the newest picture and retries a bounded
+    /// amount of work in [Renderer::pump], including while paused. Submission
+    /// means handed to the platform, not confirmation that scanout completed.
     fn present(&mut self, frame: &VideoFrame) -> Result<()>;
+    /// Whether the newest submitted picture still awaits platform submission.
+    ///
+    /// Keep this true until successful submission, an error, or [Renderer::flush].
+    /// A newer [Renderer::present] may replace the deferred picture. The player
+    /// reports completion once this becomes false and retains the session through
+    /// EOF while true. Hosts must keep polling and can explicitly close or seek
+    /// to cancel a permanently unavailable surface; no busy retry loop is used.
+    /// Synchronous renderers use the default.
+    fn presentation_pending(&self) -> bool {
+        false
+    }
     /// Changes surface dimensions independently of the media size.
     fn resize(&mut self, width: u32, height: u32) -> Result<()>;
-    /// Discards backend presentation work after a discontinuity.
+    /// Discards backend presentation work and clears pending completion after a discontinuity.
     fn flush(&mut self) -> Result<()> {
         Ok(())
     }

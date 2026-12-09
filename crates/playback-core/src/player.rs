@@ -55,7 +55,10 @@ pub struct PollOutcome {
     pub position: Duration,
     /// Most recent exportable video frame due in this poll.
     pub video: Option<VideoFrame>,
-    /// Whether the renderer presented a video frame during this poll.
+    /// Whether a video frame completed platform submission since the previous poll.
+    ///
+    /// Deferred submission may complete without a new `video`, even while paused.
+    /// This does not confirm display scanout or count redraws of an old picture.
     pub video_presented: bool,
     /// Next due audio block for headless playback.
     pub audio: Option<AudioBlock>,
@@ -101,6 +104,10 @@ impl Player {
     }
 
     /// Closes the previous session, negotiates components, and starts playback.
+    ///
+    /// If closing an old output fails, its session is still released and the
+    /// player is [PlaybackState::Closed]. The new input is not opened in that
+    /// call; the host can handle the error and call `open` again to retry.
     pub fn open(&mut self, path: impl AsRef<Path>) -> Result<MediaInfo> {
         self.close()?;
         let result = self
@@ -201,6 +208,11 @@ impl Player {
     }
 
     /// Changes the presentation surface dimensions independently of playback time.
+    ///
+    /// Zero dimensions are rejected without changing the session. Once delegated
+    /// to a renderer, any error (including [Error::Unsupported]) fails and releases
+    /// the session; a renderer error does not guarantee that its state is unchanged.
+    /// Reopen playback after handling such an error.
     pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
         if width == 0 || height == 0 {
             return Err(Error::InvalidData(
@@ -217,6 +229,10 @@ impl Player {
     }
 
     /// Releases the active input and outputs.
+    ///
+    /// Even if an output's pause or flush fails, the session is released, the
+    /// selection and position are cleared, and the player is [PlaybackState::Closed].
+    /// An error reports failed output cleanup, not a retained active session.
     pub fn close(&mut self) -> Result<()> {
         let session = self.session.take();
         self.state = PlaybackState::Closed;
@@ -282,6 +298,7 @@ struct Session {
     last_video: Option<Duration>,
     audio_end: Duration,
     input_done: bool,
+    renderer_pending: bool,
 }
 
 impl Session {
@@ -306,15 +323,19 @@ impl Session {
             last_video: None,
             audio_end: Duration::ZERO,
             input_done: false,
+            renderer_pending: false,
         })
     }
 
     fn poll(&mut self, now: Duration, playing: bool) -> Result<Progress> {
+        let mut video_presented = false;
         if let Some(renderer) = &mut self.components.renderer {
             renderer.pump()?;
+            let pending = renderer.presentation_pending();
+            video_presented = self.renderer_pending && !pending;
+            self.renderer_pending = pending;
         }
         let mut video = None;
-        let mut video_presented = false;
         let mut audio = None;
         if playing {
             let mut writes = POLL_WRITE_BUDGET;
@@ -340,7 +361,8 @@ impl Session {
             self.take_due(&mut video, &mut audio);
             if let (Some(renderer), Some(frame)) = (&mut self.components.renderer, &video) {
                 renderer.present(frame)?;
-                video_presented = true;
+                self.renderer_pending = renderer.presentation_pending();
+                video_presented |= !self.renderer_pending;
                 if self.components.renderer_owns_surfaces && matches!(frame.data, VideoData::Gpu(_))
                 {
                     video = None;
@@ -350,6 +372,7 @@ impl Session {
         let end_position = self.end_position();
         let ended = playing
             && self.input_done
+            && !self.renderer_pending
             && self.video.is_empty()
             && self.audio.is_empty()
             && self.device.is_none()
@@ -593,6 +616,7 @@ impl Session {
         if let Some(renderer) = &mut self.components.renderer {
             renderer.flush()?;
         }
+        self.renderer_pending = false;
         self.video.clear();
         self.audio.clear();
         self.components.input.seek(position)?;

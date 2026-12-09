@@ -91,6 +91,15 @@ jobs:
       - name: Public API integration tests
         if: runner.os != 'Windows'
         run: cargo xtask test
+      - name: Strict Vulkan graphical public API coverage (Xvfb and Lavapipe)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth libxkbcommon-x11-0 mesa-vulkan-drivers vulkan-tools imagemagick
+          bash scripts/test-wgpu-x11.sh 2>&1 | tee wgpu-graphical.log
+          echo '* Vulkan public API pixel readback, padded odd planes, all SDR matrices/ranges, pause/resize/seek/flush/EOF, fallback, and graphical example passed on Xvfb + Lavapipe.' >> "$GITHUB_STEP_SUMMARY"
       - name: Run the headless MP4 example with AVFoundation
         if: runner.os == 'macOS'
         run: cargo run --locked -p playback --example play -- --headless tests/fixtures/sample.mp4

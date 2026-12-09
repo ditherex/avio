@@ -1,0 +1,31 @@
+[package]
+name = "wgpu-video"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+test = false
+doctest = false
+bench = false
+
+[features]
+vulkan = ["dep:playback-core", "dep:pollster", "dep:wgpu"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+playback-core = { path = "../playback-core", optional = true }
+pollster = { version = "1", optional = true }
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "vulkan", "wgsl"], optional = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+playback = { path = "../playback" }
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11"] }
+
+[[example]]
+name = "play_wgpu"
+required-features = ["vulkan"]
+
+[[test]]
+name = "graphical"
+required-features = ["vulkan"]
