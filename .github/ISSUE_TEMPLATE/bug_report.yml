@@ -1,0 +1,51 @@
+name: Bug report
+description: Report a problem with playback, the build, or the C interface
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. For a security problem, do not use this form. See SECURITY.md.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the problem and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `cargo run -p playback --example ...`
+        2. ...
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - Windows
+        - Linux (Wayland)
+        - Linux (X11)
+        - macOS
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: avio commit or version
+      description: Output of `git rev-parse HEAD`
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Rust and Cargo versions (`rustc -V`, `cargo -V`), GPU and driver, and audio backend if relevant.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Output or logs
+      render: shell

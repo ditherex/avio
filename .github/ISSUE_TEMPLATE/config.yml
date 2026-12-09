@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/ditherex/avio/security/advisories/new
+    about: Report security problems privately. Do not open a public issue for them.
+  - name: Contributing guide
+    url: https://github.com/ditherex/avio/blob/master/CONTRIBUTING.md
+    about: Read how to set up the workspace and run the checks before you open a pull request.
