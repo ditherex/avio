@@ -75,7 +75,9 @@ vulkan-tools imagemagick`, then run from the workspace root:
 bash scripts/test-wgpu-x11.sh
 ```
 
-The Linux CI job runs this strict feature-enabled path. It selects Lavapipe,
+The Linux CI job runs this strict feature-enabled path. The wrapper and
+generated fixtures require a real root-owned `/tmp` (sticky if group/other-writable) and ignore inherited
+temporary roots when creating their private directories. It selects Lavapipe,
 verifies the software Vulkan device, creates real X11 surfaces and compares
 window pixels with an independent RGB reference. Missing display, driver or
 capture tools fail instead of counting as a successful test. Coverage includes

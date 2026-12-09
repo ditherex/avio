@@ -6,7 +6,7 @@
 use std::{
     cell::Cell,
     io::Write,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::PathBuf,
     process::Command,
     rc::Rc,
@@ -403,13 +403,24 @@ impl Fixture {
         // Exclusive directory creation never follows a pre-existing symlink.
         // Set 0700 atomically (not with a later chmod), so another account
         // cannot plant a fixture entry between directory creation and open.
+        // Do not trust an inherited TMPDIR whose shared parent might allow
+        // another account to replace our private directory entry.
+        let parent = std::path::Path::new("/tmp");
+        let metadata = std::fs::symlink_metadata(parent).unwrap();
+        assert!(
+            metadata.is_dir()
+                && metadata.uid() == 0
+                && (metadata.permissions().mode() & 0o022 == 0
+                    || metadata.permissions().mode() & 0o1000 != 0),
+            "fixtures require real root-owned /tmp, sticky if group/other-writable"
+        );
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let mut directory = None;
         for attempt in 0..128 {
-            let candidate = std::env::temp_dir().join(format!(
+            let candidate = parent.join(format!(
                 "wgpu-video-{}-{nonce}-{attempt}",
                 std::process::id()
             ));
@@ -728,6 +739,10 @@ fn generated_fixture_is_private_exclusive_and_cleaned_up() {
             & 0o077,
         0,
         "fixture directory must not grant group or other access"
+    );
+    assert_eq!(
+        fixture.directory.parent(),
+        Some(std::path::Path::new("/tmp"))
     );
     assert_eq!(fixture.path.parent(), Some(fixture.directory.as_path()));
     let before = std::fs::read(&fixture.path).unwrap();
