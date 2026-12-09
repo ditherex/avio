@@ -64,6 +64,14 @@ where
         descriptor.backends = wgpu::Backends::VULKAN;
         descriptor.flags = descriptor.flags.with_env();
         let instance = wgpu::Instance::new(descriptor);
+        // With no Vulkan loader/ICD, surface creation fails before adapter
+        // selection. Probe first so registry fallback remains available without
+        // hiding genuine native-window or surface creation failures.
+        if pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN)).is_empty() {
+            return Err(Error::Unsupported(
+                "no wgpu Vulkan adapter is available".into(),
+            ));
+        }
         let surface = instance
             .create_surface(Arc::clone(&self.window))
             .map_err(|error| backend("create wgpu surface", error))?;
