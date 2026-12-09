@@ -81,6 +81,7 @@ Use stable Rust, edition 2024. Check the local toolchain with `rustup check` and
 ```sh
 cargo xtask check
 cargo xtask test
+rustup target add x86_64-pc-windows-msvc
 cargo xtask windows-check
 cargo run --locked -p playback --example play -- --headless tests/fixtures/planar.y4m
 ```
