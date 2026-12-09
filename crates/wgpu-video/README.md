@@ -33,6 +33,13 @@ flushing a lost output, it still releases the old session and leaves the
 player `Closed`. Likewise a replacement `open` reports that cleanup error
 without opening the next input; handle it and call `open` again to retry.
 
+Direct renderer resize rejects dimensions above the selected device limit
+before mutating the surface. Through `Player::resize`, any renderer error,
+including that `Unsupported` rejection, follows the player's common terminal
+output-error policy: the session is released and becomes `Failed`. Reopen
+playback after handling the error. The generic player cannot assume that an
+`Unsupported` error from an arbitrary adapter is failure-atomic.
+
 ## Run the X11 example
 
 A working X11 display and a Vulkan driver with window presentation support are

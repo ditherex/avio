@@ -208,6 +208,11 @@ impl Player {
     }
 
     /// Changes the presentation surface dimensions independently of playback time.
+    ///
+    /// Zero dimensions are rejected without changing the session. Once delegated
+    /// to a renderer, any error (including [Error::Unsupported]) fails and releases
+    /// the session; a renderer error does not guarantee that its state is unchanged.
+    /// Reopen playback after handling such an error.
     pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
         if width == 0 || height == 0 {
             return Err(Error::InvalidData(

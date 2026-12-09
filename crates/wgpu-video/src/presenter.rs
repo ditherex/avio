@@ -58,13 +58,13 @@ impl Presenter {
             ..Default::default()
         }))
         .map_err(|error| backend("open wgpu Vulkan device", error))?;
-        let (send_error, errors) = mpsc::channel();
+        let (send_error, errors) = mpsc::sync_channel(1);
         let device_lost = send_error.clone();
         device.set_device_lost_callback(move |reason, message| {
-            let _ = device_lost.send(format!("device lost ({reason:?}): {message}"));
+            let _ = device_lost.try_send(format!("device lost ({reason:?}): {message}"));
         });
         device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
-            let _ = send_error.send(error.to_string());
+            let _ = send_error.try_send(error.to_string());
         }));
         let picture = Picture::new(&device, format, config.format);
         let mut presenter = Self {
@@ -161,7 +161,7 @@ impl Presenter {
             });
             if self.have_frame {
                 let size = output.texture.size();
-                let (x, y, width, height) = aspect_fit(self.format, size.width, size.height);
+                let (x, y, width, height) = aspect_fit(self.format, size.width, size.height)?;
                 pass.set_viewport(x as f32, y as f32, width as f32, height as f32, 0.0, 1.0);
                 pass.set_scissor_rect(x, y, width, height);
                 self.picture.draw(&mut pass);
@@ -239,19 +239,38 @@ fn check_size(width: u32, height: u32, maximum: u32) -> Result<()> {
     Ok(())
 }
 
-fn aspect_fit(format: VideoFormat, width: u32, height: u32) -> (u32, u32, u32, u32) {
-    let width_for_height = u64::from(height) * u64::from(format.width) / u64::from(format.height);
+fn aspect_fit(format: VideoFormat, width: u32, height: u32) -> Result<(u32, u32, u32, u32)> {
+    let invalid = || Error::InvalidData("invalid wgpu aspect-fit dimensions".into());
+    if width == 0 || height == 0 || format.width == 0 || format.height == 0 {
+        return Err(invalid());
+    }
+    let width_for_height = u64::from(height)
+        .checked_mul(u64::from(format.width))
+        .and_then(|value| value.checked_div(u64::from(format.height)))
+        .ok_or_else(invalid)?;
     let (image_width, image_height) = if width_for_height <= u64::from(width) {
-        ((width_for_height as u32).max(1), height)
+        (
+            u32::try_from(width_for_height)
+                .map_err(|_| invalid())?
+                .max(1),
+            height,
+        )
     } else {
-        let height_for_width =
-            u64::from(width) * u64::from(format.height) / u64::from(format.width);
-        (width, (height_for_width as u32).max(1))
+        let height_for_width = u64::from(width)
+            .checked_mul(u64::from(format.height))
+            .and_then(|value| value.checked_div(u64::from(format.width)))
+            .ok_or_else(invalid)?;
+        (
+            width,
+            u32::try_from(height_for_width)
+                .map_err(|_| invalid())?
+                .max(1),
+        )
     };
-    (
-        (width - image_width) / 2,
-        (height - image_height) / 2,
+    Ok((
+        width.checked_sub(image_width).ok_or_else(invalid)? / 2,
+        height.checked_sub(image_height).ok_or_else(invalid)? / 2,
         image_width,
         image_height,
-    )
+    ))
 }

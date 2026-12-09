@@ -294,6 +294,17 @@ fn vulkan_window_pixels_and_playback_lifecycle() {
             || renderer.pump().unwrap(),
             packed,
         );
+        assert!(matches!(
+            renderer.resize(u32::MAX, u32::MAX),
+            Err(Error::Unsupported(_))
+        ));
+        // Rejected direct resize must leave the old surface usable.
+        renderer.present(&picture).unwrap();
+        desktop.expect_pixels(
+            "direct oversize resize is failure-atomic",
+            || renderer.pump().unwrap(),
+            packed,
+        );
         // Suppressed acquisition must keep the newest CPU picture, not upload
         // repeatedly into an unsubmitted wgpu queue.
         renderer.resize(0, 0).unwrap();
@@ -336,6 +347,38 @@ fn vulkan_window_pixels_and_playback_lifecycle() {
             |_, _| [0; 3],
         );
     }
+    let mut tall = frame(format(
+        PixelFormat::Rgba8,
+        ColorMatrix::Bt709,
+        ColorRange::Full,
+    ));
+    tall.format.width = 1;
+    tall.format.height = 3;
+    tall.data = VideoData::Cpu(vec![plane(1, 3, 4, |_, _| vec![35, 60, 90, 255])]);
+    let mut renderer = VideoFactory::new(Arc::clone(&desktop.window), 150, 90)
+        .create(&tall.format)
+        .unwrap();
+    renderer.present(&tall).unwrap();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        desktop.pump();
+        renderer.pump().unwrap();
+        let pixels = desktop.capture();
+        let center = ((45 * 150 + 75) * 3) as usize;
+        let left = ((45 * 150 + 1) * 3) as usize;
+        let right = ((45 * 150 + 148) * 3) as usize;
+        if pixels[center..center + 3] == [35, 60, 90]
+            && pixels[left..left + 3] == [0; 3]
+            && pixels[right..right + 3] == [0; 3]
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "fit-to-height/pillarbox readback failed"
+        );
+    }
+    drop(renderer);
     player_lifecycle(&mut desktop);
     deferred_player_eof(&mut desktop);
 }
@@ -448,9 +491,18 @@ fn player_lifecycle(desktop: &mut Desktop) {
     // Reopen proves resources were released at EOF.
     player.open(&fixture.0).unwrap();
     assert!(player.poll().unwrap().video_presented);
+    assert!(matches!(
+        player.resize(u32::MAX, u32::MAX),
+        Err(Error::Unsupported(_))
+    ));
+    assert_eq!(player.state(), PlaybackState::Failed);
+    // Player intentionally treats every delegated output error as terminal;
+    // a fresh open reconstructs the renderer with the original valid size.
+    player.open(&fixture.0).unwrap();
+    assert!(player.poll().unwrap().video_presented);
     player.close().unwrap();
     assert_eq!(player.state(), PlaybackState::Closed);
-    eprintln!("Player pause/resize/seek/flush/EOF/reopen passed");
+    eprintln!("Player pause/resize/seek/flush/EOF/reopen and resize rejection passed");
 }
 
 fn deferred_player_eof(desktop: &mut Desktop) {
