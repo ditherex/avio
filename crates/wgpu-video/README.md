@@ -52,6 +52,26 @@ verified red pixels in padded NV12, RGBA8, and BGRA8 uploads. A probe sent 48
 readback confirmed the newest frame appeared. The runs emitted no validation
 diagnostics. Physical GPUs and native Wayland remain unverified.
 
+## Automated regression coverage
+
+On Debian/Ubuntu, install `xvfb xauth libxkbcommon-x11-0 mesa-vulkan-drivers
+vulkan-tools imagemagick`, then run from the workspace root:
+
+```sh
+bash scripts/test-wgpu-x11.sh
+```
+
+The Linux CI job runs this strict feature-enabled path. It selects Lavapipe,
+verifies the software Vulkan device, creates real X11 surfaces and compares
+window pixels with an independent RGB reference. Missing display, driver or
+capture tools fail instead of counting as a successful test. Coverage includes
+padded odd-sized YUV420p/NV12 at all three matrices and both ranges, RGBA/BGRA,
+latest deferred frame recovery, flush, paused resize, seek, final-frame drain,
+EOF/reopen, registry fallback with an invalid ICD, and the graphical example.
+Portable player tests separately inject deferred completion and terminal errors.
+This is software Vulkan coverage, not physical-GPU, native Wayland or injected
+device/surface-loss validation.
+
 ## References and licenses
 
 The [pinned wgpu DXGI helper](../../refs/REFS.md) informed the separation
