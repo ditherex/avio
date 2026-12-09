@@ -52,6 +52,22 @@ The audio example defaults to the included PCM WAV. Both video examples default 
 
 Rust hosts can register `playback::d3d12::VideoFactory` through `PlayerBuilder::headless().registry()` to select D3D12 explicitly. The adapter presents CPU-visible SDR frames in a resizable window. See the [D3D12 adapter notes](crates/windows-d3d12/README.md) for format, ownership, and validation details.
 
+## Interactive Windows D3D11 player
+
+The standalone [`windows_player`](docs/WINDOWS_PLAYER.md) example has native
+Open/Reload/Play/Mute/Fullscreen/Quit menu controls, keyboard and mouse input,
+WASAPI sound, and a window that stays open after EOF or an unsupported file.
+Start it with a native file picker or pass a Unicode path:
+
+```powershell
+cargo run --locked -p playback --example windows_player
+cargo run --locked -p playback --example windows_player -- 'C:\Videos\clip.mp4'
+cargo run --locked -p playback --example windows_player -- --warp
+```
+
+This is an interactive host example, not additional codec support or a claim
+of libmpv/libvlc API parity. See the guide for supported formats and validation.
+
 ## Linux OpenGL ES example
 
 Run `cargo run --locked -p playback --example gles` from the repository root with an X11 `DISPLAY` set. The example registers the `gles` renderer and opens the included Y4M fixture in a resizable window. Pass `-- FILE` to play another Y4M file. See the [OpenGL ES adapter notes](crates/linux-gl/README.md).

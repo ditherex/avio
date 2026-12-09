@@ -1319,6 +1319,7 @@ dependencies = [
  "system-reader",
  "windows-d3d12",
  "windows-output",
+ "windows-surface",
 ]
 
 [[package]]
