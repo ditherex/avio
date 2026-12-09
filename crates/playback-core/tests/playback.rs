@@ -869,6 +869,7 @@ fn audio_device_plays_frames_after_backward_seek() -> Result<()> {
 
 #[derive(Default)]
 struct DeferredState {
+    fail_flush: bool,
     pending: bool,
     ready: bool,
     fail: bool,
@@ -921,6 +922,9 @@ impl Renderer for DeferredScreen {
         let mut state = self.0.lock().unwrap();
         state.pending = false;
         state.flushes += 1;
+        if state.fail_flush {
+            return Err(Error::Backend("surface lost during flush".into()));
+        }
         Ok(())
     }
 }
@@ -984,5 +988,27 @@ fn seek_cancels_deferred_completion_and_errors_release_session() -> Result<()> {
     state.lock().unwrap().fail = true;
     assert!(matches!(player.poll(), Err(Error::Backend(_))));
     assert_eq!(player.state(), PlaybackState::Failed);
+    Ok(())
+}
+
+#[test]
+fn failed_replacement_cleanup_releases_old_session_and_allows_retry() -> Result<()> {
+    let (mut player, _, state) = deferred_player()?;
+    player.poll()?;
+    assert_eq!(Arc::strong_count(&state), 3); // Host, factory, active renderer.
+    state.lock().unwrap().fail_flush = true;
+    assert!(matches!(
+        player.open("fake.timeline"),
+        Err(Error::Backend(_))
+    ));
+    assert_eq!(player.state(), PlaybackState::Closed);
+    assert!(player.selected().is_none());
+    assert_eq!(player.position(), Duration::ZERO);
+    assert_eq!(Arc::strong_count(&state), 2); // Old renderer was dropped on error.
+    // The failed flush does not recur: no old output remains to clean up.
+    player.open("fake.timeline")?;
+    assert_eq!(player.state(), PlaybackState::Playing);
+    state.lock().unwrap().fail_flush = false;
+    player.close()?;
     Ok(())
 }

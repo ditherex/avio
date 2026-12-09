@@ -34,7 +34,7 @@ where
     ///
     /// Keep the native window and its display valid until the player releases
     /// the renderer. Use a single active renderer per window and forward
-    /// size changes (including zero while minimized) with [playback_core::Player::resize].
+    /// nonzero size changes with [playback_core::Player::resize].
     pub fn new(window: Arc<W>, width: u32, height: u32) -> Self {
         Self {
             window,

@@ -5,7 +5,7 @@ This optional Rust adapter uses wgpu's Vulkan backend on Linux. Enable the
 height)` with the playback registry. Supply an `Arc` to a window that
 implements the raw display and window handle traits. The dimensions are in
 physical pixels. Keep the host window and display valid during playback and
-forward size changes (including zero while minimized) to `Player::resize`. This lets the renderer redraw
+forward nonzero size changes to `Player::resize`. This lets the renderer redraw
 its last frame while paused. The factory creates a device and surface for each
 session. Device loss or a surface loss detected during texture acquisition
 requires reopening playback. Surface loss during presentation is reported
@@ -25,6 +25,13 @@ reported by `PollOutcome::video_presented` only after platform submission, not
 display scanout. Continue polling and restore the surface, or explicitly close
 or seek to cancel pending work. No compatible Vulkan adapter is `Unsupported`,
 so the registry can select another registered renderer.
+
+`Player::resize` accepts nonzero sizes; forward the restored size after
+minimization. A zero initial factory size or direct renderer resize suppresses
+drawing until a nonzero size is supplied. If `Player::close` fails while
+flushing a lost output, it still releases the old session and leaves the
+player `Closed`. Likewise a replacement `open` reports that cleanup error
+without opening the next input; handle it and call `open` again to retry.
 
 ## Run the X11 example
 

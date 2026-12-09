@@ -104,6 +104,10 @@ impl Player {
     }
 
     /// Closes the previous session, negotiates components, and starts playback.
+    ///
+    /// If closing an old output fails, its session is still released and the
+    /// player is [PlaybackState::Closed]. The new input is not opened in that
+    /// call; the host can handle the error and call `open` again to retry.
     pub fn open(&mut self, path: impl AsRef<Path>) -> Result<MediaInfo> {
         self.close()?;
         let result = self
@@ -220,6 +224,10 @@ impl Player {
     }
 
     /// Releases the active input and outputs.
+    ///
+    /// Even if an output's pause or flush fails, the session is released, the
+    /// selection and position are cleared, and the player is [PlaybackState::Closed].
+    /// An error reports failed output cleanup, not a retained active session.
     pub fn close(&mut self) -> Result<()> {
         let session = self.session.take();
         self.state = PlaybackState::Closed;
