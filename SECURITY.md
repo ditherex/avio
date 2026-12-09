@@ -10,10 +10,9 @@ only. Earlier branches and the archived prototype are not supported.
 Please do not open a public issue, pull request, or discussion for a security
 problem.
 
-Report it privately through GitHub's private vulnerability reporting for this
-repository: open the **Security** tab and choose **Report a vulnerability**. If
-that option is not visible, contact the maintainer through the email address on
-the maintainer's GitHub profile and ask for a private channel.
+Report it privately by contacting the maintainer through the email address on the
+maintainer's GitHub profile, and ask for a private channel. Do not use a public
+issue for it.
 
 Include, where you can:
 

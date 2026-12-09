@@ -34,7 +34,9 @@ platform.
 A source provides a seekable byte stream or an OS resource. A demuxer produces
 timestamped packets with track IDs and format descriptors. Decoders turn packets
 into owned audio blocks or video frames. Filters and encoders are extension
-points in the registry for transforming items and exporting them. An audio sink
+points in the registry for transforming items and exporting them. A session does
+not probe or run them. A host creates and invokes them explicitly through the
+registry. An audio sink
 consumes interleaved samples and reports the frames it has played. A renderer
 presents the most recent due frame.
 
@@ -49,7 +51,8 @@ resource controls its device identity, synchronization and release.
 Each component registers in process through safe Rust traits. A session probes
 the capabilities of the registered factories, orders the eligible ones by
 priority with a stable identifier as the tie-breaker, and reports the components
-it selected. A plugin can supply several components. A platform reader that
+it selected. Standalone filters and encoders are outside this selection. A plugin
+can supply several components. A platform reader that
 configures OS demuxing and decoding together must expose its supported input and
 output combinations during negotiation.
 
