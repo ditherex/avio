@@ -90,6 +90,61 @@
 #define MEDIA_STATE_FAILED 4
 
 /*
+ media_next_event found no queued event.
+ */
+#define MEDIA_EVENT_NONE 0
+
+/*
+ An input was opened; query media_get_media_info for its tracks.
+ */
+#define MEDIA_EVENT_FILE_LOADED 1
+
+/*
+ The playback state changed to the event's state.
+ */
+#define MEDIA_EVENT_STATE_CHANGED 2
+
+/*
+ A seek completed at the event's position.
+ */
+#define MEDIA_EVENT_SEEK_COMPLETED 3
+
+/*
+ The input and outputs drained; the state becomes MEDIA_STATE_ENDED.
+ */
+#define MEDIA_EVENT_END_OF_FILE 4
+
+/*
+ An operation failed with the event's error code. media_last_error has its message.
+ */
+#define MEDIA_EVENT_ERROR 5
+
+/*
+ No video track.
+ */
+#define MEDIA_PIXEL_FORMAT_NONE 0
+
+/*
+ Planar 8-bit Y, U, V with 4:2:0 chroma.
+ */
+#define MEDIA_PIXEL_FORMAT_YUV420P 1
+
+/*
+ 8-bit Y plane and interleaved UV plane with 4:2:0 chroma.
+ */
+#define MEDIA_PIXEL_FORMAT_NV12 2
+
+/*
+ Packed 8-bit RGBA.
+ */
+#define MEDIA_PIXEL_FORMAT_RGBA8 3
+
+/*
+ Packed 8-bit BGRA.
+ */
+#define MEDIA_PIXEL_FORMAT_BGRA8 4
+
+/*
  Opaque owning player handle. Access it only on the thread that created it.
  */
 typedef struct media_player media_player;
@@ -115,6 +170,70 @@ typedef struct media_poll_result {
    */
   uint8_t audio_ready;
 } media_poll_result;
+
+/*
+ Selected tracks and duration copied out by media_get_media_info.
+ */
+typedef struct media_info {
+  /*
+   One if a video track is selected.
+   */
+  uint8_t has_video;
+  /*
+   Decoded video width in pixels, or zero.
+   */
+  uint32_t video_width;
+  /*
+   Decoded video height in pixels, or zero.
+   */
+  uint32_t video_height;
+  /*
+   One of the MEDIA_PIXEL_FORMAT constants.
+   */
+  int32_t video_pixel_format;
+  /*
+   One if an audio track is selected.
+   */
+  uint8_t has_audio;
+  /*
+   Decoded audio sample rate in hertz, or zero.
+   */
+  uint32_t audio_sample_rate;
+  /*
+   Decoded interleaved audio channels, or zero.
+   */
+  uint16_t audio_channels;
+  /*
+   One if the input reports a duration.
+   */
+  uint8_t has_duration;
+  /*
+   Presentation duration in microseconds, or zero when unknown.
+   */
+  uint64_t duration_us;
+} media_info;
+
+/*
+ A player notification copied out by media_next_event.
+ */
+typedef struct media_event {
+  /*
+   One of the MEDIA_EVENT constants.
+   */
+  int32_t kind;
+  /*
+   The new MEDIA_STATE for MEDIA_EVENT_STATE_CHANGED, otherwise the state after the event.
+   */
+  int32_t state;
+  /*
+   The MEDIA_ERROR code for MEDIA_EVENT_ERROR, otherwise MEDIA_OK.
+   */
+  int32_t error;
+  /*
+   The seek target in microseconds for MEDIA_EVENT_SEEK_COMPLETED, otherwise zero.
+   */
+  uint64_t position_us;
+} media_event;
 
 #ifdef __cplusplus
 extern "C" {
@@ -209,6 +328,121 @@ int32_t media_resize(struct media_player *player, uint32_t width, uint32_t heigh
  A non-null player is a live, exclusively accessed handle on its creating thread.
  */
 int32_t media_close(struct media_player *player);
+
+/*
+ Sets the linear output gain in 0..=1 without changing mute. The value is kept across opens.
+
+ # Safety
+
+ A non-null player is a live, exclusively accessed handle on its creating thread.
+ */
+int32_t media_set_volume(struct media_player *player, float volume);
+
+/*
+ Copies the linear output gain to out_volume.
+
+ # Safety
+
+ A non-null player is a live, exclusively accessed handle on its creating thread.
+ A non-null out_volume points to aligned, writable storage independent of player.
+ */
+int32_t media_get_volume(struct media_player *player, float *out_volume);
+
+/*
+ Silences (true) or restores (false) newly submitted audio. The value is kept across opens.
+
+ # Safety
+
+ A non-null player is a live, exclusively accessed handle on its creating thread.
+ */
+int32_t media_set_muted(struct media_player *player, bool muted);
+
+/*
+ Copies the mute flag to out_muted.
+
+ # Safety
+
+ A non-null player is a live, exclusively accessed handle on its creating thread.
+ A non-null out_muted points to aligned, writable storage independent of player.
+ */
+int32_t media_get_muted(struct media_player *player, bool *out_muted);
+
+/*
+ Sets the playback rate in 0.25..=4 while keeping the position. The rate is kept
+ across opens. With an audio device, the pitch follows the rate.
+
+ # Safety
+
+ A non-null player is a live, exclusively accessed handle on its creating thread.
+ */
+int32_t media_set_speed(struct media_player *player, double speed);
+
+/*
+ Copies the playback rate to out_speed.
+
+ # Safety
+
+ A non-null player is a live, exclusively accessed handle on its creating thread.
+ A non-null out_speed points to aligned, writable storage independent of player.
+ */
+int32_t media_get_speed(struct media_player *player, double *out_speed);
+
+/*
+ Copies the current MEDIA_STATE to out_state.
+
+ # Safety
+
+ A non-null player is a live, exclusively accessed handle on its creating thread.
+ A non-null out_state points to aligned, writable storage independent of player.
+ */
+int32_t media_get_state(struct media_player *player, int32_t *out_state);
+
+/*
+ Copies the position sampled by the latest operation, in microseconds, to out_position_us.
+
+ # Safety
+
+ A non-null player is a live, exclusively accessed handle on its creating thread.
+ A non-null out_position_us points to aligned, writable storage independent of player.
+ */
+int32_t media_get_position(struct media_player *player, uint64_t *out_position_us);
+
+/*
+ Copies the presentation duration in microseconds to out_duration_us.
+ Returns MEDIA_ERROR_STATE when no media is loaded and MEDIA_ERROR_UNSUPPORTED
+ when the input reports no duration; both leave the output untouched.
+ Media information stays available after the end or a failure until media_close.
+
+ # Safety
+
+ A non-null player is a live, exclusively accessed handle on its creating thread.
+ A non-null out_duration_us points to aligned, writable storage independent of player.
+ */
+int32_t media_get_duration(struct media_player *player, uint64_t *out_duration_us);
+
+/*
+ Copies the selected video and audio track formats and the duration to out_info.
+ Returns MEDIA_ERROR_STATE, leaving the output untouched, when no media is loaded.
+
+ # Safety
+
+ A non-null player is a live, exclusively accessed handle on its creating thread.
+ A non-null out_info points to aligned, writable storage independent of player.
+ */
+int32_t media_get_media_info(struct media_player *player, struct media_info *out_info);
+
+/*
+ Removes the oldest queued player event and copies it to out_event. An empty
+ queue writes MEDIA_EVENT_NONE. The queue keeps the 64 newest events. For
+ MEDIA_EVENT_ERROR, media_last_error returns the event's message until the
+ next call on this player.
+
+ # Safety
+
+ A non-null player is a live, exclusively accessed handle on its creating thread.
+ A non-null out_event points to aligned, writable storage independent of player.
+ */
+int32_t media_next_event(struct media_player *player, struct media_event *out_event);
 
 /*
  Returns the size in bytes of the latest error message, including its terminating NUL.

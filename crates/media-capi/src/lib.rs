@@ -1,7 +1,11 @@
 //! Original C ABI for the playback engine. Each player belongs to its creating thread.
+//!
+//! Decoding runs on a per-session worker thread inside the library; every call
+//! below still happens on the creating thread. Hosts drain player events with
+//! media_next_event after media_poll or any other call.
 #![deny(missing_docs, unsafe_op_in_unsafe_fn)]
 
-use playback_core::{Error, PlaybackState, Player, Registry};
+use playback_core::{Error, ErrorKind, PixelFormat, PlaybackState, Player, PlayerEvent, Registry};
 use std::ffi::{CStr, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
@@ -43,6 +47,30 @@ pub const MEDIA_STATE_ENDED: i32 = 3;
 /// Playback failed.
 pub const MEDIA_STATE_FAILED: i32 = 4;
 
+/// media_next_event found no queued event.
+pub const MEDIA_EVENT_NONE: i32 = 0;
+/// An input was opened; query media_get_media_info for its tracks.
+pub const MEDIA_EVENT_FILE_LOADED: i32 = 1;
+/// The playback state changed to the event's state.
+pub const MEDIA_EVENT_STATE_CHANGED: i32 = 2;
+/// A seek completed at the event's position.
+pub const MEDIA_EVENT_SEEK_COMPLETED: i32 = 3;
+/// The input and outputs drained; the state becomes MEDIA_STATE_ENDED.
+pub const MEDIA_EVENT_END_OF_FILE: i32 = 4;
+/// An operation failed with the event's error code. media_last_error has its message.
+pub const MEDIA_EVENT_ERROR: i32 = 5;
+
+/// No video track.
+pub const MEDIA_PIXEL_FORMAT_NONE: i32 = 0;
+/// Planar 8-bit Y, U, V with 4:2:0 chroma.
+pub const MEDIA_PIXEL_FORMAT_YUV420P: i32 = 1;
+/// 8-bit Y plane and interleaved UV plane with 4:2:0 chroma.
+pub const MEDIA_PIXEL_FORMAT_NV12: i32 = 2;
+/// Packed 8-bit RGBA.
+pub const MEDIA_PIXEL_FORMAT_RGBA8: i32 = 3;
+/// Packed 8-bit BGRA.
+pub const MEDIA_PIXEL_FORMAT_BGRA8: i32 = 4;
+
 /// Opaque owning player handle. Access it only on the thread that created it.
 pub struct MediaPlayer {
     player: Player,
@@ -63,6 +91,42 @@ pub struct MediaPollResult {
     pub audio_ready: u8,
 }
 
+/// A player notification copied out by media_next_event.
+#[repr(C)]
+pub struct MediaEvent {
+    /// One of the MEDIA_EVENT constants.
+    pub kind: i32,
+    /// The new MEDIA_STATE for MEDIA_EVENT_STATE_CHANGED, otherwise the state after the event.
+    pub state: i32,
+    /// The MEDIA_ERROR code for MEDIA_EVENT_ERROR, otherwise MEDIA_OK.
+    pub error: i32,
+    /// The seek target in microseconds for MEDIA_EVENT_SEEK_COMPLETED, otherwise zero.
+    pub position_us: u64,
+}
+
+/// Selected tracks and duration copied out by media_get_media_info.
+#[repr(C)]
+pub struct MediaInformation {
+    /// One if a video track is selected.
+    pub has_video: u8,
+    /// Decoded video width in pixels, or zero.
+    pub video_width: u32,
+    /// Decoded video height in pixels, or zero.
+    pub video_height: u32,
+    /// One of the MEDIA_PIXEL_FORMAT constants.
+    pub video_pixel_format: i32,
+    /// One if an audio track is selected.
+    pub has_audio: u8,
+    /// Decoded audio sample rate in hertz, or zero.
+    pub audio_sample_rate: u32,
+    /// Decoded interleaved audio channels, or zero.
+    pub audio_channels: u16,
+    /// One if the input reports a duration.
+    pub has_duration: u8,
+    /// Presentation duration in microseconds, or zero when unknown.
+    pub duration_us: u64,
+}
+
 enum Failure {
     Argument(&'static str),
     Playback(Error),
@@ -78,11 +142,7 @@ impl Failure {
     fn code(&self) -> i32 {
         match self {
             Self::Argument(_) => MEDIA_ERROR_ARGUMENT,
-            Self::Playback(Error::Io(_)) => MEDIA_ERROR_IO,
-            Self::Playback(Error::Unsupported(_)) => MEDIA_ERROR_UNSUPPORTED,
-            Self::Playback(Error::InvalidData(_)) => MEDIA_ERROR_DATA,
-            Self::Playback(Error::InvalidState(_)) => MEDIA_ERROR_STATE,
-            Self::Playback(Error::Backend(_)) => MEDIA_ERROR_BACKEND,
+            Self::Playback(error) => error_code(error.kind()),
         }
     }
 
@@ -92,6 +152,30 @@ impl Failure {
             Self::Playback(error) => error.to_string(),
         }
     }
+}
+
+fn error_code(kind: ErrorKind) -> i32 {
+    match kind {
+        ErrorKind::Io => MEDIA_ERROR_IO,
+        ErrorKind::Unsupported => MEDIA_ERROR_UNSUPPORTED,
+        ErrorKind::InvalidData => MEDIA_ERROR_DATA,
+        ErrorKind::InvalidState => MEDIA_ERROR_STATE,
+        ErrorKind::Backend => MEDIA_ERROR_BACKEND,
+    }
+}
+
+fn state_code(state: PlaybackState) -> i32 {
+    match state {
+        PlaybackState::Closed => MEDIA_STATE_CLOSED,
+        PlaybackState::Playing => MEDIA_STATE_PLAYING,
+        PlaybackState::Paused => MEDIA_STATE_PAUSED,
+        PlaybackState::Ended => MEDIA_STATE_ENDED,
+        PlaybackState::Failed => MEDIA_STATE_FAILED,
+    }
+}
+
+fn micros(duration: Duration) -> u64 {
+    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }
 
 fn boundary<T>(operation: impl FnOnce() -> T) -> Result<T, ()> {
@@ -284,16 +368,9 @@ pub unsafe extern "C" fn media_poll(
             return Err(Failure::Argument("Poll result pointer is null"));
         }
         let outcome = player.poll()?;
-        let state = match outcome.state {
-            PlaybackState::Closed => MEDIA_STATE_CLOSED,
-            PlaybackState::Playing => MEDIA_STATE_PLAYING,
-            PlaybackState::Paused => MEDIA_STATE_PAUSED,
-            PlaybackState::Ended => MEDIA_STATE_ENDED,
-            PlaybackState::Failed => MEDIA_STATE_FAILED,
-        };
         let result = MediaPollResult {
-            state,
-            position_us: u64::try_from(outcome.position.as_micros()).unwrap_or(u64::MAX),
+            state: state_code(outcome.state),
+            position_us: micros(outcome.position),
             video_ready: u8::from(outcome.video_presented || outcome.video.is_some()),
             audio_ready: u8::from(outcome.audio.is_some()),
         };
@@ -363,6 +440,286 @@ pub unsafe extern "C" fn media_resize(player: *mut MediaPlayer, width: u32, heig
 pub unsafe extern "C" fn media_close(player: *mut MediaPlayer) -> i32 {
     // SAFETY: The caller provides exclusive access to the live handle or null.
     run(unsafe { player.as_mut() }, |player| Ok(player.close()?))
+}
+
+/// Sets the linear output gain in 0..=1 without changing mute. The value is kept across opens.
+///
+/// # Safety
+///
+/// A non-null player is a live, exclusively accessed handle on its creating thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn media_set_volume(player: *mut MediaPlayer, volume: f32) -> i32 {
+    // SAFETY: The caller provides exclusive access to the live handle or null.
+    run(unsafe { player.as_mut() }, |player| {
+        Ok(player.set_volume(volume)?)
+    })
+}
+
+/// Copies the linear output gain to out_volume.
+///
+/// # Safety
+///
+/// A non-null player is a live, exclusively accessed handle on its creating thread.
+/// A non-null out_volume points to aligned, writable storage independent of player.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn media_get_volume(player: *mut MediaPlayer, out_volume: *mut f32) -> i32 {
+    // SAFETY: The caller provides exclusive access to the live handle or null.
+    run(unsafe { player.as_mut() }, |player| {
+        if out_volume.is_null() {
+            return Err(Failure::Argument("Volume pointer is null"));
+        }
+        // SAFETY: The caller provides writable output storage independent of the player.
+        unsafe { out_volume.write(player.volume()) };
+        Ok(())
+    })
+}
+
+/// Silences (true) or restores (false) newly submitted audio. The value is kept across opens.
+///
+/// # Safety
+///
+/// A non-null player is a live, exclusively accessed handle on its creating thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn media_set_muted(player: *mut MediaPlayer, muted: bool) -> i32 {
+    // SAFETY: The caller provides exclusive access to the live handle or null.
+    run(unsafe { player.as_mut() }, |player| {
+        player.set_muted(muted);
+        Ok(())
+    })
+}
+
+/// Copies the mute flag to out_muted.
+///
+/// # Safety
+///
+/// A non-null player is a live, exclusively accessed handle on its creating thread.
+/// A non-null out_muted points to aligned, writable storage independent of player.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn media_get_muted(player: *mut MediaPlayer, out_muted: *mut bool) -> i32 {
+    // SAFETY: The caller provides exclusive access to the live handle or null.
+    run(unsafe { player.as_mut() }, |player| {
+        if out_muted.is_null() {
+            return Err(Failure::Argument("Muted pointer is null"));
+        }
+        // SAFETY: The caller provides writable output storage independent of the player.
+        unsafe { out_muted.write(player.muted()) };
+        Ok(())
+    })
+}
+
+/// Sets the playback rate in 0.25..=4 while keeping the position. The rate is kept
+/// across opens. With an audio device, the pitch follows the rate.
+///
+/// # Safety
+///
+/// A non-null player is a live, exclusively accessed handle on its creating thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn media_set_speed(player: *mut MediaPlayer, speed: f64) -> i32 {
+    // SAFETY: The caller provides exclusive access to the live handle or null.
+    run(unsafe { player.as_mut() }, |player| {
+        Ok(player.set_speed(speed)?)
+    })
+}
+
+/// Copies the playback rate to out_speed.
+///
+/// # Safety
+///
+/// A non-null player is a live, exclusively accessed handle on its creating thread.
+/// A non-null out_speed points to aligned, writable storage independent of player.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn media_get_speed(player: *mut MediaPlayer, out_speed: *mut f64) -> i32 {
+    // SAFETY: The caller provides exclusive access to the live handle or null.
+    run(unsafe { player.as_mut() }, |player| {
+        if out_speed.is_null() {
+            return Err(Failure::Argument("Speed pointer is null"));
+        }
+        // SAFETY: The caller provides writable output storage independent of the player.
+        unsafe { out_speed.write(player.speed()) };
+        Ok(())
+    })
+}
+
+/// Copies the current MEDIA_STATE to out_state.
+///
+/// # Safety
+///
+/// A non-null player is a live, exclusively accessed handle on its creating thread.
+/// A non-null out_state points to aligned, writable storage independent of player.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn media_get_state(player: *mut MediaPlayer, out_state: *mut i32) -> i32 {
+    // SAFETY: The caller provides exclusive access to the live handle or null.
+    run(unsafe { player.as_mut() }, |player| {
+        if out_state.is_null() {
+            return Err(Failure::Argument("State pointer is null"));
+        }
+        // SAFETY: The caller provides writable output storage independent of the player.
+        unsafe { out_state.write(state_code(player.state())) };
+        Ok(())
+    })
+}
+
+/// Copies the position sampled by the latest operation, in microseconds, to out_position_us.
+///
+/// # Safety
+///
+/// A non-null player is a live, exclusively accessed handle on its creating thread.
+/// A non-null out_position_us points to aligned, writable storage independent of player.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn media_get_position(
+    player: *mut MediaPlayer,
+    out_position_us: *mut u64,
+) -> i32 {
+    // SAFETY: The caller provides exclusive access to the live handle or null.
+    run(unsafe { player.as_mut() }, |player| {
+        if out_position_us.is_null() {
+            return Err(Failure::Argument("Position pointer is null"));
+        }
+        // SAFETY: The caller provides writable output storage independent of the player.
+        unsafe { out_position_us.write(micros(player.position())) };
+        Ok(())
+    })
+}
+
+/// Copies the presentation duration in microseconds to out_duration_us.
+/// Returns MEDIA_ERROR_STATE when no media is loaded and MEDIA_ERROR_UNSUPPORTED
+/// when the input reports no duration; both leave the output untouched.
+/// Media information stays available after the end or a failure until media_close.
+///
+/// # Safety
+///
+/// A non-null player is a live, exclusively accessed handle on its creating thread.
+/// A non-null out_duration_us points to aligned, writable storage independent of player.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn media_get_duration(
+    player: *mut MediaPlayer,
+    out_duration_us: *mut u64,
+) -> i32 {
+    // SAFETY: The caller provides exclusive access to the live handle or null.
+    run(unsafe { player.as_mut() }, |player| {
+        if out_duration_us.is_null() {
+            return Err(Failure::Argument("Duration pointer is null"));
+        }
+        let info = player
+            .media_info()
+            .ok_or_else(|| Error::InvalidState("no media is loaded".into()))?;
+        let duration = info
+            .duration
+            .ok_or_else(|| Error::Unsupported("the input reports no duration".into()))?;
+        // SAFETY: The caller provides writable output storage independent of the player.
+        unsafe { out_duration_us.write(micros(duration)) };
+        Ok(())
+    })
+}
+
+/// Copies the selected video and audio track formats and the duration to out_info.
+/// Returns MEDIA_ERROR_STATE, leaving the output untouched, when no media is loaded.
+///
+/// # Safety
+///
+/// A non-null player is a live, exclusively accessed handle on its creating thread.
+/// A non-null out_info points to aligned, writable storage independent of player.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn media_get_media_info(
+    player: *mut MediaPlayer,
+    out_info: *mut MediaInformation,
+) -> i32 {
+    // SAFETY: The caller provides exclusive access to the live handle or null.
+    run(unsafe { player.as_mut() }, |player| {
+        if out_info.is_null() {
+            return Err(Failure::Argument("Media information pointer is null"));
+        }
+        let info = player
+            .media_info()
+            .ok_or_else(|| Error::InvalidState("no media is loaded".into()))?;
+        let video = info.video;
+        let audio = info.audio;
+        let result = MediaInformation {
+            has_video: u8::from(video.is_some()),
+            video_width: video.map_or(0, |format| format.width),
+            video_height: video.map_or(0, |format| format.height),
+            video_pixel_format: video.map_or(MEDIA_PIXEL_FORMAT_NONE, |format| {
+                match format.pixel_format {
+                    PixelFormat::Yuv420p => MEDIA_PIXEL_FORMAT_YUV420P,
+                    PixelFormat::Nv12 => MEDIA_PIXEL_FORMAT_NV12,
+                    PixelFormat::Rgba8 => MEDIA_PIXEL_FORMAT_RGBA8,
+                    PixelFormat::Bgra8 => MEDIA_PIXEL_FORMAT_BGRA8,
+                }
+            }),
+            has_audio: u8::from(audio.is_some()),
+            audio_sample_rate: audio.map_or(0, |format| format.sample_rate),
+            audio_channels: audio.map_or(0, |format| format.channels),
+            has_duration: u8::from(info.duration.is_some()),
+            duration_us: info.duration.map_or(0, micros),
+        };
+        // SAFETY: The caller provides writable output storage independent of the player.
+        unsafe { out_info.write(result) };
+        Ok(())
+    })
+}
+
+/// Removes the oldest queued player event and copies it to out_event. An empty
+/// queue writes MEDIA_EVENT_NONE. The queue keeps the 64 newest events. For
+/// MEDIA_EVENT_ERROR, media_last_error returns the event's message until the
+/// next call on this player.
+///
+/// # Safety
+///
+/// A non-null player is a live, exclusively accessed handle on its creating thread.
+/// A non-null out_event points to aligned, writable storage independent of player.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn media_next_event(
+    player: *mut MediaPlayer,
+    out_event: *mut MediaEvent,
+) -> i32 {
+    // SAFETY: The caller provides exclusive access to the live handle or null.
+    let Some(handle) = (unsafe { player.as_mut() }) else {
+        return MEDIA_ERROR_ARGUMENT;
+    };
+    let mut message = None;
+    let status = run(Some(&mut *handle), |player| {
+        if out_event.is_null() {
+            return Err(Failure::Argument("Event pointer is null"));
+        }
+        let mut event = MediaEvent {
+            kind: MEDIA_EVENT_NONE,
+            state: state_code(player.state()),
+            error: MEDIA_OK,
+            position_us: 0,
+        };
+        match player.next_event() {
+            None => {}
+            Some(PlayerEvent::FileLoaded(_)) => event.kind = MEDIA_EVENT_FILE_LOADED,
+            Some(PlayerEvent::StateChanged(state)) => {
+                event.kind = MEDIA_EVENT_STATE_CHANGED;
+                event.state = state_code(state);
+            }
+            Some(PlayerEvent::SeekCompleted(position)) => {
+                event.kind = MEDIA_EVENT_SEEK_COMPLETED;
+                event.position_us = micros(position);
+            }
+            Some(PlayerEvent::EndOfFile) => event.kind = MEDIA_EVENT_END_OF_FILE,
+            Some(PlayerEvent::Error {
+                kind,
+                message: text,
+            }) => {
+                event.kind = MEDIA_EVENT_ERROR;
+                event.error = error_code(kind);
+                message = Some(text);
+            }
+            // Events added later are delivered as no event until this ABI maps them.
+            Some(_) => {}
+        }
+        // SAFETY: The caller provides writable output storage independent of the player.
+        unsafe { out_event.write(event) };
+        Ok(())
+    });
+    if status == MEDIA_OK
+        && let Some(message) = message
+    {
+        handle.last_error = message.replace('\0', "\\0");
+    }
+    status
 }
 
 /// Returns the size in bytes of the latest error message, including its terminating NUL.

@@ -1,10 +1,12 @@
 use crate::registry::OpenedComponents;
+use crate::worker::DecodeWorker;
 use crate::{
-    AudioBlock, AudioFormat, Error, MediaFrame, MediaInfo, Registry, Result, SelectedComponents,
-    VideoData, VideoFrame,
+    AudioBlock, AudioFormat, Error, ErrorKind, MediaFrame, MediaInfo, Registry, Result,
+    SelectedComponents, VideoData, VideoFrame,
 };
 use std::{
     collections::VecDeque,
+    ops::RangeInclusive,
     path::Path,
     time::{Duration, Instant},
 };
@@ -15,6 +17,12 @@ const AUDIO_QUEUE_CAPACITY: usize = 4;
 const POLL_READ_BUDGET: usize = 32;
 const POLL_WRITE_BUDGET: usize = 32;
 const MAX_WRITE_SAMPLES: usize = 16_384;
+
+/// Maximum number of undrained [PlayerEvent]s. When full, the oldest event is discarded.
+pub const EVENT_QUEUE_CAPACITY: usize = 64;
+
+/// Accepted playback rates for [Player::set_speed].
+pub const SPEED_RANGE: RangeInclusive<f64> = 0.25..=4.0;
 
 /// A monotonic time source used for media without an active audio clock.
 pub trait Clock {
@@ -46,6 +54,31 @@ pub enum PlaybackState {
     Failed,
 }
 
+/// A notification queued by the player for the host to drain.
+///
+/// Events are queued in the order the player observed them and are drained with
+/// [Player::next_event] or [Player::drain_events]. The queue holds at most
+/// [EVENT_QUEUE_CAPACITY] events; when full, the oldest event is discarded.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum PlayerEvent {
+    /// An input was opened and its components were negotiated.
+    FileLoaded(MediaInfo),
+    /// The playback state changed.
+    StateChanged(PlaybackState),
+    /// A host seek flushed queued output and moved to this position.
+    SeekCompleted(Duration),
+    /// The input and every output drained; the state becomes [PlaybackState::Ended].
+    EndOfFile,
+    /// An operation failed. A failure of the active session also releases it.
+    Error {
+        /// The failure's category.
+        kind: ErrorKind,
+        /// Human-readable description of the failure.
+        message: String,
+    },
+}
+
 /// Progress and newly available output from a player poll.
 #[derive(Debug)]
 pub struct PollOutcome {
@@ -64,13 +97,20 @@ pub struct PollOutcome {
     pub audio: Option<AudioBlock>,
 }
 
-/// A thread-affine media playback session driven by host polling.
+/// A media playback session driven by host polling, with a background decoder.
+///
+/// Each open session decodes on its own worker thread. The reader is opened,
+/// used and released on that thread, and runs ahead of presentation through a
+/// bounded queue. Outputs stay on the creating thread: the host drives
+/// presentation by calling [Player::poll] regularly there. A poll only waits for
+/// the worker when the presentation queues need an item it has not decoded yet.
+/// Seeking discards everything decoded before the seek. Closing, reopening,
+/// reaching the end, failing and dropping the player all join the worker.
 ///
 /// The player uses the selected audio output as its master clock while PCM
-/// is playing. Otherwise it uses a monotonic clock. The host drives all I/O
-/// and presentation by calling [Player::poll] regularly on the creating thread.
-/// After draining the presentation, the player releases its components.
-/// Use [Player::open] to start a new session from [PlaybackState::Ended].
+/// is playing. Otherwise it uses a monotonic clock. After draining the
+/// presentation, the player releases its components. Use [Player::open] to
+/// start a new session from [PlaybackState::Ended].
 pub struct Player {
     registry: Registry,
     clock: Box<dyn Clock>,
@@ -78,8 +118,11 @@ pub struct Player {
     state: PlaybackState,
     position: Duration,
     selected: Option<SelectedComponents>,
+    info: Option<MediaInfo>,
     volume: f32,
     muted: bool,
+    speed: f64,
+    events: VecDeque<PlayerEvent>,
 }
 
 impl Player {
@@ -97,8 +140,11 @@ impl Player {
             state: PlaybackState::Closed,
             position: Duration::ZERO,
             selected: None,
+            info: None,
             volume: 1.0,
             muted: false,
+            speed: 1.0,
+            events: VecDeque::new(),
         }
     }
 
@@ -129,6 +175,36 @@ impl Player {
         self.muted = muted;
     }
 
+    /// Playback rate relative to the media timeline, retained across opens.
+    pub fn speed(&self) -> f64 {
+        self.speed
+    }
+
+    /// Sets the playback rate within [SPEED_RANGE] and keeps the current position.
+    ///
+    /// Rejects nonfinite or out-of-range rates without changing the session.
+    /// The wall clock and headless audio delivery scale immediately. With an
+    /// audio device, PCM is resampled (pitch follows speed), and a rate change
+    /// refills the device from the current position. An error
+    /// from that refill fails and releases the session.
+    pub fn set_speed(&mut self, speed: f64) -> Result<()> {
+        if !speed.is_finite() || !SPEED_RANGE.contains(&speed) {
+            return Err(Error::InvalidData(
+                "speed must be finite and in 0.25..=4".into(),
+            ));
+        }
+        if speed == self.speed {
+            return Ok(());
+        }
+        self.speed = speed;
+        if let Some(session) = &mut self.session {
+            let playing = self.state == PlaybackState::Playing;
+            let result = session.set_speed(speed, self.clock.now(), playing);
+            self.position = self.finish_operation(result)?;
+        }
+        Ok(())
+    }
+
     /// Returns the shared registry used for the next open.
     pub fn registry(&self) -> &Registry {
         &self.registry
@@ -136,26 +212,34 @@ impl Player {
 
     /// Closes the previous session, negotiates components, and starts playback.
     ///
-    /// If closing an old output fails, its session is still released and the
-    /// player is [PlaybackState::Closed]. The new input is not opened in that
-    /// call; the host can handle the error and call `open` again to retry.
+    /// The input is opened on the new session's decode worker thread; outputs
+    /// are created on the calling thread. If closing an old output fails, its
+    /// session is still released and the player is [PlaybackState::Closed].
+    /// The new input is not opened in that call; the host can handle the
+    /// error and call `open` again to retry.
     pub fn open(&mut self, path: impl AsRef<Path>) -> Result<MediaInfo> {
         self.close()?;
-        let result = self
-            .registry
-            .snapshot()
-            .open(path.as_ref())
-            .and_then(|components| Session::new(components, self.clock.now()));
+        let path = path.as_ref();
+        let factories = self.registry.snapshot();
+        let speed = self.speed;
+        let result =
+            DecodeWorker::spawn(factories.clone(), path.to_path_buf()).and_then(|mut worker| {
+                let components = factories.open(path, &mut |candidate| worker.open(candidate))?;
+                Session::new(components, worker, self.clock.now(), speed)
+            });
         match result {
             Ok(session) => {
                 let info = session.info;
                 self.selected = Some(session.components.selected.clone());
+                self.info = Some(info);
                 self.session = Some(session);
-                self.state = PlaybackState::Playing;
+                self.push_event(PlayerEvent::FileLoaded(info));
+                self.set_state(PlaybackState::Playing);
                 Ok(info)
             }
             Err(error) => {
-                self.state = PlaybackState::Failed;
+                self.report(&error);
+                self.set_state(PlaybackState::Failed);
                 Err(error)
             }
         }
@@ -176,7 +260,29 @@ impl Player {
         self.selected.as_ref()
     }
 
-    /// Reads more input, advances the clock, and presents the most recent due frame.
+    /// Returns the selected tracks' formats and duration for the most recently
+    /// opened input. It remains available after the end or a failure, until
+    /// [Player::close] or the next [Player::open].
+    pub fn media_info(&self) -> Option<MediaInfo> {
+        self.info
+    }
+
+    /// Returns the presentation duration when the input reports one.
+    pub fn duration(&self) -> Option<Duration> {
+        self.info.and_then(|info| info.duration)
+    }
+
+    /// Removes and returns the oldest queued event.
+    pub fn next_event(&mut self) -> Option<PlayerEvent> {
+        self.events.pop_front()
+    }
+
+    /// Removes and yields every queued event, oldest first.
+    pub fn drain_events(&mut self) -> impl Iterator<Item = PlayerEvent> + '_ {
+        self.events.drain(..)
+    }
+
+    /// Takes decoded items from the worker, advances the clock, and presents the most recent due frame.
     pub fn poll(&mut self) -> Result<PollOutcome> {
         let mut video = None;
         let mut video_presented = false;
@@ -194,7 +300,8 @@ impl Player {
             audio = progress.audio;
             if progress.ended {
                 self.session = None;
-                self.state = PlaybackState::Ended;
+                self.push_event(PlayerEvent::EndOfFile);
+                self.set_state(PlaybackState::Ended);
             }
         }
         Ok(PollOutcome {
@@ -214,7 +321,7 @@ impl Player {
         let now = self.clock.now();
         let result = self.active()?.pause(now);
         self.position = self.finish_operation(result)?;
-        self.state = PlaybackState::Paused;
+        self.set_state(PlaybackState::Paused);
         Ok(())
     }
 
@@ -226,19 +333,21 @@ impl Player {
         let now = self.clock.now();
         let result = self.active()?.resume(now);
         self.finish_operation(result)?;
-        self.state = PlaybackState::Playing;
+        self.set_state(PlaybackState::Playing);
         Ok(())
     }
 
     /// Invalidates queued output and seeks to an absolute presentation timestamp.
     ///
     /// A known presentation duration bounds the seek position. The session
-    /// preserves its running or paused state.
+    /// preserves its running or paused state. The decode worker seeks the
+    /// reader, and every item it decoded before the seek is discarded.
     pub fn seek(&mut self, position: Duration) -> Result<()> {
         let now = self.clock.now();
         let playing = self.state == PlaybackState::Playing;
         let result = self.active()?.seek(position, now, playing);
         self.position = self.finish_operation(result)?;
+        self.push_event(PlayerEvent::SeekCompleted(self.position));
         Ok(())
     }
 
@@ -263,26 +372,26 @@ impl Player {
         self.finish_operation(result)
     }
 
-    /// Releases the active input and outputs.
+    /// Releases the active input and outputs and joins the decode worker.
     ///
     /// Even if an output's pause or flush fails, the session is released, the
-    /// selection and position are cleared, and the player is [PlaybackState::Closed].
-    /// An error reports failed output cleanup, not a retained active session.
+    /// selection, media information and position are cleared, and the player is
+    /// [PlaybackState::Closed]. An error reports failed output cleanup, not a
+    /// retained active session.
     pub fn close(&mut self) -> Result<()> {
         let session = self.session.take();
-        self.state = PlaybackState::Closed;
+        self.set_state(PlaybackState::Closed);
         self.selected = None;
+        self.info = None;
         self.position = Duration::ZERO;
-        if let Some(mut session) = session {
-            if let Some(sink) = &mut session.components.sink {
-                sink.pause()?;
-                sink.flush()?;
-            }
-            if let Some(renderer) = &mut session.components.renderer {
-                renderer.flush()?;
-            }
+        let Some(mut session) = session else {
+            return Ok(());
+        };
+        let result = session.release();
+        if let Err(error) = &result {
+            self.report(error);
         }
-        Ok(())
+        result
     }
 
     fn active(&mut self) -> Result<&mut Session> {
@@ -292,11 +401,33 @@ impl Player {
     }
 
     fn finish_operation<T>(&mut self, result: Result<T>) -> Result<T> {
-        if result.is_err() {
+        if let Err(error) = &result {
             self.session = None;
-            self.state = PlaybackState::Failed;
+            self.report(error);
+            self.set_state(PlaybackState::Failed);
         }
         result
+    }
+
+    fn report(&mut self, error: &Error) {
+        self.push_event(PlayerEvent::Error {
+            kind: error.kind(),
+            message: error.to_string(),
+        });
+    }
+
+    fn set_state(&mut self, state: PlaybackState) {
+        if self.state != state {
+            self.state = state;
+            self.push_event(PlayerEvent::StateChanged(state));
+        }
+    }
+
+    fn push_event(&mut self, event: PlayerEvent) {
+        if self.events.len() == EVENT_QUEUE_CAPACITY {
+            self.events.pop_front();
+        }
+        self.events.push_back(event);
     }
 }
 
@@ -320,11 +451,16 @@ struct Progress {
     ended: bool,
 }
 
+// Fields drop in declaration order: queued frames, then outputs (releasing
+// device work), then the worker, which joins and drops the reader last.
 struct Session {
     info: MediaInfo,
     video: VecDeque<VideoFrame>,
     audio: VecDeque<PendingAudio>,
     components: OpenedComponents,
+    worker: DecodeWorker,
+    speed: f64,
+    resample_phase: f64,
     device: Option<DeviceClock>,
     origin: Duration,
     wall_origin: Duration,
@@ -338,8 +474,14 @@ struct Session {
 }
 
 impl Session {
-    fn new(mut components: OpenedComponents, now: Duration) -> Result<Self> {
-        let info = *components.input.info();
+    fn new(
+        mut components: OpenedComponents,
+        mut worker: DecodeWorker,
+        now: Duration,
+        speed: f64,
+    ) -> Result<Self> {
+        let info = components.info;
+        worker.start()?;
         let device = if let Some(sink) = &mut components.sink {
             sink.resume()?;
             Some(DeviceClock::default())
@@ -349,6 +491,9 @@ impl Session {
         Ok(Self {
             info,
             components,
+            worker,
+            speed,
+            resample_phase: 0.0,
             device,
             video: VecDeque::new(),
             audio: VecDeque::new(),
@@ -387,7 +532,7 @@ impl Session {
                 {
                     break;
                 }
-                match self.components.input.next()? {
+                match self.worker.next()? {
                     Some(frame) => self.enqueue(frame)?,
                     None => self.input_done = true,
                 }
@@ -429,6 +574,58 @@ impl Session {
             audio,
             ended,
         })
+    }
+
+    /// Flushes outputs before the session (and its worker) is dropped.
+    fn release(&mut self) -> Result<()> {
+        if let Some(sink) = &mut self.components.sink {
+            sink.pause()?;
+            sink.flush()?;
+        }
+        if let Some(renderer) = &mut self.components.renderer {
+            renderer.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Changes the rate, keeping the current position, and returns that position.
+    fn set_speed(&mut self, speed: f64, now: Duration, playing: bool) -> Result<Duration> {
+        if playing {
+            self.update_position(now)?;
+        }
+        self.speed = speed;
+        if self.device.is_some() {
+            // Queued and submitted PCM was resampled for the previous rate.
+            return self.seek(self.position, now, playing);
+        }
+        self.wall_origin = now;
+        self.wall_position = self.position;
+        Ok(self.position)
+    }
+
+    /// Linearly resamples interleaved PCM by the playback rate, keeping phase across blocks.
+    fn resample(&mut self, block: &AudioBlock) -> Vec<f32> {
+        let channels = usize::from(block.format.channels);
+        let frames = block.frames();
+        if frames == 0 {
+            return Vec::new();
+        }
+        let mut output =
+            Vec::with_capacity(((frames as f64 / self.speed).ceil() as usize + 1) * channels);
+        let mut position = self.resample_phase;
+        while position < frames as f64 {
+            let index = position as usize;
+            let fraction = (position - index as f64) as f32;
+            let next = (index + 1).min(frames - 1);
+            for channel in 0..channels {
+                let current = block.samples[index * channels + channel];
+                let following = block.samples[next * channels + channel];
+                output.push(current + (following - current) * fraction);
+            }
+            position += self.speed;
+        }
+        self.resample_phase = position - frames as f64;
+        output
     }
 
     fn end_position(&self) -> Duration {
@@ -476,22 +673,29 @@ impl Session {
                 self.last_video = Some(frame.timestamp);
                 self.video.push_back(frame);
             }
-            MediaFrame::Audio(block) => {
+            MediaFrame::Audio(mut block) => {
                 block.validate()?;
                 if self.info.audio != Some(block.format) {
                     return Err(Error::InvalidData("unexpected audio format change".into()));
                 }
+                let end = block
+                    .timestamp
+                    .saturating_add(block.format.duration(block.frames() as u64));
+                // Device audio is resampled so its frames follow the device clock.
+                let to_device = if self.device.is_some() && self.speed != 1.0 {
+                    block.samples = self.resample(&block);
+                    1.0 / self.speed
+                } else {
+                    1.0
+                };
                 let offset = if block.timestamp < self.origin {
-                    let trim = (self.origin - block.timestamp).as_nanos()
+                    let trim = scale(self.origin - block.timestamp, to_device).as_nanos()
                         * u128::from(block.format.sample_rate);
                     trim.div_ceil(1_000_000_000).min(block.frames() as u128) as usize
                 } else {
                     0
                 };
                 if offset < block.frames() {
-                    let end = block
-                        .timestamp
-                        .saturating_add(block.format.duration(block.frames() as u64));
                     self.audio_end = self.audio_end.max(end);
                     if self.device.is_none() && offset != 0 {
                         let mut block = block;
@@ -542,7 +746,9 @@ impl Session {
                 .played_frames()?
                 .min(device.submitted)
                 .max(device.played);
-            self.position = self.origin.saturating_add(format.duration(device.played));
+            self.position = self
+                .origin
+                .saturating_add(scale(format.duration(device.played), self.speed));
             if self.input_done && self.audio.is_empty() && device.played == device.submitted {
                 sink.pause()?;
                 self.device = None;
@@ -552,7 +758,7 @@ impl Session {
         } else {
             self.position = self
                 .wall_position
-                .saturating_add(now.saturating_sub(self.wall_origin))
+                .saturating_add(scale(now.saturating_sub(self.wall_origin), self.speed))
                 .min(self.end_position());
         }
         Ok(())
@@ -565,6 +771,7 @@ impl Session {
             return Ok(());
         };
         let channels = usize::from(format.channels);
+        let to_device = 1.0 / self.speed;
         while let Some(pending) = self.audio.front_mut() {
             let capacity = (audio_lead(format) - (device.submitted - device.played))
                 .min((MAX_WRITE_SAMPLES / channels).max(1) as u64)
@@ -575,9 +782,19 @@ impl Session {
             let timestamp = pending.block.timestamp;
             let offset = pending.offset as u64;
             let target = if timestamp < self.origin {
-                offset.saturating_sub(duration_frames(self.origin - timestamp, format))
+                offset.saturating_sub(duration_frames(
+                    scale(self.origin - timestamp, to_device),
+                    format,
+                ))
             } else {
-                duration_frames(timestamp - self.origin, format).saturating_add(offset)
+                duration_frames(scale(timestamp - self.origin, to_device), format)
+                    .saturating_add(offset)
+            };
+            // Resampled blocks may round a frame away from their nominal start.
+            let target = if to_device != 1.0 && target.abs_diff(device.submitted) <= 2 {
+                device.submitted
+            } else {
+                target
             };
             let silence = target.saturating_sub(device.submitted) != 0;
             let samples = if silence {
@@ -664,7 +881,8 @@ impl Session {
         self.renderer_pending = false;
         self.video.clear();
         self.audio.clear();
-        self.components.input.seek(position)?;
+        self.worker.seek(position)?;
+        self.resample_phase = 0.0;
         self.device = self
             .components
             .sink
@@ -682,6 +900,19 @@ impl Session {
         }
         Ok(position)
     }
+}
+
+/// Scales a duration by a rate factor, exactly when the factor is one.
+fn scale(duration: Duration, factor: f64) -> Duration {
+    if factor == 1.0 {
+        return duration;
+    }
+    let nanos = (duration.as_nanos() as f64 * factor).round();
+    Duration::from_nanos(if nanos >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        nanos as u64
+    })
 }
 
 fn audio_lead(format: AudioFormat) -> u64 {
