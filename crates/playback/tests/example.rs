@@ -96,6 +96,7 @@ fn windows_audio_example_validates_arguments() {
 fn windows_examples_report_platform_requirement() {
     for (example, expected) in [
         ("windows_audio", "windows_audio requires Windows"),
+        ("windows_player", "windows_player requires Windows"),
         ("windows_video", "windows_video requires Windows"),
     ] {
         let output = Command::new(env!("CARGO"))

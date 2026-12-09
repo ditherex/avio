@@ -1012,3 +1012,78 @@ fn failed_replacement_cleanup_releases_old_session_and_allows_retry() -> Result<
     player.close()?;
     Ok(())
 }
+
+#[test]
+fn gain_mute_validation_seek_and_reopen_use_original_pcm() -> Result<()> {
+    let registry = Registry::new();
+    registry.register_reader(Arc::new(Input {
+        id: "gain-test",
+        priority: 1,
+        info: MediaInfo {
+            audio: Some(AUDIO),
+            duration: Some(ms(100)),
+            ..Default::default()
+        },
+        frames: vec![audio(0, [0.8, -0.4])],
+        seek_frames: vec![audio(0, [0.8, -0.4])],
+    }));
+    let clock = ManualClock::default();
+    let mut player = Player::with_clock(registry, Box::new(clock.clone()));
+    assert_eq!(player.volume(), 1.0);
+    for invalid in [-0.1, 1.1, f32::NAN, f32::INFINITY] {
+        assert!(player.set_volume(invalid).is_err());
+        assert_eq!(player.volume(), 1.0);
+    }
+    player.set_volume(0.5)?;
+    player.open("gain.timeline")?;
+    assert_eq!(player.poll()?.audio.unwrap().samples, [0.4, -0.2]);
+    player.pause()?;
+    player.set_muted(true);
+    player.seek(Duration::ZERO)?;
+    assert_eq!(player.state(), PlaybackState::Paused);
+    player.resume()?;
+    assert_eq!(player.poll()?.audio.unwrap().samples, [0.0, -0.0]);
+    player.set_muted(false);
+    player.open("gain.timeline")?;
+    assert_eq!(player.volume(), 0.5);
+    assert!(!player.muted());
+    assert_eq!(player.poll()?.audio.unwrap().samples, [0.4, -0.2]);
+    clock.set(100);
+    assert_eq!(player.poll()?.state, PlaybackState::Ended);
+    player.open("gain.timeline")?;
+    assert_eq!(player.poll()?.audio.unwrap().samples, [0.4, -0.2]);
+    player.close()?;
+    Ok(())
+}
+
+#[test]
+fn gain_is_applied_once_to_partial_sink_writes_and_mute_survives_open() -> Result<()> {
+    let registry = Registry::new();
+    registry.register_reader(Arc::new(Input {
+        id: "gain-sink",
+        priority: 1,
+        info: MediaInfo {
+            audio: Some(AUDIO),
+            duration: Some(ms(100)),
+            ..Default::default()
+        },
+        frames: vec![audio(0, [0.8; 10])],
+        seek_frames: vec![audio(0, [0.8; 10])],
+    }));
+    let samples = Arc::new(Mutex::new(Samples::default()));
+    registry.register_audio_sink(Arc::new(Sound(samples.clone())));
+    let mut player = Player::with_clock(registry, Box::new(ManualClock::default()));
+    player.set_volume(0.5)?;
+    player.open("gain.timeline")?;
+    player.poll()?;
+    assert_eq!(samples.lock().unwrap().submitted, [0.4; 10]);
+    player.set_muted(true);
+    player.seek(Duration::ZERO)?;
+    player.poll()?;
+    assert_eq!(samples.lock().unwrap().submitted, [0.0; 10]);
+    player.open("gain.timeline")?;
+    assert!(player.muted());
+    player.poll()?;
+    assert_eq!(samples.lock().unwrap().submitted, [0.0; 10]);
+    Ok(())
+}

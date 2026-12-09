@@ -134,3 +134,50 @@ fn planar_frame(matrix: ColorMatrix, range: ColorRange) -> VideoFrame {
         ]),
     }
 }
+
+#[test]
+fn persistent_host_window_fullscreen_and_input_survive_session_boundaries() {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        PostMessageW, WM_COMMAND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL,
+    };
+    use windows_surface::WindowEvent;
+    let mut output = VideoOutput::warp(320, 240, "Interactive host").unwrap();
+    output.window().enable_player_menu().unwrap();
+    assert!(output.window().enable_player_menu().is_err());
+    output.window().set_title("Unicode file — 播放").unwrap();
+    assert!(output.window().set_title("bad\0title").is_err());
+    let frame = planar_frame(ColorMatrix::Bt709, ColorRange::Limited);
+    output.present(&frame).unwrap();
+    let hwnd = output.window().handle();
+    // SAFETY: The live handle belongs to this test thread; scalar keyboard
+    // messages contain no borrowed pointers and are consumed by its pump.
+    unsafe {
+        PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(0x20), LPARAM(0)).unwrap();
+        PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(0x20), LPARAM(1 << 30)).unwrap();
+        PostMessageW(Some(hwnd), WM_COMMAND, WPARAM(0x4f), LPARAM(0)).unwrap();
+        PostMessageW(Some(hwnd), WM_MOUSEWHEEL, WPARAM(120 << 16), LPARAM(0)).unwrap();
+        PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), LPARAM(20 | (30 << 16))).unwrap();
+    }
+    output.pump().unwrap();
+    assert_eq!(
+        output.window().take_events(),
+        [
+            WindowEvent::Key(0x20),
+            WindowEvent::Wheel(120),
+            WindowEvent::Click { x: 20, y: 30 },
+            WindowEvent::Key(0x4f)
+        ]
+    );
+    assert!(output.window().take_events().is_empty());
+    output.window_mut().toggle_fullscreen().unwrap();
+    output.pump().unwrap();
+    output.window_mut().toggle_fullscreen().unwrap();
+    output.pump().unwrap();
+    output.resize(400, 300).unwrap();
+    output.flush().unwrap();
+    output.pump().unwrap();
+    output.present(&frame).unwrap();
+    assert_eq!(output.window().handle(), hwnd);
+    assert_eq!(output.surface_size(), (400, 300));
+}

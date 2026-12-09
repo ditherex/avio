@@ -14,7 +14,7 @@ mod pixels;
 mod window;
 
 pub use pixels::{Image, blank, fit, supported_size};
-pub use window::Window;
+pub use window::{Window, WindowEvent};
 
 fn backend(operation: &str, source: windows::core::Error) -> playback_core::Error {
     playback_core::Error::Backend(format!("{operation}: {source}"))

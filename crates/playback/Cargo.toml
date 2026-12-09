@@ -33,3 +33,6 @@ linux-gl = { path = "../linux-gl" }
 
 [target.'cfg(any(windows, target_os = "linux"))'.dev-dependencies]
 software-video = { path = "../software-video" }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-surface = { path = "../windows-surface" }

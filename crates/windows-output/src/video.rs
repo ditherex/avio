@@ -246,6 +246,16 @@ impl VideoOutput {
         self.render(true)
     }
 
+    /// Borrow the persistent native window for host input and dialogs.
+    pub fn window(&self) -> &Window {
+        &self.window
+    }
+
+    /// Mutably borrow the native window for host fullscreen transitions.
+    pub fn window_mut(&mut self) -> &mut Window {
+        &mut self.window
+    }
+
     /// Current swap chain dimensions in pixels, including while minimized.
     pub fn surface_size(&self) -> (u32, u32) {
         self.surface

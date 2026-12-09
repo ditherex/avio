@@ -78,6 +78,8 @@ pub struct Player {
     state: PlaybackState,
     position: Duration,
     selected: Option<SelectedComponents>,
+    volume: f32,
+    muted: bool,
 }
 
 impl Player {
@@ -95,7 +97,36 @@ impl Player {
             state: PlaybackState::Closed,
             position: Duration::ZERO,
             selected: None,
+            volume: 1.0,
+            muted: false,
         }
+    }
+
+    /// Linear output gain in the inclusive range 0..=1, retained across opens.
+    pub fn volume(&self) -> f32 {
+        self.volume
+    }
+
+    /// Sets linear gain without changing mute. Rejects nonfinite/out-of-range values.
+    /// Already submitted device audio (at most the configured lead) is unchanged.
+    pub fn set_volume(&mut self, volume: f32) -> Result<()> {
+        if !volume.is_finite() || !(0.0..=1.0).contains(&volume) {
+            return Err(Error::InvalidData(
+                "volume must be finite and in 0..=1".into(),
+            ));
+        }
+        self.volume = volume;
+        Ok(())
+    }
+
+    /// Whether newly submitted audio is silenced without changing the saved gain.
+    pub fn muted(&self) -> bool {
+        self.muted
+    }
+
+    /// Mutes newly submitted audio; already buffered device audio is unchanged.
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
     }
 
     /// Returns the shared registry used for the next open.
@@ -151,7 +182,11 @@ impl Player {
         let mut video_presented = false;
         let mut audio = None;
         if let Some(session) = &mut self.session {
-            let result = session.poll(self.clock.now(), self.state == PlaybackState::Playing);
+            let result = session.poll(
+                self.clock.now(),
+                self.state == PlaybackState::Playing,
+                if self.muted { 0.0 } else { self.volume },
+            );
             let progress = self.finish_operation(result)?;
             self.position = progress.position;
             video = progress.video;
@@ -299,6 +334,7 @@ struct Session {
     audio_end: Duration,
     input_done: bool,
     renderer_pending: bool,
+    gain_scratch: Vec<f32>,
 }
 
 impl Session {
@@ -324,10 +360,11 @@ impl Session {
             audio_end: Duration::ZERO,
             input_done: false,
             renderer_pending: false,
+            gain_scratch: Vec::new(),
         })
     }
 
-    fn poll(&mut self, now: Duration, playing: bool) -> Result<Progress> {
+    fn poll(&mut self, now: Duration, playing: bool, gain: f32) -> Result<Progress> {
         let mut video_presented = false;
         if let Some(renderer) = &mut self.components.renderer {
             renderer.pump()?;
@@ -340,7 +377,7 @@ impl Session {
         if playing {
             let mut writes = POLL_WRITE_BUDGET;
             self.update_position(now)?;
-            self.submit_audio(&mut writes)?;
+            self.submit_audio(&mut writes, gain)?;
             self.take_due(&mut video, &mut audio);
             for _ in 0..POLL_READ_BUDGET {
                 if self.input_done
@@ -354,7 +391,7 @@ impl Session {
                     Some(frame) => self.enqueue(frame)?,
                     None => self.input_done = true,
                 }
-                self.submit_audio(&mut writes)?;
+                self.submit_audio(&mut writes, gain)?;
                 self.take_due(&mut video, &mut audio);
             }
             self.update_position(now)?;
@@ -367,6 +404,11 @@ impl Session {
                 {
                     video = None;
                 }
+            }
+        }
+        if let Some(block) = &mut audio {
+            for sample in &mut block.samples {
+                *sample *= gain;
             }
         }
         let end_position = self.end_position();
@@ -516,7 +558,7 @@ impl Session {
         Ok(())
     }
 
-    fn submit_audio(&mut self, writes: &mut usize) -> Result<()> {
+    fn submit_audio(&mut self, writes: &mut usize, gain: f32) -> Result<()> {
         let (Some(device), Some(sink), Some(format)) =
             (&mut self.device, &mut self.components.sink, self.info.audio)
         else {
@@ -556,7 +598,10 @@ impl Session {
                 continue;
             }
             *writes -= 1;
-            let written = sink.write(samples)?;
+            self.gain_scratch.clear();
+            self.gain_scratch
+                .extend(samples.iter().map(|sample| sample * gain));
+            let written = sink.write(&self.gain_scratch)?;
             if written > samples.len() / channels {
                 return Err(Error::Backend(
                     "audio sink reported excess frames written".into(),
