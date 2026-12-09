@@ -1,5 +1,7 @@
 # Proposed Windows hardware video path
 
+**Status:** Implemented, with physical-adapter acceptance pending. Shared-device D3D11/NV12 presentation and CPU/WARP fallback are implemented; hardware decode-engine or Media Foundation tracing and on-device seek/resize evidence remain required.
+
 Milestone 2 starts with one adapter and one D3D11 device per playback session. Negotiate the device and a supported decoder-output/presentation pair before starting Media Foundation decoding. Keep the existing CPU path for headless clients, WARP and configurations that cannot negotiate direct presentation.
 
 ## Decode and present
