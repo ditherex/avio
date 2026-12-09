@@ -31,7 +31,9 @@ impl Presenter {
             compatible_surface: Some(&surface),
             ..Default::default()
         }))
-        .map_err(|error| backend("find wgpu Vulkan adapter for the window", error))?;
+        .map_err(|error| {
+            Error::Unsupported(format!("no compatible wgpu Vulkan adapter: {error}"))
+        })?;
         let mut config = surface
             .get_default_config(&adapter, width, height)
             .ok_or_else(|| Error::Unsupported("wgpu surface configuration".into()))?;
@@ -174,6 +176,10 @@ impl Presenter {
 }
 
 impl Renderer for Presenter {
+    fn presentation_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     fn present(&mut self, frame: &VideoFrame) -> Result<()> {
         if frame.format != self.format {
             return Err(Error::InvalidData("wgpu video format changed".into()));

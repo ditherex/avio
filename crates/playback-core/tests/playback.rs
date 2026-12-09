@@ -866,3 +866,123 @@ fn audio_device_plays_frames_after_backward_seek() -> Result<()> {
     assert_eq!(player.poll()?.state, PlaybackState::Ended);
     Ok(())
 }
+
+#[derive(Default)]
+struct DeferredState {
+    pending: bool,
+    ready: bool,
+    fail: bool,
+    attempts: usize,
+    flushes: usize,
+}
+
+struct DeferredScreen(Arc<Mutex<DeferredState>>);
+
+impl RendererFactory for DeferredScreen {
+    fn id(&self) -> &str {
+        "deferred"
+    }
+    fn supports(&self, _format: &VideoFormat) -> bool {
+        true
+    }
+    fn create(&self, _format: &VideoFormat) -> Result<Box<dyn Renderer>> {
+        Ok(Box::new(Self(self.0.clone())))
+    }
+}
+
+impl Renderer for DeferredScreen {
+    fn presentation_pending(&self) -> bool {
+        self.0.lock().unwrap().pending
+    }
+    fn present(&mut self, _frame: &VideoFrame) -> Result<()> {
+        let mut state = self.0.lock().unwrap();
+        state.attempts += 1;
+        state.pending = !state.ready;
+        Ok(())
+    }
+    fn resize(&mut self, _width: u32, _height: u32) -> Result<()> {
+        let mut state = self.0.lock().unwrap();
+        if state.ready {
+            state.pending = false;
+        }
+        Ok(())
+    }
+    fn pump(&mut self) -> Result<()> {
+        let mut state = self.0.lock().unwrap();
+        if state.fail {
+            return Err(Error::Backend("surface lost".into()));
+        }
+        if state.ready {
+            state.pending = false;
+        }
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<()> {
+        let mut state = self.0.lock().unwrap();
+        state.pending = false;
+        state.flushes += 1;
+        Ok(())
+    }
+}
+
+fn deferred_player() -> Result<(Player, ManualClock, Arc<Mutex<DeferredState>>)> {
+    let registry = Registry::new();
+    let state = Arc::new(Mutex::new(DeferredState::default()));
+    registry.register_reader(Arc::new(video_input("input", 0)));
+    registry.register_renderer(Arc::new(DeferredScreen(state.clone())));
+    let clock = ManualClock::default();
+    let mut player = Player::with_clock(registry, Box::new(clock.clone()));
+    player.open("fake.timeline")?;
+    Ok((player, clock, state))
+}
+
+#[test]
+fn deferred_final_frame_is_not_counted_or_released_before_drain() -> Result<()> {
+    let (mut player, clock, state) = deferred_player()?;
+    assert!(!player.poll()?.video_presented);
+    clock.set(300);
+    let last = player.poll()?;
+    assert!(!last.video_presented);
+    assert_eq!(last.state, PlaybackState::Playing);
+    for _ in 0..10 {
+        let waiting = player.poll()?;
+        assert_eq!(waiting.state, PlaybackState::Playing);
+        assert!(!waiting.video_presented);
+    }
+    assert_eq!(state.lock().unwrap().attempts, 2);
+    state.lock().unwrap().ready = true;
+    let drained = player.poll()?;
+    assert!(drained.video_presented);
+    assert_eq!(drained.state, PlaybackState::Ended);
+    assert!(!player.poll()?.video_presented);
+    Ok(())
+}
+
+#[test]
+fn deferred_completion_while_paused_is_reported_once_after_resize() -> Result<()> {
+    let (mut player, _, state) = deferred_player()?;
+    assert!(!player.poll()?.video_presented);
+    player.pause()?;
+    state.lock().unwrap().ready = true;
+    player.resize(200, 100)?;
+    let completed = player.poll()?;
+    assert_eq!(completed.state, PlaybackState::Paused);
+    assert!(completed.video_presented);
+    assert!(!player.poll()?.video_presented);
+    Ok(())
+}
+
+#[test]
+fn seek_cancels_deferred_completion_and_errors_release_session() -> Result<()> {
+    let (mut player, _, state) = deferred_player()?;
+    assert!(!player.poll()?.video_presented);
+    player.pause()?;
+    player.seek(ms(100))?;
+    assert_eq!(state.lock().unwrap().flushes, 1);
+    state.lock().unwrap().ready = true;
+    assert!(!player.poll()?.video_presented);
+    state.lock().unwrap().fail = true;
+    assert!(matches!(player.poll(), Err(Error::Backend(_))));
+    assert_eq!(player.state(), PlaybackState::Failed);
+    Ok(())
+}

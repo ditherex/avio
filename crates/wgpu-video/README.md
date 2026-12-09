@@ -5,7 +5,7 @@ This optional Rust adapter uses wgpu's Vulkan backend on Linux. Enable the
 height)` with the playback registry. Supply an `Arc` to a window that
 implements the raw display and window handle traits. The dimensions are in
 physical pixels. Keep the host window and display valid during playback and
-forward nonzero size changes to `Player::resize`. This lets the renderer redraw
+forward size changes (including zero while minimized) to `Player::resize`. This lets the renderer redraw
 its last frame while paused. The factory creates a device and surface for each
 session. Device loss or a surface loss detected during texture acquisition
 requires reopening playback. Surface loss during presentation is reported
@@ -16,6 +16,15 @@ using their row strides. A WGSL shader applies the BT.601, BT.709, or BT.2020 SD
 matrix and full or limited range for YUV. The renderer scales the frame to fit
 the window with black bars and uses FIFO presentation. This backend has no GPU
 frame import or HDR support.
+
+A zero-sized, outdated, timed-out or occluded surface defers submission.
+Only the newest CPU frame is retained, and uploads occur only after successful
+surface acquisition. Each player poll makes at most one retry, including while
+paused. Pending submission keeps the session alive through EOF; completion is
+reported by `PollOutcome::video_presented` only after platform submission, not
+display scanout. Continue polling and restore the surface, or explicitly close
+or seek to cancel pending work. No compatible Vulkan adapter is `Unsupported`,
+so the registry can select another registered renderer.
 
 ## Run the X11 example
 

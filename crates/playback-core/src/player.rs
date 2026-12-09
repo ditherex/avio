@@ -55,7 +55,10 @@ pub struct PollOutcome {
     pub position: Duration,
     /// Most recent exportable video frame due in this poll.
     pub video: Option<VideoFrame>,
-    /// Whether the renderer presented a video frame during this poll.
+    /// Whether a video frame completed platform submission since the previous poll.
+    ///
+    /// Deferred submission may complete without a new `video`, even while paused.
+    /// This does not confirm display scanout or count redraws of an old picture.
     pub video_presented: bool,
     /// Next due audio block for headless playback.
     pub audio: Option<AudioBlock>,
@@ -282,6 +285,7 @@ struct Session {
     last_video: Option<Duration>,
     audio_end: Duration,
     input_done: bool,
+    renderer_pending: bool,
 }
 
 impl Session {
@@ -306,15 +310,19 @@ impl Session {
             last_video: None,
             audio_end: Duration::ZERO,
             input_done: false,
+            renderer_pending: false,
         })
     }
 
     fn poll(&mut self, now: Duration, playing: bool) -> Result<Progress> {
+        let mut video_presented = false;
         if let Some(renderer) = &mut self.components.renderer {
             renderer.pump()?;
+            let pending = renderer.presentation_pending();
+            video_presented = self.renderer_pending && !pending;
+            self.renderer_pending = pending;
         }
         let mut video = None;
-        let mut video_presented = false;
         let mut audio = None;
         if playing {
             let mut writes = POLL_WRITE_BUDGET;
@@ -340,7 +348,8 @@ impl Session {
             self.take_due(&mut video, &mut audio);
             if let (Some(renderer), Some(frame)) = (&mut self.components.renderer, &video) {
                 renderer.present(frame)?;
-                video_presented = true;
+                self.renderer_pending = renderer.presentation_pending();
+                video_presented |= !self.renderer_pending;
                 if self.components.renderer_owns_surfaces && matches!(frame.data, VideoData::Gpu(_))
                 {
                     video = None;
@@ -350,6 +359,7 @@ impl Session {
         let end_position = self.end_position();
         let ended = playing
             && self.input_done
+            && !self.renderer_pending
             && self.video.is_empty()
             && self.audio.is_empty()
             && self.device.is_none()
@@ -593,6 +603,7 @@ impl Session {
         if let Some(renderer) = &mut self.components.renderer {
             renderer.flush()?;
         }
+        self.renderer_pending = false;
         self.video.clear();
         self.audio.clear();
         self.components.input.seek(position)?;
