@@ -5,6 +5,7 @@
 mod frame;
 mod player;
 mod registry;
+mod worker;
 
 pub use frame::*;
 pub use player::*;
@@ -23,6 +24,34 @@ pub enum Error {
     InvalidState(String),
     /// A component or output device failed.
     Backend(String),
+}
+
+/// The category of an [Error], copyable into events and foreign interfaces.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ErrorKind {
+    /// See [Error::Io].
+    Io,
+    /// See [Error::Unsupported].
+    Unsupported,
+    /// See [Error::InvalidData].
+    InvalidData,
+    /// See [Error::InvalidState].
+    InvalidState,
+    /// See [Error::Backend].
+    Backend,
+}
+
+impl Error {
+    /// Returns the error's category.
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Io(_) => ErrorKind::Io,
+            Self::Unsupported(_) => ErrorKind::Unsupported,
+            Self::InvalidData(_) => ErrorKind::InvalidData,
+            Self::InvalidState(_) => ErrorKind::InvalidState,
+            Self::Backend(_) => ErrorKind::Backend,
+        }
+    }
 }
 
 impl std::fmt::Display for Error {

@@ -10,6 +10,29 @@ D3D11 WARP window output and WASAPI audio. Use the window mode on machines
 without an audio endpoint. The poll results report audio block delivery when
 there is no audio device attached to the player.
 
+## Threads, events and properties
+
+Each open session decodes on a library-owned worker thread that is joined by
+`media_close`, the next `media_open`, the end of playback, a failure, and
+`media_destroy`. All API calls still happen on the creating thread.
+
+`media_next_event` drains a bounded queue (the 64 newest events) of
+`MEDIA_EVENT_FILE_LOADED`, `MEDIA_EVENT_STATE_CHANGED`,
+`MEDIA_EVENT_SEEK_COMPLETED`, `MEDIA_EVENT_END_OF_FILE` and
+`MEDIA_EVENT_ERROR`; an empty queue reports `MEDIA_EVENT_NONE`. For an error
+event, `media_last_error` holds the event's message until the next call.
+
+Volume (`0..=1`), mute and speed (`0.25..=4`) have `media_set_*` and
+`media_get_*` accessors and persist across opens. With an audio device, the
+pitch follows the speed. `media_get_state`, `media_get_position`,
+`media_get_duration` and `media_get_media_info` (selected video and audio track
+formats and duration) copy values into caller storage. Media information stays
+available after the end or a failure until `media_close`.
+
+`cargo test -p media-capi` builds the library, compiles
+`crates/media-capi/tests/player_api.c` against `include/media.h`, and runs it
+with the headless fixtures (clang on Linux and macOS, `cl` on Windows).
+
 ## Regenerating the header
 
 Use standalone cbindgen 0.29.4 (MPL-2.0). It runs as a development tool outside

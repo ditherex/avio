@@ -58,6 +58,9 @@ pub trait ReaderFactory: Send + Sync {
     /// Supported input/output combinations.
     fn capabilities(&self) -> &[ReaderCapability];
     /// Opens an input. Return [Error::Unsupported] to try another factory.
+    ///
+    /// A [crate::Player] calls this on the session's decode worker thread,
+    /// which then owns, uses and drops the reader.
     fn open(&self, path: &Path) -> Result<Box<dyn Reader>>;
     /// Whether this factory can try opening input on a renderer's native device.
     fn supports_device_decode(&self) -> bool {
@@ -78,6 +81,9 @@ pub trait ReaderFactory: Send + Sync {
 }
 
 /// A thread-affine demuxing and decoding session.
+///
+/// A [crate::Player] opens, reads, seeks and drops each reader on one
+/// background decode thread, so a reader never needs to be [Send].
 pub trait Reader {
     /// Returns the presentation's decoded format and duration.
     fn info(&self) -> &MediaInfo;
@@ -334,7 +340,7 @@ pub struct SelectedComponents {
     pub audio_sink: Option<String>,
 }
 
-struct Entry<T: ?Sized> {
+pub(crate) struct Entry<T: ?Sized> {
     id: String,
     priority: i32,
     factory: Arc<T>,
@@ -538,20 +544,38 @@ fn choose<F: ?Sized, T>(
 
 type RendererSelection = (Entry<dyn RendererFactory>, Box<dyn Renderer>);
 
+/// A decoded input chosen by negotiation and opened on the decode worker thread.
+pub(crate) struct OpenedInput {
+    pub info: MediaInfo,
+    pub selected: SelectedComponents,
+}
+
+/// An input to try, in negotiation order. The decode worker opens it.
+pub(crate) enum InputCandidate {
+    Reader {
+        entry: Entry<dyn ReaderFactory>,
+        device: Option<Arc<DecodeDevice>>,
+    },
+    Demuxer(Entry<dyn DemuxerFactory>),
+}
+
 pub(crate) struct OpenedComponents {
+    pub info: MediaInfo,
     pub renderer_owns_surfaces: bool,
-    // Release device work before shutting down the reader that owns the decode session.
     pub renderer: Option<Box<dyn Renderer>>,
-    pub input: Box<dyn Reader>,
     pub sink: Option<Box<dyn AudioSink>>,
     pub selected: SelectedComponents,
-    _reader: Option<Arc<dyn ReaderFactory>>,
     _renderer: Option<Arc<dyn RendererFactory>>,
     _sink: Option<Arc<dyn AudioSinkFactory>>,
 }
 
 impl Factories {
-    pub(crate) fn open(&self, path: &Path) -> Result<OpenedComponents> {
+    /// Negotiates host-thread outputs; `open_input` opens each candidate on the worker.
+    pub(crate) fn open(
+        &self,
+        path: &Path,
+        open_input: &mut dyn FnMut(InputCandidate) -> Result<OpenedInput>,
+    ) -> Result<OpenedComponents> {
         let mut readers = self.readers.iter().peekable();
         let mut demuxers = self.demuxers.iter().peekable();
         loop {
@@ -563,10 +587,16 @@ impl Factories {
             };
             let opened = if use_reader {
                 let entry = readers.next().expect("selected a reader");
-                self.open_reader(path, entry)
+                self.open_reader(path, entry, open_input)
             } else {
                 let entry = demuxers.next().expect("selected a demuxer");
-                self.open_demuxer(path, entry)
+                if entry.factory.supports(path) {
+                    open_input(InputCandidate::Demuxer(entry.clone()))
+                        .and_then(|input| self.outputs(input, None))
+                        .map(Some)
+                } else {
+                    Ok(None)
+                }
             };
             match opened {
                 Ok(Some(components)) => return Ok(components),
@@ -580,10 +610,40 @@ impl Factories {
         )))
     }
 
+    /// Opens a negotiated input on the calling (decode worker) thread.
+    pub(crate) fn open_input(
+        &self,
+        path: &Path,
+        candidate: InputCandidate,
+    ) -> Result<(Box<dyn Reader>, SelectedComponents)> {
+        match candidate {
+            InputCandidate::Reader { entry, device } => {
+                let input = match &device {
+                    Some(device) => entry
+                        .factory
+                        .open_with_decode_device(path, device.as_ref())?,
+                    None => entry.factory.open(path)?,
+                };
+                Self::validate_reader(path, &entry, input.info())?;
+                let selected = SelectedComponents {
+                    reader: Some(entry.id.clone()),
+                    ..Default::default()
+                };
+                Ok((input, selected))
+            }
+            InputCandidate::Demuxer(entry) => {
+                let demuxer = entry.factory.open(path, Box::new(File::open(path)?))?;
+                let (reader, selected) = PipelineReader::new(self, &entry, demuxer)?;
+                Ok((Box::new(reader), selected))
+            }
+        }
+    }
+
     fn open_reader(
         &self,
         path: &Path,
         entry: &Entry<dyn ReaderFactory>,
+        open_input: &mut dyn FnMut(InputCandidate) -> Result<OpenedInput>,
     ) -> Result<Option<OpenedComponents>> {
         let factory = entry.factory.as_ref();
         let capabilities = factory.capabilities();
@@ -593,27 +653,22 @@ impl Factories {
         {
             return Ok(None);
         }
-        let selected = SelectedComponents {
-            reader: Some(entry.id.clone()),
-            ..Default::default()
-        };
         if factory.supports_device_decode()
             && let Some(renderer) = self.renderers.first()
         {
-            match Self::open_device_reader(path, entry, renderer) {
+            match Self::open_device_reader(entry, renderer, open_input) {
                 Ok(Some((input, output))) => {
-                    return self
-                        .outputs(input, selected, Some(entry.factory.clone()), Some(output))
-                        .map(Some);
+                    return self.outputs(input, Some(output)).map(Some);
                 }
                 Ok(None) | Err(Error::Unsupported(_)) => {}
                 Err(error) => return Err(error),
             }
         }
-        let input = factory.open(path)?;
-        Self::validate_reader(path, entry, input.info())?;
-        self.outputs(input, selected, Some(entry.factory.clone()), None)
-            .map(Some)
+        let input = open_input(InputCandidate::Reader {
+            entry: entry.clone(),
+            device: None,
+        })?;
+        self.outputs(input, None).map(Some)
     }
 
     fn validate_reader(
@@ -636,18 +691,18 @@ impl Factories {
     }
 
     fn open_device_reader(
-        path: &Path,
         entry: &Entry<dyn ReaderFactory>,
         renderer: &Entry<dyn RendererFactory>,
-    ) -> Result<Option<(Box<dyn Reader>, RendererSelection)>> {
+        open_input: &mut dyn FnMut(InputCandidate) -> Result<OpenedInput>,
+    ) -> Result<Option<(OpenedInput, RendererSelection)>> {
         let Some(device) = renderer.factory.decode_device()? else {
             return Ok(None);
         };
-        let input = entry
-            .factory
-            .open_with_decode_device(path, device.as_ref())?;
-        Self::validate_reader(path, entry, input.info())?;
-        let Some(format) = input.info().video else {
+        let input = open_input(InputCandidate::Reader {
+            entry: entry.clone(),
+            device: Some(device.clone()),
+        })?;
+        let Some(format) = input.info.video else {
             return Ok(None);
         };
         if !renderer.factory.supports(&format) {
@@ -659,28 +714,12 @@ impl Factories {
         Ok(Some((input, (renderer.clone(), output))))
     }
 
-    fn open_demuxer(
-        &self,
-        path: &Path,
-        entry: &Entry<dyn DemuxerFactory>,
-    ) -> Result<Option<OpenedComponents>> {
-        if !entry.factory.supports(path) {
-            return Ok(None);
-        }
-        let demuxer = entry.factory.open(path, Box::new(File::open(path)?))?;
-        let (reader, selected) = PipelineReader::new(self, entry, demuxer)?;
-        self.outputs(Box::new(reader), selected, None, None)
-            .map(Some)
-    }
-
     fn outputs(
         &self,
-        input: Box<dyn Reader>,
-        mut selected: SelectedComponents,
-        reader: Option<Arc<dyn ReaderFactory>>,
+        input: OpenedInput,
         prepared_renderer: Option<RendererSelection>,
     ) -> Result<OpenedComponents> {
-        let info = *input.info();
+        let OpenedInput { info, mut selected } = input;
         info.validate()?;
         let renderer_owns_surfaces = prepared_renderer.is_some();
         selected.shared_video_device = renderer_owns_surfaces;
@@ -718,12 +757,11 @@ impl Factories {
             None => (None, None),
         };
         Ok(OpenedComponents {
+            info,
             renderer_owns_surfaces,
-            input,
             renderer,
             sink,
             selected,
-            _reader: reader,
             _renderer: renderer_factory,
             _sink: sink_factory,
         })

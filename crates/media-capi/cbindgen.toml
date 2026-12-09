@@ -8,3 +8,5 @@ documentation_style = "c"
 [export.rename]
 "MediaPlayer" = "media_player"
 "MediaPollResult" = "media_poll_result"
+"MediaEvent" = "media_event"
+"MediaInformation" = "media_info"
