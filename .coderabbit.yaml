@@ -1,0 +1,43 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# CodeRabbit reviews the rewrite branch as well as the default branch.
+language: en-US
+reviews:
+  profile: chill
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  in_progress_fortune: false
+  auto_review:
+    enabled: true
+    auto_incremental_review: true
+    drafts: false
+    base_branches:
+      - "^rewrite/v2$"
+  path_filters:
+    - "!refs/**"
+    - "!Cargo.lock"
+  path_instructions:
+    - path: "crates/**/*.rs"
+      instructions: >-
+        Follow AGENTS.md and the Google Rust Style Guide. Flag avio branding in
+        code names, `unsafe` blocks without a concrete `// SAFETY:` comment,
+        `unsafe fn` without a `# Safety` doc section, unbounded queues,
+        unchecked arithmetic on sizes or timestamps, and panics reachable from
+        public APIs or the C ABI.
+    - path: "crates/media-capi/**"
+      instructions: >-
+        This is the public C ABI. Check that every exported function uses the
+        `media_` prefix, catches panics, validates null pointers, and keeps
+        `include/media.h` in sync with cbindgen output.
+    - path: "**/Cargo.toml"
+      instructions: >-
+        New dependencies must be MIT, Apache-2.0, BSD-2/3-Clause, ISC, Zlib,
+        CC0-1.0 or Unicode-3.0 (see deny.toml). Flag anything GPL, LGPL, AGPL,
+        MPL or FFmpeg-related.
+    - path: "crates/**/tests/**"
+      instructions: >-
+        Tests are public-API integration tests only. Flag unit-test modules,
+        doctests, and tests that pass by skipping on the CI runner.
+knowledge_base:
+  code_guidelines:
+    enabled: true
