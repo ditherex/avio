@@ -8,7 +8,7 @@ stable Rust MSVC (`rustup default stable-x86_64-pc-windows-msvc`), and a default
 Windows audio output for files containing audio. Windows N editions need the
 Media Feature Pack for Media Foundation decoding.
 
-From the repository root on `feat/windows-d3d11-player`:
+From the repository root on `master` (or this feature branch):
 
 ```powershell
 cargo run --locked -p playback --example windows_player
@@ -24,10 +24,42 @@ cargo build --locked --release -p playback --example windows_player
 With no path, the window opens a native Unicode Windows file dialog. Cancel
 leaves the window open; use Open or drag a file from Explorer to try again.
 The dialog accepts any file path, but **decoding is limited to the installed
-readers**: baseline Media Foundation H.264/AAC MP4, PCM WAV and Y4M. Other
-containers/codecs are not promised. Unsupported/corrupt files produce an error
-in the title and terminal; Open remains available. Missing audio endpoints
+readers**. The portable `raw-media` reader retains priority for PCM WAV and
+Y4M. Media Foundation probes all other local files by container and stream,
+without a filename-extension or encoded-codec allowlist. Unsupported/corrupt
+files produce an error in the title and terminal; Open remains available. Missing audio endpoints
 are errors, not a silent switch to video-only playback.
+
+## Supported formats depend on Windows
+
+Media Foundation asks the installed Windows source handlers and decoders to
+open the container, then negotiates the first usable video stream as CPU NV12
+and the first usable audio stream as interleaved PCM16 (exposed as normalized
+`f32`). Streams that cannot negotiate these layouts are skipped; a file with
+no usable audio or video returns an unsupported-input error. Subtitles and
+arbitrary attachments are not rendered; additional audio/video tracks are not selected.
+
+| Input examples | Availability and limits |
+| --- | --- |
+| `.mp4`, `.m4v`, `.mov` | Probed by Windows; H.264/AAC remains the baseline. MOV variants and codecs still depend on the installed source handler/decoder. |
+| `.mkv`, `.avi`, `.wmv` | Eligible, not guaranteed. Container support varies by Windows version, file variant and installed Media Foundation handlers; DirectShow-only codecs do not suffice. |
+| `.mp3`, `.m4a`, `.flac`, `.aac` | Audio-only inputs are eligible; Windows must recognize the container/bitstream and convert its codec to PCM16. FLAC is available on supported Windows 10+ installations; raw AAC/ADTS and M4A variants remain handler-dependent. |
+| HEVC, VP9, AV1 in a recognized container | Eligible when a compatible Windows decoder/extension is installed and can negotiate NV12. Installing a decoder does not add every container handler. |
+| WAV and Y4M | Portable readers win before Media Foundation; WAV remains limited to the portable reader's integer-PCM support. |
+
+A filename or installed Store extension alone is not proof of support. There
+are no bundled codec packs and no FFmpeg fallback. Extensionless or renamed
+files are probed too, but the Windows resolver may still use the suffix when
+choosing a handler. Windows N needs the Media Feature Pack; Windows Server
+needs the corresponding Media Foundation components. Decode failures after a
+successful probe still surface as playback errors.
+
+The bridge remains SDR with nonzero even video dimensions and a stable decoded
+layout. Windows video processing may convert other decoded layouts to NV12;
+this is not an HDR/10-bit preservation promise. The desktop example uses CPU
+video output. The separate shared-D3D11 path retains its validated progressive
+H.264/NV12 gate and falls back to CPU probing for other codecs; this change
+does not claim HEVC/VP9/AV1 zero-copy or physical GPU acceleration.
 
 ## Controls
 
@@ -91,3 +123,20 @@ path; reload; let EOF finish then Space to replay; open a corrupt file then
 recover with Open; quit. Repeat a video-only Y4M with `--warp`. The hosted
 Windows runner may lack an audio endpoint; that is not audible WASAPI proof.
 
+### Media Foundation probing regression checks
+
+`system-reader` public-API integration tests cover the baseline H.264/AAC
+MP4 decode/seek/EOF path; renamed and extensionless MP4 through the registry;
+PCM WAV and original FLAC sample equivalence/rewind; original MJPEG AVI video;
+raw-media priority for WAV/Y4M; non-media, truncated and missing inputs; and
+registry fallback after an unsupported probe. Fixture provenance and SHA-256
+are in `crates/system-reader/tests/fixtures/README.md`. The Linux worker can
+cross-compile these Windows tests but cannot execute Media Foundation. Native
+Windows CI and its exact result are recorded in the pull request, separately
+from Linux gates.
+
+Manual codec acceptance on the target PC: open real MOV, MKV, AVI, WMV, MP3,
+M4A, FLAC and AAC files; verify audio-only playback, seek, rewind and EOF; then
+repeat HEVC/VP9/AV1 files with the relevant Windows extension installed. Check
+an unsupported file reports an error and Open recovers. These optional codecs
+and audible output are not verified merely by cross-compilation or WARP.

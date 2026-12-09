@@ -20,3 +20,6 @@ windows = { version = "0.101.0", default-features = false, features = [
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Variant",
 ] }
+
+[target.'cfg(windows)'.dev-dependencies]
+raw-media = { path = "../raw-media" }

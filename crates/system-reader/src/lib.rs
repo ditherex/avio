@@ -1,4 +1,4 @@
-//! Windows 10 Media Foundation reader for local MP4 files with H.264 and/or AAC tracks.
+//! Windows 10 Media Foundation reader probing local containers and audio/video streams.
 //!
 //! The factory can cross threads. Each opened reader stays on its creating thread,
 //! owns a COM and Media Foundation lifetime, and returns owned CPU buffers or
