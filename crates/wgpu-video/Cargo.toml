@@ -25,3 +25,7 @@ winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11
 [[example]]
 name = "play_wgpu"
 required-features = ["vulkan"]
+
+[[test]]
+name = "graphical"
+required-features = ["vulkan"]
