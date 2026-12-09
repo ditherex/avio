@@ -29,10 +29,10 @@ static uint64_t milliseconds(void) {
 #define CHECK(condition)                                                         \
     do {                                                                         \
         if (!(condition)) {                                                      \
-            char message[256] = {0};                                             \
-            media_last_error(player, message, sizeof(message));                  \
+            char check_error[256] = {0};                                         \
+            media_last_error(player, check_error, sizeof(check_error));          \
             fprintf(stderr, "%s:%d: check failed: %s (last error: %s)\n",        \
-                    __FILE__, __LINE__, #condition, message);                    \
+                    __FILE__, __LINE__, #condition, check_error);                \
             return 1;                                                            \
         }                                                                        \
     } while (0)

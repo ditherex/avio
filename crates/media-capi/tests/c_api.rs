@@ -50,7 +50,7 @@ fn run(command: &mut Command) {
 #[cfg(unix)]
 fn compile(source: &Path, library: &Path, executable: &Path) {
     let mut compiler = Command::new("clang");
-    compiler.args(["-std=c11", "-Wall", "-Wextra", "-Werror"]);
+    compiler.args(["-std=c11", "-Wall", "-Wextra", "-Wshadow", "-Werror"]);
     if cfg!(target_os = "linux") {
         compiler.arg("-fuse-ld=lld");
     }
