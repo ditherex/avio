@@ -2,9 +2,9 @@ name: Dependency policy and public API
 
 on:
   push:
-    branches: [rewrite/v2]
+    branches: [master, rewrite/v2]
   pull_request:
-    branches: [rewrite/v2, main]
+    branches: [master, rewrite/v2]
   workflow_dispatch:
 
 permissions:
