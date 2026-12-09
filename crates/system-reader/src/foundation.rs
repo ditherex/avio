@@ -1,4 +1,10 @@
-use std::{marker::PhantomData, os::windows::ffi::OsStrExt, path::Path, rc::Rc, time::Duration};
+use std::{
+    marker::PhantomData,
+    os::windows::ffi::OsStrExt,
+    path::{Component, Path, Prefix},
+    rc::Rc,
+    time::Duration,
+};
 
 use playback_core::{
     AudioBlock, AudioFormat, ColorMatrix, ColorRange, DecodeDevice, Error, MediaFrame, MediaInfo,
@@ -14,9 +20,11 @@ use windows::{
     Win32::{
         Foundation::RPC_E_CHANGED_MODE,
         Media::MediaFoundation::*,
+        Storage::FileSystem::GetDriveTypeW,
         System::Com::{
             COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize, StructuredStorage::PROPVARIANT,
         },
+        System::WindowsProgramming::{DRIVE_CDROM, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE},
     },
     core::{GUID, Interface, PCWSTR},
 };
@@ -24,12 +32,13 @@ use windows::{
 const TICKS_PER_SECOND: u128 = 10_000_000;
 const ANY_STREAM: u32 = MF_SOURCE_READER_ANY_STREAM.0 as u32;
 const CAPABILITIES: &[ReaderCapability] = &[ReaderCapability {
-    extensions: &["mp4"],
+    // Empty means probe the container regardless of filename or extension.
+    extensions: &[],
     video: &[PixelFormat::Nv12],
     audio: true,
 }];
 
-/// Opens the first supported H.264 video and AAC audio tracks in a local MP4 file.
+/// Probes local media and opens the first negotiable video and audio streams.
 /// Uses CPU NV12 by default and native NV12 decoder surfaces with a compatible D3D11 renderer.
 /// Audio is returned as interleaved normalized f32.
 #[derive(Clone, Copy, Debug, Default)]
@@ -40,15 +49,26 @@ impl ReaderFactory for MediaFoundationReaderFactory {
         "media-foundation"
     }
 
+    fn priority(&self) -> i32 {
+        // Portable WAV/Y4M readers should win before this general OS probe.
+        -100
+    }
+
     fn capabilities(&self) -> &[ReaderCapability] {
         CAPABILITIES
     }
 
     fn open(&self, path: &Path) -> Result<Box<dyn Reader>> {
-        Ok(Box::new(FoundationReader::open(
-            &local_mp4_path(path)?,
-            None,
-        )?))
+        Ok(Box::new(
+            FoundationReader::open(&local_media_path(path)?, None).map_err(
+                |error| match error {
+                    // Until a source is opened, unavailable MF/converter infrastructure is a
+                    // failed probe, not a reason to prevent lower-priority readers from trying.
+                    Error::Backend(reason) => Error::Unsupported(reason),
+                    other => other,
+                },
+            )?,
+        ))
     }
 
     fn supports_device_decode(&self) -> bool {
@@ -67,7 +87,7 @@ impl ReaderFactory for MediaFoundationReaderFactory {
                     "Media Foundation requires a compatible D3D11 decode device".into(),
                 )
             })?;
-        let path = local_mp4_path(path)?;
+        let path = local_media_path(path)?;
         let reader = FoundationReader::open(&path, Some(device)).map_err(|error| {
             Error::Unsupported(format!(
                 "Media Foundation could not negotiate DXVA output ({error})"
@@ -77,21 +97,42 @@ impl ReaderFactory for MediaFoundationReaderFactory {
     }
 }
 
-fn local_mp4_path(path: &Path) -> Result<std::path::PathBuf> {
-    if !path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
-    {
+fn local_media_path(path: &Path) -> Result<std::path::PathBuf> {
+    // Resolve the path lexically before touching the input. In particular, reject UNC
+    // and device namespaces before metadata can initiate access to a network share.
+    let path = std::path::absolute(path).map_err(Error::Io)?;
+    if path.as_os_str().encode_wide().any(|unit| unit == 0) {
+        return Err(Error::Unsupported("media path contains a NUL".into()));
+    }
+    let drive = match path.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => drive,
+            _ => {
+                return Err(Error::Unsupported(
+                    "network and device media paths are not supported".into(),
+                ));
+            }
+        },
+        _ => return Err(Error::Unsupported("media path has no local drive".into())),
+    };
+    let root = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
+    // SAFETY: root is an owned, NUL-terminated drive root, not the input filename.
+    // Reject mapped network drives as well as explicit UNC paths before input metadata.
+    let kind = unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) };
+    if !matches!(
+        kind,
+        DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_CDROM | DRIVE_RAMDISK
+    ) {
         return Err(Error::Unsupported(
-            "Media Foundation reader expects an MP4 path".into(),
+            "media input requires a local drive".into(),
         ));
     }
-    if !std::fs::metadata(path).map_err(Error::Io)?.is_file() {
+    if !std::fs::metadata(&path).map_err(Error::Io)?.is_file() {
         return Err(Error::Unsupported(
             "Media Foundation reader expects a regular file".into(),
         ));
     }
-    std::path::absolute(path).map_err(Error::Io)
+    Ok(path)
 }
 
 struct ComApartment {
@@ -159,6 +200,7 @@ struct HardwareReader {
 }
 
 struct FoundationReader {
+    path: std::path::PathBuf,
     reader: IMFSourceReader,
     video: Option<Track<VideoLayout>>,
     audio: Option<Track<AudioFormat>>,
@@ -184,62 +226,110 @@ impl FoundationReader {
                     }),
                 )
             }
-            None => (None, None),
+            None => {
+                let mut attributes = None;
+                // SAFETY: MF is active and the output slot receives an owned attribute store.
+                unsafe { MFCreateAttributes(&mut attributes, 1) }
+                    .map_err(backend("create CPU source attributes"))?;
+                let attributes = attributes
+                    .ok_or_else(|| Error::Backend("missing CPU source attributes".into()))?;
+                // SAFETY: The live attribute store accepts this documented scalar switch.
+                // Let Windows insert a converter when a decoder's native output is not NV12.
+                unsafe {
+                    attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)
+                }
+                .map_err(backend("enable CPU video conversion"))?;
+                (Some(attributes), None)
+            }
         };
         let mut filename: Vec<u16> = path.as_os_str().encode_wide().collect();
         filename.push(0);
         // SAFETY: filename owns a terminated wide path for this synchronous call. The optional
-        // live attributes contain only the DXGI manager, with no asynchronous callback.
+        // live attributes configure conversion or the DXGI manager, with no asynchronous callback.
         let reader =
             unsafe { MFCreateSourceReaderFromURL(PCWSTR(filename.as_ptr()), attributes.as_ref()) }
-                .map_err(backend("open Media Foundation source"))?;
+                .map_err(|error| {
+                    Error::Unsupported(format!("Media Foundation cannot open source: {error}"))
+                })?;
         // SAFETY: The reader is initialized and this is the documented all-streams selector.
         unsafe { reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false) }
             .map_err(backend("deselect source streams"))?;
         let mut video = None;
         let mut audio = None;
+        let mut last_rejection = None;
         for index in 0..u32::MAX {
             // SAFETY: The call owns its returned COM pointer and reports out-of-range indexes.
             let native = match unsafe { reader.GetNativeMediaType(index, 0) } {
                 Ok(media_type) => media_type,
                 Err(error) if error.code() == MF_E_INVALIDSTREAMNUMBER => break,
                 Err(error) if error.code() == MF_E_NO_MORE_TYPES => continue,
-                Err(error) => return Err(backend("get native media type")(error)),
+                Err(error) => {
+                    return Err(Error::Unsupported(format!(
+                        "cannot inspect Media Foundation streams: {error}"
+                    )));
+                }
             };
-            // SAFETY: native is an initialized media type and MF_MT_SUBTYPE is a GUID key.
-            let subtype =
-                unsafe { native.GetGUID(&MF_MT_SUBTYPE) }.map_err(backend("get native subtype"))?;
-            if subtype == MFVideoFormat_H264 && video.is_none() {
-                let decoded = negotiate(
+            // SAFETY: The live native type reports its stream category with this GUID key.
+            let major = unsafe { native.GetGUID(&MF_MT_MAJOR_TYPE) }
+                .map_err(backend("get native major type"))?;
+            if major == MFMediaType_Video && video.is_none() {
+                // Keep the existing, validated H.264 DXVA path; other codecs use CPU output.
+                if hardware.is_some() {
+                    // SAFETY: native is live and the subtype key holds a GUID.
+                    let subtype = unsafe { native.GetGUID(&MF_MT_SUBTYPE) }
+                        .map_err(backend("get native video subtype"))?;
+                    if subtype != MFVideoFormat_H264 {
+                        return Err(Error::Unsupported(
+                            "direct D3D11 probing is limited to H.264; retry CPU decoding".into(),
+                        ));
+                    }
+                }
+                let candidate = negotiate(
                     &reader,
                     index,
                     &MFMediaType_Video,
                     &MFVideoFormat_NV12,
                     false,
-                )?;
-                let format = video_layout(&decoded, &native, hardware.is_some())?;
-                if let Some(hardware) = &hardware {
-                    crate::hardware::check_h264_nv12(&hardware.device, format.coded)?;
+                )
+                .and_then(|decoded| video_layout(&decoded, &native, hardware.is_some()))
+                .inspect_err(|error| last_rejection = Some(error.to_string()));
+                if let Ok(format) = candidate {
+                    if let Some(hardware) = &hardware {
+                        crate::hardware::check_h264_nv12(&hardware.device, format.coded)?;
+                    }
+                    // SAFETY: Only select a stream after its output layout was validated.
+                    unsafe { reader.SetStreamSelection(index, true) }
+                        .map_err(backend("select video stream"))?;
+                    video = Some(Track {
+                        index,
+                        format,
+                        ended: false,
+                    });
                 }
-                video = Some(Track {
-                    index,
-                    format,
-                    ended: false,
-                });
-            } else if subtype == MFAudioFormat_AAC && audio.is_none() {
-                let decoded =
-                    negotiate(&reader, index, &MFMediaType_Audio, &MFAudioFormat_PCM, true)?;
-                audio = Some(Track {
-                    index,
-                    format: audio_format(&decoded)?,
-                    ended: false,
-                });
+            } else if major == MFMediaType_Audio && audio.is_none() {
+                let candidate =
+                    negotiate(&reader, index, &MFMediaType_Audio, &MFAudioFormat_PCM, true)
+                        .and_then(|decoded| audio_format(&decoded))
+                        .inspect_err(|error| last_rejection = Some(error.to_string()));
+                if let Ok(format) = candidate {
+                    // SAFETY: Only select a stream after its output layout was validated.
+                    unsafe { reader.SetStreamSelection(index, true) }
+                        .map_err(backend("select audio stream"))?;
+                    audio = Some(Track {
+                        index,
+                        format,
+                        ended: false,
+                    });
+                }
             }
         }
         if video.is_none() && audio.is_none() {
-            return Err(Error::Unsupported(
-                "MP4 has no supported H.264 or AAC track".into(),
-            ));
+            return Err(Error::Unsupported(format!(
+                "Media Foundation found no stream decodable as NV12 video or PCM16 audio{}",
+                last_rejection
+                    .map(|reason| format!(": {reason}"))
+                    .unwrap_or_default(),
+            )));
         }
         // SAFETY: The media-source selector and duration key request an owned PROPVARIANT.
         let duration = unsafe {
@@ -254,6 +344,7 @@ impl FoundationReader {
             duration,
         };
         let mut result = Self {
+            path: path.to_owned(),
             reader,
             video,
             audio,
@@ -273,7 +364,9 @@ impl FoundationReader {
         let video = self
             .video
             .as_ref()
-            .ok_or_else(|| Error::Unsupported("MP4 has no video track for DXVA decoding".into()))?
+            .ok_or_else(|| {
+                Error::Unsupported("source has no video track for DXVA decoding".into())
+            })?
             .index;
         let audio = self.audio.as_ref().map(|track| track.index);
         if let Some(audio) = audio {
@@ -415,6 +508,25 @@ impl Reader for FoundationReader {
         let ticks = i64::try_from(position.as_nanos().div_ceil(100)).map_err(|_| {
             Error::InvalidData("seek position exceeds Media Foundation time range".into())
         })?;
+        if self.video.is_none() && self.audio.as_ref().is_some_and(|track| track.ended) {
+            // Some audio-only MF sources retain native EOF state after a successful
+            // Flush/SetCurrentPosition. Reset the source, not just our track flags.
+            // A freshly opened source is already at zero; seeking it to zero again
+            // would unnecessarily re-enter the source-specific seek path.
+            let mut replacement = Self::open(&self.path, None)?;
+            if replacement.info.audio != self.info.audio
+                || replacement.info.video != self.info.video
+            {
+                return Err(Error::Unsupported(
+                    "media format changed while reopening after EOF".into(),
+                ));
+            }
+            if !position.is_zero() {
+                replacement.seek(position)?;
+            }
+            *self = replacement;
+            return Ok(());
+        }
         let variant = PROPVARIANT::from(ticks);
         // SAFETY: The initialized synchronous reader has no in-flight ReadSample on this
         // thread. GUID_NULL selects 100 ns units and variant holds a signed 64-bit position.
@@ -459,9 +571,6 @@ fn negotiate(
                 .SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)
                 .map_err(backend("request PCM16"))?;
         }
-        reader
-            .SetStreamSelection(index, true)
-            .map_err(backend("select source stream"))?;
         reader
             .SetCurrentMediaType(index, None, &request)
             .map_err(backend("select decoder output"))?;
