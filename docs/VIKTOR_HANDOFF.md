@@ -25,7 +25,10 @@ From an existing checkout with a clean worktree, check the GitHub ref, fetch it 
 ```sh
 (
 set -eu
-git remote get-url origin
+case "$(git remote get-url origin)" in
+  https://github.com/ditherex/avio|https://github.com/ditherex/avio.git|git@github.com:ditherex/avio.git|ssh://git@github.com/ditherex/avio.git) ;;
+  *) printf '%s\n' 'Stop: origin must point to the canonical ditherex/avio GitHub repository.' >&2; exit 1 ;;
+esac
 git status --short
 git ls-remote --exit-code origin refs/heads/rewrite/v2
 git fetch origin refs/heads/rewrite/v2:refs/remotes/origin/rewrite/v2
