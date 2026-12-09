@@ -1,23 +1,110 @@
-# Playback architecture proposal
+# Architecture
 
-A host constructs a Registry and gives it to a Player. The core owns presentation time, stream descriptions, decoded frame types, capability negotiation and playback state. Concrete components live in separately selectable packages. Hosts can register or remove factories before opening a session. Each active session retains its selected factories and instances until close. A fresh open takes a new registry snapshot.
+This document describes the playback library as implemented on `master`. The
+design decisions behind it are recorded in [decisions](decisions/). Milestones
+and the platform evidence still outstanding are in the [roadmap](ROADMAP.md).
+
+## Overview
+
+A host builds a `Registry` of components and gives it to a `Player`. The core
+owns presentation time, stream descriptions, decoded frame types, capability
+negotiation and playback state. Concrete components such as readers, decoders,
+renderers and audio sinks live in separate crates and are selected through the
+registry. Hosts can register or remove factories before opening a session. Each
+active session keeps its selected factories and instances until it closes, and
+every new open takes a fresh snapshot of the registry.
+
+## Crates
+
+| Crate | Role |
+| --- | --- |
+| `playback-core` | Frame and format types, `Player`, `Registry`, component traits, clocks and errors. Forbids unsafe code and contains no format parsers. |
+| `raw-media` | Portable readers for RIFF/WAVE PCM and YUV4MPEG2 planar video. The headless examples and fixtures use them. |
+| `playback` | Rust host facade (`PlayerBuilder`) and the runnable examples. |
+| `media-capi` | The C interface, built as the `media` shared and static library. The header is `include/media.h`. |
+| `system-reader`, `windows-device`, `windows-output`, `windows-surface`, `windows-d3d12` | Windows: Media Foundation reader, D3D11 device and window surfaces, D3D11 and D3D12 renderers, and WASAPI output. |
+| `linux-video`, `linux-gl`, `linux-audio`, `software-video`, `wgpu-video` | Linux: Vulkan on Wayland and X11, OpenGL ES on X11, PipeWire output, a software renderer for Linux and Windows, and an optional wgpu Vulkan adapter. |
+| `apple-reader`, `apple-video`, `apple-audio` | macOS: AVFoundation reader, AppKit and Metal window, and CoreAudio Audio Queue output. |
+
+The [README](../README.md) lists the input, video and audio paths for each
+platform.
 
 ## Data flow and ownership
 
-A Source provides a seekable byte stream or OS resource. A demuxer produces timestamped packets with track IDs and format descriptors. Decoders turn packets into owned audio blocks or video frames. Filters transform these items and encoders consume them for export. An AudioSink consumes interleaved samples and reports played frames. A Renderer presents the most recent due frame. Audio is the master clock while a device is playing. A monotonic clock drives video-only playback. Audio buffers carry their sample rate and channel count. Video planes carry explicit dimensions, strides, matrix and quantization range. GPU frames carry a typed, reference-counted resource whose owning adapter controls device identity, synchronization and release.
+A source provides a seekable byte stream or an OS resource. A demuxer produces
+timestamped packets with track IDs and format descriptors. Decoders turn packets
+into owned audio blocks or video frames. Filters and encoders are extension
+points in the registry for transforming items and exporting them. A session does
+not probe or run them. A host creates and invokes them explicitly through the
+registry. An audio sink
+consumes interleaved samples and reports the frames it has played. A renderer
+presents the most recent due frame.
 
-Each component registers in process through safe Rust traits. A session probes capabilities, orders eligible factories by priority with a stable ID tie-breaker and reports the selected components. A plugin can supply multiple components. A platform reader that configures OS demuxing and decoding together must expose its supported input/output combinations during negotiation. The portable proof decodes PCM in RIFF/WAVE and planar video in YUV4MPEG2 using safe Rust. The core and the host API contain no format parsers.
+Audio is the master clock while a device is playing. A monotonic clock drives
+video-only playback. Audio blocks carry their sample rate and channel count.
+Video planes carry explicit dimensions, strides, matrix and quantization range.
+GPU frames carry a typed, reference-counted resource. The adapter that owns the
+resource controls its device identity, synchronization and release.
 
-A session owns the input cursor and all output queues. Bound the number of outstanding frames and the audio lead. Pause freezes presentation time. Seek invalidates queued work, flushes outputs and restarts the timeline at the requested position. End of playback follows input exhaustion and output drain. Resize changes the presentation surface independently of the media timeline. Deliver errors to the host and release resources on all terminal transitions.
+## Component selection
 
-## Platform and ABI boundaries
+Each component registers in process through safe Rust traits. A session probes
+the capabilities of the registered factories, orders the eligible ones by
+priority with a stable identifier as the tie-breaker, and reports the components
+it selected. Standalone filters and encoders are outside this selection. A plugin
+can supply several components. A platform reader that
+configures OS demuxing and decoding together must expose its supported input and
+output combinations during negotiation.
 
-Windows 10 feature level 11_0 comes first. Media Foundation supplies MP4 demuxing and H.264/AAC decoding, D3D11 presents SDR frames in a resizable window, and WASAPI supplies audio and device timing. Milestone one permits CPU-visible decoded frames. Following milestones add hardware decoding and zero-copy, then Linux Vulkan and macOS Metal. HDR presentation needs separate display negotiation.
+Rust trait objects stay inside a single Rust build. A versioned C interface for
+dynamically loaded plugins is planned future work; see the [roadmap](ROADMAP.md).
 
-The public Rust surface is a Player and a runtime Registry. The original C interface uses opaque handles, explicit destruction, stable integer errors and a single media_ symbol prefix. Each C entry point documents ownership, threading and lifetime. Platform and C bridge packages own all unsafe operations, each with a safety rationale. Compile safe packages with forbid(unsafe_code). Plan a separately versioned C plugin table after milestone one. Keep Rust vtables inside a single Rust build.
+## Sessions and playback state
 
-## Acceptance
+A session owns the input cursor and every output queue. Queues are bounded by
+the number of outstanding frames and by the audio lead. Pause freezes
+presentation time. Seek invalidates queued work, flushes the outputs and restarts
+the timeline at the requested position. End of playback follows input exhaustion
+and output drain. Resize changes the presentation surface without touching the
+media timeline. Errors are delivered to the host, and resources are released on
+every terminal transition.
 
-Linux runs the portable formats through public APIs against self-made, checksummed files. Compile the Windows target on Linux. Execute Windows integration tests on a Windows host using WARP, including readback for BT.601/709/2020 at both ranges and swapchain resize. Exercise MP4 playback, audio clock progression, pause/resume, seek and drain through EOF. A C integration program opens a real file, drives playback and releases the handle. Physical GPU coverage is a separate manual/nightly check. Report missing audio devices separately from a passing WASAPI execution.
+## Public interfaces and ABI
 
-Use integration tests exclusively. Examples are ordinary programs exercised from integration tests. Keep public-API fuzzers and benchmarks in separate targets. Record tested behavior and outstanding platform evidence in the README.
+Rust hosts use `Player` and a runtime `Registry`, usually through
+`playback::PlayerBuilder`. The C interface uses opaque handles, explicit
+destruction, stable integer error codes and the single `media_` symbol prefix.
+Each entry point documents its ownership, threading and lifetime rules. A handle
+belongs to the thread that created it. The host calls `media_poll` regularly to
+advance the session.
+
+Platform and C bridge crates own every unsafe operation, and each unsafe block
+carries a safety rationale. Safe crates such as `playback-core` forbid unsafe
+code. `include/media.h` is generated by cbindgen from `crates/media-capi`, so it
+is regenerated rather than edited by hand.
+
+## Platform adapters
+
+- **Windows.** Media Foundation decodes MP4 with H.264 video and AAC audio. D3D11
+  presents SDR frames in a resizable window, choosing hardware first and falling
+  back to WARP. When the adapter supports it, decoder NV12 surfaces are shared
+  with the D3D11 video processor, as described in
+  [decision 0003](decisions/0003-windows-hardware-video.md). D3D12 is opt-in.
+  WASAPI shared mode provides audio.
+- **Linux.** Vulkan presents video on native Wayland or X11. OpenGL ES on X11 is
+  opt-in. PipeWire provides audio and is loaded at runtime.
+- **macOS.** AVFoundation decodes MP4. Metal presents video in an AppKit window.
+  CoreAudio Audio Queue Services provides audio.
+
+Each adapter keeps its platform resource lifetimes and threading rules inside
+its own crate.
+
+## Verification
+
+Every change runs `cargo xtask check` (formatting, Clippy with warnings denied,
+and docs), `cargo xtask test` (the Rust integration suites and the C example),
+and `cargo xtask windows-check` (a cross-check of the Windows target). All tests
+use the public API. Paths that need physical hardware, a display or an audio
+endpoint are reported separately, with the runner and the capability that was
+actually exercised. The [roadmap](ROADMAP.md) lists the evidence still
+outstanding.

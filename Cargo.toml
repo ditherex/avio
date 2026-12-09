@@ -8,6 +8,11 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 publish = false
+description = "Rust media playback library with an in-process plugin registry and a C interface"
+repository = "https://github.com/ditherex/avio"
+rust-version = "1.88"
+keywords = ["media", "playback", "video", "audio", "c-api"]
+categories = ["multimedia", "multimedia::video", "multimedia::audio"]
 
 # Cargo package names identify workspace members individually. Select a
 # distribution name here when the public facade is ready for release.

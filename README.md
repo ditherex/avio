@@ -16,7 +16,7 @@ Linux desktop playback defaults to Vulkan and requires a Vulkan ICD and a displa
 
 ## Build and verify
 
-Use stable Rust from the repository root. In the cloud, activate the rewrite toolchain with `source /workspace/.media-tools/env.sh`.
+Use stable Rust from the repository root. The minimum supported Rust version is 1.88. [CONTRIBUTING.md](CONTRIBUTING.md) describes the full setup and the checks to run before opening a pull request.
 
 ```sh
 cargo xtask check
@@ -30,12 +30,21 @@ Run the headless Rust example with `cargo run --locked -p playback --example pla
 
 ## Design and development
 
-The architecture and first implementation live on `rewrite/v2`. The prototype history remains accessible from `main`.
+`master` is the active implementation branch and GitHub's default branch. `rewrite/v2` remains working during the transition. The archived prototype is kept on `main`.
 
 - [Architecture](docs/ARCHITECTURE.md)
 - [Milestones and acceptance](docs/ROADMAP.md)
 - [Decisions](docs/decisions/)
 - [Pinned engineering references](refs/REFS.md)
+
+## Contributing and project policies
+
+- [Contributing guide](CONTRIBUTING.md)
+- [Code of conduct](CODE_OF_CONDUCT.md)
+- [Security policy](SECURITY.md)
+- [Changelog](CHANGELOG.md)
+
+avio is released under the [MIT License](LICENSE).
 
 ## Windows examples
 
