@@ -369,6 +369,7 @@ impl Window {
     /// Request a change in client dimensions without moving the window.
     pub fn resize(&self, width: u32, height: u32) -> Result<()> {
         self.check_open()?;
+        let requested_height = height as i32;
         // SAFETY: The owned live window's menu handle is queried on its thread.
         let has_menu = !unsafe { GetMenu(self.hwnd) }.0.is_null();
         let (width, height) = outer_size(width, height, has_menu)?;
@@ -384,7 +385,33 @@ impl Window {
                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
             )
         }
-        .map_err(|error| backend("SetWindowPos", error))
+        .map_err(|error| backend("SetWindowPos", error))?;
+        // AdjustWindowRectEx assumes a single menu row. A narrow host window
+        // can wrap our native menu; measure the actual client after layout.
+        if has_menu {
+            let mut client = RECT::default();
+            let mut outer = RECT::default();
+            // SAFETY: Live owned HWND and initialized writable RECTs; changing
+            // only the outer height compensates for already-laid-out menu rows.
+            unsafe {
+                GetClientRect(self.hwnd, &mut client).map_err(|e| backend("GetClientRect", e))?;
+                GetWindowRect(self.hwnd, &mut outer).map_err(|e| backend("GetWindowRect", e))?;
+                let adjustment = requested_height - (client.bottom - client.top);
+                if adjustment != 0 {
+                    SetWindowPos(
+                        self.hwnd,
+                        None,
+                        0,
+                        0,
+                        outer.right - outer.left,
+                        outer.bottom - outer.top + adjustment,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                    .map_err(|e| backend("SetWindowPos", e))?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn check_open(&self) -> Result<()> {
