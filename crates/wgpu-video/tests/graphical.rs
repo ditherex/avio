@@ -5,6 +5,8 @@
 
 use std::{
     cell::Cell,
+    io::Write,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::PathBuf,
     process::Command,
     rc::Rc,
@@ -390,12 +392,41 @@ impl Clock for ManualClock {
     }
 }
 
-struct Fixture(PathBuf);
+struct Fixture {
+    directory: PathBuf,
+    path: PathBuf,
+}
 impl Fixture {
     fn new() -> Self {
         // Original runtime-generated fixture: three 5x3 neutral YUV420 frames
         // at 1 fps. No downloaded or opaque binary asset.
-        let path = std::env::temp_dir().join(format!("wgpu-video-{}.y4m", std::process::id()));
+        // Exclusive directory creation never follows a pre-existing symlink.
+        // Set 0700 atomically (not with a later chmod), so another account
+        // cannot plant a fixture entry between directory creation and open.
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let mut directory = None;
+        for attempt in 0..128 {
+            let candidate = std::env::temp_dir().join(format!(
+                "wgpu-video-{}-{nonce}-{attempt}",
+                std::process::id()
+            ));
+            match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
+                Ok(()) => {
+                    directory = Some(candidate);
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("create private fixture directory: {error}"),
+            }
+        }
+        let directory = directory.expect("private fixture directory collisions");
+        let fixture = Self {
+            path: directory.join("fixture.y4m"),
+            directory,
+        };
         let mut bytes =
             b"YUV4MPEG2 W5 H3 F1:1 Ip C420 XCOLORRANGE=FULL XCOLORMATRIX=BT709\n".to_vec();
         for luma in [51, 102, 153] {
@@ -403,13 +434,21 @@ impl Fixture {
             bytes.extend_from_slice(&[luma; 15]);
             bytes.extend_from_slice(&[128; 12]);
         }
-        std::fs::write(&path, bytes).unwrap();
-        Self(path)
+        // create_new rejects any existing entry, including a symlink, and
+        // never truncates a file even if this helper is changed in the future.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&fixture.path)
+            .unwrap()
+            .write_all(&bytes)
+            .unwrap();
+        fixture
     }
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_dir_all(&self.directory);
     }
 }
 
@@ -428,7 +467,7 @@ fn player_lifecycle(desktop: &mut Desktop) {
         builder.registry().clone(),
         Box::new(ManualClock(Rc::clone(&time))),
     );
-    player.open(&fixture.0).unwrap();
+    player.open(&fixture.path).unwrap();
     assert_eq!(
         player.selected().unwrap().renderer.as_deref(),
         Some(wgpu_video::RENDERER_ID)
@@ -489,7 +528,7 @@ fn player_lifecycle(desktop: &mut Desktop) {
     assert_eq!(outcome.position, Duration::from_secs(3));
     assert!(!player.poll().unwrap().video_presented);
     // Reopen proves resources were released at EOF.
-    player.open(&fixture.0).unwrap();
+    player.open(&fixture.path).unwrap();
     assert!(player.poll().unwrap().video_presented);
     assert!(matches!(
         player.resize(u32::MAX, u32::MAX),
@@ -498,7 +537,7 @@ fn player_lifecycle(desktop: &mut Desktop) {
     assert_eq!(player.state(), PlaybackState::Failed);
     // Player intentionally treats every delegated output error as terminal;
     // a fresh open reconstructs the renderer with the original valid size.
-    player.open(&fixture.0).unwrap();
+    player.open(&fixture.path).unwrap();
     assert!(player.poll().unwrap().video_presented);
     player.close().unwrap();
     assert_eq!(player.state(), PlaybackState::Closed);
@@ -521,7 +560,7 @@ fn deferred_player_eof(desktop: &mut Desktop) {
         builder.registry().clone(),
         Box::new(ManualClock(Rc::clone(&time))),
     );
-    player.open(&fixture.0).unwrap();
+    player.open(&fixture.path).unwrap();
     assert!(
         !player.poll().unwrap().video_presented,
         "zero-size draw is not a presentation"
@@ -547,7 +586,7 @@ fn deferred_player_eof(desktop: &mut Desktop) {
     );
     player.close().unwrap();
 
-    player.open(&fixture.0).unwrap();
+    player.open(&fixture.path).unwrap();
     assert!(!player.poll().unwrap().video_presented);
     time.set(Duration::from_secs(3));
     let deferred = player.poll().unwrap();
@@ -607,7 +646,7 @@ fn unavailable_vulkan_falls_back_in_a_fresh_process() {
         .registry()
         .register_renderer(Arc::new(FallbackFactory));
     let mut player = builder.build();
-    player.open(&fixture.0).unwrap();
+    player.open(&fixture.path).unwrap();
     assert_eq!(
         player.selected().unwrap().renderer.as_deref(),
         Some("zz.test-fallback")
@@ -676,4 +715,33 @@ fn graphical_example_presents_and_reaches_eof() {
     // A loaded runner may legitimately coalesce due frames.
     assert!((1..=4).contains(&frames), "{stdout}");
     assert!(String::from_utf8_lossy(&output.stderr).contains("Selected renderer: wgpu.vulkan"));
+}
+
+#[test]
+fn generated_fixture_is_private_exclusive_and_cleaned_up() {
+    let fixture = Fixture::new();
+    assert_eq!(
+        std::fs::metadata(&fixture.directory)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o077,
+        0,
+        "fixture directory must not grant group or other access"
+    );
+    assert_eq!(fixture.path.parent(), Some(fixture.directory.as_path()));
+    let before = std::fs::read(&fixture.path).unwrap();
+    assert_eq!(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&fixture.path)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(std::fs::read(&fixture.path).unwrap(), before);
+    let directory = fixture.directory.clone();
+    drop(fixture);
+    assert!(!directory.exists());
 }
