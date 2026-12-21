@@ -1,6 +1,6 @@
 # Playback milestones
 
-The implementation PR merged the initial Rust and C playback paths into `rewrite/v2`. The architecture proposal is retained on that branch. The prototype is retained on `main`.
+The initial Rust and C playback paths were first merged into `rewrite/v2`, which also keeps the architecture proposal. Active development now merges into `master`, the default branch. The prototype is retained on `main`.
 
 ## 1. Windows SDR playback and portable readers
 
