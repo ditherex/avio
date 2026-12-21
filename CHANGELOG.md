@@ -26,6 +26,22 @@ and this project does not yet publish versioned releases.
 - C interface `media-capi` with the `media` library and `include/media.h`.
 - `xtask` automation for `check`, `test`, and `windows-check`, and a dependency
   policy in `deny.toml`.
+- Windows Media Foundation probing (#19): local inputs are probed through the
+  installed container handlers instead of `.mp4` only, selecting at most one
+  video stream and one audio stream that negotiate to NV12 and PCM16
+  respectively and pass the reader's format validation. Unsupported video color
+  matrices or nominal ranges are rejected. Portable WAV and Y4M
+  readers keep priority. Unsupported inputs return `Error::Unsupported`, so the
+  registry falls back to the next reader.
+- Threaded decode worker (#20): each `Player` session decodes on its own
+  `media-decode` thread, with seek flush and a join on close.
+- Player events, speed and media info in the Rust API (#20): `PlayerEvent`
+  through `next_event()` and `drain_events()`, `set_speed` and `speed` within
+  `SPEED_RANGE` (0.25 to 4.0), `media_info()`, `duration()`, and `Error::kind()`.
+- C API properties and events (#20): `media_set_volume`, `media_get_volume`,
+  `media_set_muted`, `media_get_muted`, `media_set_speed`, `media_get_speed`,
+  `media_get_state`, `media_get_position`, `media_get_duration`,
+  `media_get_media_info` and `media_next_event`.
 
 ### Changed
 
