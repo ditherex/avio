@@ -27,8 +27,10 @@ and this project does not yet publish versioned releases.
 - `xtask` automation for `check`, `test`, and `windows-check`, and a dependency
   policy in `deny.toml`.
 - Windows Media Foundation probing (#19): local inputs are probed through the
-  installed container handlers instead of `.mp4` only, and any stream that
-  negotiates to NV12 video or PCM16 audio is accepted. Portable WAV and Y4M
+  installed container handlers instead of `.mp4` only, selecting at most one
+  video stream and one audio stream that negotiate to NV12 and PCM16
+  respectively and pass the reader's format validation. Unsupported video color
+  matrices or nominal ranges are rejected. Portable WAV and Y4M
   readers keep priority. Unsupported inputs return `Error::Unsupported`, so the
   registry falls back to the next reader.
 - Threaded decode worker (#20): each `Player` session decodes on its own
